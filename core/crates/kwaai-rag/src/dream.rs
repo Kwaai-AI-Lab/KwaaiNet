@@ -22,7 +22,7 @@ use crate::embedder::EmbedClient;
 use crate::graph::{description_from_fields, GraphStore, RELATION_TYPES};
 use crate::meta_store::MetaStore;
 use crate::scorer::score_graph;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // ── Config & report ───────────────────────────────────────────────────────────
 
@@ -55,6 +55,13 @@ pub struct DreamConfig {
     /// relations/fields are left untouched in this mode.
     #[serde(default)]
     pub relation_summary_mode: bool,
+    /// Simulated forgetting: chunks already consolidated by an earlier cycle
+    /// (`GraphStore::processed_chunk_ids`) are withheld from evidence, so each
+    /// chunk feeds the graph through at most one accepted completion. Marks
+    /// are recorded whether or not this is set; it only decides whether they
+    /// are honoured.
+    #[serde(default)]
+    pub forget: bool,
 }
 
 impl Default for DreamConfig {
@@ -68,6 +75,7 @@ impl Default for DreamConfig {
             workers: 4,
             no_relations: false,
             relation_summary_mode: false,
+            forget: false,
         }
     }
 }
@@ -85,6 +93,28 @@ pub struct DreamReport {
     pub score_after: f32,
     /// Non-fatal errors encountered during the cycle.
     pub cycle_errors: Vec<String>,
+    /// Which dream cycle this was on this graph (1-based).
+    #[serde(default)]
+    pub cycle: u32,
+    /// Chunks newly marked processed this cycle.
+    #[serde(default)]
+    pub chunks_marked: usize,
+    /// Chunks consumed by completions that wrote nothing — not marked.
+    #[serde(default)]
+    pub chunks_consumed_rejected: usize,
+    /// Chunks marked processed after this cycle, all cycles included.
+    #[serde(default)]
+    pub chunks_processed_total: usize,
+    /// Chunks in the KB, processed or not.
+    #[serde(default)]
+    pub chunks_total: usize,
+    /// Work items whose evidence was cut to `EVIDENCE_CHUNK_CAP` chunks.
+    #[serde(default)]
+    pub entities_evidence_capped: usize,
+    /// Candidates skipped because every chunk they had was already processed
+    /// (only under `forget`).
+    #[serde(default)]
+    pub entities_skipped_forgotten: usize,
 }
 
 // ── Entity completion ─────────────────────────────────────────────────────────
@@ -384,6 +414,9 @@ struct WorkItem {
     chunk_count: usize,
     /// Chunk IDs used as evidence; passed to parse_result for field provenance.
     evidence_chunk_ids: Vec<i64>,
+    /// The chunks whose text the completion actually sees — `evidence_chunk_ids`
+    /// after the cap. These are what an accepted completion marks processed.
+    consumed_chunk_ids: Vec<i64>,
     /// Individual chunk texts, uncapped — only populated in `relation_summary_mode`
     /// (for map-reduce batching); empty otherwise, since every other task consumes
     /// the single joined `evidence_text` string.
@@ -432,6 +465,42 @@ fn entity_evidence_text(
     Some(matching.join(" "))
 }
 
+/// Whether merging `new` into `existing` adds anything: a field key the entity
+/// lacks, or a value for a field it holds empty. The merge in `run_dream_cycle`
+/// keeps existing values, so anything else only adds evidence ids.
+fn fields_add_information(
+    existing: &HashMap<String, crate::graph::FieldValue>,
+    new: &HashMap<String, crate::graph::FieldValue>,
+) -> bool {
+    new.iter().any(|(k, fv)| {
+        !fv.value.is_empty() && existing.get(k).is_none_or(|efv| efv.value.is_empty())
+    })
+}
+
+/// Most chunks a single completion reads as evidence.
+const EVIDENCE_CHUNK_CAP: usize = 20;
+
+/// The chunk ids an entity's completion draws evidence from: its `evidence`
+/// field when populated, else the chunk index, with forgotten chunks removed
+/// from each *before* the choice and before the cap. Filtering after the cap
+/// would let an entity whose first 20 chunks were consolidated starve while
+/// unread chunks remain. Empty means fall back to name search.
+///
+/// With nothing forgotten this is exactly the previous selection.
+fn evidence_ids(node_evidence: &[i64], index: &[i64], forgotten: &HashSet<i64>) -> Vec<i64> {
+    let live = |ids: &[i64]| -> Vec<i64> {
+        ids.iter()
+            .copied()
+            .filter(|c| !forgotten.contains(c))
+            .collect()
+    };
+    let from_evidence = live(node_evidence);
+    if !from_evidence.is_empty() {
+        return from_evidence;
+    }
+    live(index)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_dream_cycle(
     data_dir: &Path,
@@ -455,6 +524,13 @@ pub async fn run_dream_cycle(
         score_before: 0.0,
         score_after: 0.0,
         cycle_errors: vec![],
+        cycle: 0,
+        chunks_marked: 0,
+        chunks_consumed_rejected: 0,
+        chunks_processed_total: 0,
+        chunks_total: 0,
+        entities_evidence_capped: 0,
+        entities_skipped_forgotten: 0,
     };
 
     // ── Step 1: Score, collect work items ────────────────────────────────────
@@ -464,6 +540,16 @@ pub async fn run_dream_cycle(
         // (e.g. alias-scan) runs concurrently against the same KB.
         let meta = MetaStore::open(data_dir, tenant_id).context("open meta store for scoring")?;
         let store = GraphStore::open(data_dir, tenant_id).context("open graph for scoring")?;
+        report.cycle = store
+            .bump_dream_cycle_count()
+            .context("record dream cycle")?;
+        let forgotten: HashSet<i64> = if cfg.forget {
+            store
+                .processed_chunk_ids()
+                .context("read processed chunks")?
+        } else {
+            HashSet::new()
+        };
         let document_titles = store.get_document_titles();
         let doc_meta = store.get_doc_metadata();
         let doc_context_line: Option<String> = if doc_meta.is_empty() {
@@ -501,6 +587,7 @@ pub async fn run_dream_cycle(
             .into_iter()
             .map(|(id, m)| (id, m.text.clone(), m.text.to_lowercase()))
             .collect();
+        report.chunks_total = fallback_chunks.len();
 
         // Priority order: Unknown type first, then thin summary, then missing relations.
         // In relation_summary_mode this cross-cutting criterion replaces the score
@@ -533,7 +620,15 @@ pub async fn run_dream_cycle(
             scored.into_iter().map(|s| s.entity_id).collect()
         };
 
-        for entity_id in candidate_ids.iter().take(budget).copied() {
+        // The budget counts completions actually dispatched, not candidates
+        // looked at. Taking `budget` candidates up front let candidates with no
+        // usable evidence spend it — and under `forget`, where the lowest-scoring
+        // entities are the first to run out of unread chunks, that would shrink
+        // every later cycle for reasons unrelated to what forgetting removes.
+        for entity_id in candidate_ids.iter().copied() {
+            if items.len() >= budget {
+                break;
+            }
             let node = match store.get_entity(entity_id) {
                 Some(n) => n,
                 None => continue,
@@ -542,8 +637,16 @@ pub async fn run_dream_cycle(
             if cfg.relation_summary_mode {
                 // Map-reduce mode: fetch every associated chunk, uncapped, as
                 // individual texts rather than one joined-and-truncated string.
-                let ids = store.chunks_for_entity(entity_id).to_vec();
+                let all_ids = store.chunks_for_entity(entity_id);
+                let ids: Vec<i64> = all_ids
+                    .iter()
+                    .copied()
+                    .filter(|c| !forgotten.contains(c))
+                    .collect();
                 if ids.is_empty() {
+                    if !all_ids.is_empty() {
+                        report.entities_skipped_forgotten += 1;
+                    }
                     continue; // no text evidence — nothing to summarize
                 }
                 let chunks = meta.get_chunks(&ids)?;
@@ -555,7 +658,7 @@ pub async fn run_dream_cycle(
                 // wiring an unrelated chunk into this entity's evidence.
                 // Narrow each chunk down using chunk_mentions where available
                 // — see entity_evidence_text() for the exact fallback rules.
-                let chunk_texts: Vec<String> = ids
+                let read: Vec<(i64, String)> = ids
                     .iter()
                     .zip(chunks.iter())
                     .filter_map(|(&cid, c)| {
@@ -570,9 +673,10 @@ pub async fn run_dream_cycle(
                             s.push_str(&format!("[Note: {note}]\n"));
                         }
                         s.push_str(&text);
-                        Some(s)
+                        Some((cid, s))
                     })
                     .collect();
+                let (consumed, chunk_texts): (Vec<i64>, Vec<String>) = read.into_iter().unzip();
                 if chunk_texts.is_empty() {
                     continue;
                 }
@@ -585,6 +689,7 @@ pub async fn run_dream_cycle(
                     evidence_text: String::new(),
                     mention_count: node.mention_count,
                     chunk_count: ids.len(),
+                    consumed_chunk_ids: consumed,
                     evidence_chunk_ids: ids,
                     chunk_texts,
                     is_full_summary: true,
@@ -597,10 +702,26 @@ pub async fn run_dream_cycle(
             // The fallback path builds evidence_text directly from the stored text
             // to avoid a second get_chunks() lookup (which can miss fallback IDs).
             let name_lower_for_fallback = node.name.to_lowercase();
-            let (chunk_ids, evidence_text): (Vec<i64>, String) = if !node.evidence.is_empty() {
-                let ids = node.evidence.clone();
-                let fetch_limit = ids.len().min(20);
+            let ids = evidence_ids(
+                &node.evidence,
+                store.chunks_for_entity(entity_id),
+                &forgotten,
+            );
+            let (chunk_ids, consumed, evidence_text): (Vec<i64>, Vec<i64>, String) = if !ids
+                .is_empty()
+            {
+                let fetch_limit = ids.len().min(EVIDENCE_CHUNK_CAP);
+                if ids.len() > EVIDENCE_CHUNK_CAP {
+                    report.entities_evidence_capped += 1;
+                }
                 let chunks = meta.get_chunks(&ids[..fetch_limit])?;
+                // Only chunks whose text the completion actually reads can be consolidated.
+                let consumed: Vec<i64> = ids[..fetch_limit]
+                    .iter()
+                    .zip(chunks.iter())
+                    .filter(|(_, c)| c.is_some())
+                    .map(|(&id, _)| id)
+                    .collect();
                 let text = chunks
                     .iter()
                     .flatten()
@@ -617,29 +738,18 @@ pub async fn run_dream_cycle(
                     })
                     .collect::<Vec<_>>()
                     .join("\n---\n");
-                (ids, text)
-            } else if !store.chunks_for_entity(entity_id).is_empty() {
-                let ids = store.chunks_for_entity(entity_id).to_vec();
-                let fetch_limit = ids.len().min(20);
-                let chunks = meta.get_chunks(&ids[..fetch_limit])?;
-                let text = chunks
-                    .iter()
-                    .flatten()
-                    .map(|c| {
-                        let mut s = String::new();
-                        if let Some(ref sec) = c.section_name {
-                            s.push_str(&format!("[Section: {sec}]\n"));
-                        }
-                        if let Some(ref note) = c.section_note {
-                            s.push_str(&format!("[Note: {note}]\n"));
-                        }
-                        s.push_str(&c.text);
-                        s
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n---\n");
-                (ids, text)
+                (ids, consumed, text)
             } else {
+                // An entity whose linked chunks have all been consolidated is done:
+                // under `forget` it must not fall through to name search, which
+                // retain never uses for linked entities and which can pick up a
+                // different entity of the same name.
+                if cfg.forget
+                    && (!node.evidence.is_empty() || !store.chunks_for_entity(entity_id).is_empty())
+                {
+                    report.entities_skipped_forgotten += 1;
+                    continue;
+                }
                 // Name-search fallback: find chunks containing the entity name.
                 // Text is taken directly from the index to avoid a second DB lookup.
                 if name_lower_for_fallback.len() < 4 {
@@ -647,7 +757,9 @@ pub async fn run_dream_cycle(
                 }
                 let matches: Vec<&(i64, String, String)> = fallback_chunks
                     .iter()
-                    .filter(|(_, _, lower)| lower.contains(name_lower_for_fallback.as_str()))
+                    .filter(|(id, _, lower)| {
+                        !forgotten.contains(id) && lower.contains(name_lower_for_fallback.as_str())
+                    })
                     .take(10)
                     .collect();
                 if matches.is_empty() {
@@ -659,7 +771,7 @@ pub async fn run_dream_cycle(
                     .map(|(_, orig, _)| orig.as_str())
                     .collect::<Vec<_>>()
                     .join("\n---\n");
-                (ids, text)
+                (ids.clone(), ids, text)
             };
             if chunk_ids.is_empty() || evidence_text.is_empty() {
                 continue;
@@ -687,6 +799,7 @@ pub async fn run_dream_cycle(
                 evidence_text,
                 mention_count: node.mention_count,
                 chunk_count: chunk_ids.len(),
+                consumed_chunk_ids: consumed,
                 evidence_chunk_ids: chunk_ids,
                 chunk_texts: vec![],
                 is_full_summary: false,
@@ -700,9 +813,15 @@ pub async fn run_dream_cycle(
         // Nothing to do — still score and return.
         let store = GraphStore::open(data_dir, tenant_id).context("open graph for final score")?;
         report.score_after = score_graph(&store).overall;
+        report.chunks_processed_total = store.processed_count().unwrap_or(0);
         report.duration_secs = started.elapsed().as_secs_f64();
         return Ok(report);
     }
+
+    let consumed_by_entity: HashMap<i64, Vec<i64>> = work_items
+        .iter()
+        .map(|w| (w.entity_id, w.consumed_chunk_ids.clone()))
+        .collect();
 
     // ── Step 2–4: Fan-out LLM completions ────────────────────────────────────
     let urls = Arc::new(inference_urls.to_vec());
@@ -837,6 +956,7 @@ pub async fn run_dream_cycle(
     {
         let mut store = GraphStore::open(data_dir, tenant_id).context("open graph for writes")?;
 
+        let mut accepted: HashSet<i64> = HashSet::new();
         for completion in &completions {
             let eid = completion.entity_id;
 
@@ -851,6 +971,7 @@ pub async fn run_dream_cycle(
                         cycle_errors.push(format!("set_schema_type {eid}: {e}"));
                     } else {
                         report.entities_type_completed += 1;
+                        accepted.insert(eid);
                     }
                 }
             }
@@ -860,6 +981,8 @@ pub async fn run_dream_cycle(
             let has_new_desc = completion.description.is_some();
             if has_new_fields || has_new_desc {
                 if let Some(mut node) = store.get_entity(eid).cloned() {
+                    let fields_add = fields_add_information(&node.fields, &completion.fields);
+                    let desc_before = node.description.clone();
                     // Merge new fields into the node, then recompute description.
                     for (key, fv) in &completion.fields {
                         node.fields
@@ -903,6 +1026,7 @@ pub async fn run_dream_cycle(
                         &node.aliases,
                         &new_desc,
                     );
+                    let updated_desc_changed = new_desc != desc_before;
                     match embed.embed_batch(&[embed_text.as_str()]).await {
                         Ok(embs) if !embs.is_empty() => {
                             let updated = crate::graph::EntityNode {
@@ -918,6 +1042,11 @@ pub async fn run_dream_cycle(
                                 cycle_errors.push(format!("upsert fields {eid}: {e}"));
                             } else {
                                 report.entities_summary_completed += 1;
+                                // Consolidation means the graph learned something: a
+                                // re-statement of fields it already holds marks nothing.
+                                if fields_add || updated_desc_changed {
+                                    accepted.insert(eid);
+                                }
                             }
                         }
                         Err(e) => cycle_errors.push(format!("embed {eid}: {e}")),
@@ -938,6 +1067,10 @@ pub async fn run_dream_cycle(
                     Some(n) => n.id,
                     None => continue, // reject hallucinated targets
                 };
+                let is_new = !store
+                    .neighbors_of(eid)
+                    .iter()
+                    .any(|(n, t, _)| *n == dst_id && t == rel_type);
                 // Use ALL evidence chunks so strength reflects how well-evidenced the entity is.
                 // Relations added by dream cycle inherit the entity's text support (not just one chunk).
                 let evidence_chunks: Vec<i64> = store.chunks_for_entity(eid).to_vec();
@@ -959,9 +1092,32 @@ pub async fn run_dream_cycle(
                 }
                 if upsert_ok {
                     report.entities_relations_added += 1;
+                    if is_new {
+                        accepted.insert(eid);
+                    }
                 }
             }
         }
+
+        // ── Consolidation marks ──────────────────────────────────────────────
+        // A chunk counts as consolidated once a completion that read it wrote
+        // something to the graph. Completions that wrote nothing leave their
+        // chunks unmarked: nothing was transferred, so nothing may be forgotten.
+        for completion in &completions {
+            let eid = completion.entity_id;
+            let Some(ids) = consumed_by_entity.get(&eid) else {
+                continue;
+            };
+            if accepted.contains(&eid) {
+                match store.mark_chunks_processed(ids, report.cycle, eid) {
+                    Ok(n) => report.chunks_marked += n,
+                    Err(e) => cycle_errors.push(format!("mark processed {eid}: {e}")),
+                }
+            } else {
+                report.chunks_consumed_rejected += ids.len();
+            }
+        }
+        report.chunks_processed_total = store.processed_count().unwrap_or(0);
 
         // ── Guard: a cycle that completed nothing must not still mutate ──────
         //
@@ -1135,6 +1291,81 @@ mod tests {
             accepted_relations(proposed(), false),
             vec![(RELATION_TYPES[0].to_string(), "Target Entity".to_string())]
         );
+    }
+
+    fn set(ids: &[i64]) -> HashSet<i64> {
+        ids.iter().copied().collect()
+    }
+
+    /// With nothing forgotten the selection is exactly the pre-forgetting one:
+    /// the evidence field when populated, else the chunk index.
+    #[test]
+    fn evidence_ids_unchanged_when_nothing_forgotten() {
+        let none = HashSet::new();
+        assert_eq!(evidence_ids(&[1, 2], &[3, 4], &none), vec![1, 2]);
+        assert_eq!(evidence_ids(&[], &[3, 4], &none), vec![3, 4]);
+        assert!(evidence_ids(&[], &[], &none).is_empty());
+    }
+
+    #[test]
+    fn evidence_ids_withholds_forgotten_chunks() {
+        assert_eq!(evidence_ids(&[1, 2, 3], &[], &set(&[2])), vec![1, 3]);
+        // Evidence field fully consolidated: fall through to the index.
+        assert_eq!(evidence_ids(&[1, 2], &[2, 5], &set(&[1, 2])), vec![5]);
+        // Everything consolidated: empty, so the caller falls back to name search.
+        assert!(evidence_ids(&[1], &[1], &set(&[1])).is_empty());
+    }
+
+    /// Regression guard for the order of filter and cap: an entity with more
+    /// than the cap's worth of chunks whose first `EVIDENCE_CHUNK_CAP` are
+    /// consolidated must see the next ones, not nothing.
+    #[test]
+    fn forgetting_filters_before_the_evidence_cap() {
+        let all: Vec<i64> = (0..30).collect();
+        let first: Vec<i64> = (0..EVIDENCE_CHUNK_CAP as i64).collect();
+        let ids = evidence_ids(&all, &[], &set(&first));
+        let consumed = &ids[..ids.len().min(EVIDENCE_CHUNK_CAP)];
+        assert_eq!(
+            consumed,
+            &(EVIDENCE_CHUNK_CAP as i64..30).collect::<Vec<_>>()[..]
+        );
+    }
+
+    fn fields(pairs: &[(&str, &str)]) -> HashMap<String, crate::graph::FieldValue> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), crate::graph::FieldValue::new(*v, 1)))
+            .collect()
+    }
+
+    /// Regression (review of the forgetting branch): a completion that restated
+    /// fields the entity already held counted as accepted and marked its chunks
+    /// consolidated, though the graph learned nothing from them.
+    #[test]
+    fn restated_fields_add_no_information() {
+        let have = fields(&[("birthDate", "1900"), ("birthPlace", "")]);
+        assert!(!fields_add_information(
+            &have,
+            &fields(&[("birthDate", "1900")])
+        ));
+        // The merge keeps existing values, so a different value adds nothing either.
+        assert!(!fields_add_information(
+            &have,
+            &fields(&[("birthDate", "1901")])
+        ));
+        assert!(!fields_add_information(
+            &have,
+            &fields(&[("deathDate", "")])
+        ));
+        assert!(!fields_add_information(&have, &HashMap::new()));
+        assert!(fields_add_information(
+            &have,
+            &fields(&[("birthPlace", "Cape Town")])
+        ));
+        assert!(fields_add_information(
+            &have,
+            &fields(&[("deathDate", "1980")])
+        ));
     }
 
     fn sm(sentence: &str, entity_id: i64) -> SentenceMentions {

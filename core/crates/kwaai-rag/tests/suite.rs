@@ -3557,3 +3557,89 @@ fn render_mermaid_with_interaction_no_panic() {
     };
     let _ = render_mermaid("Alice", &[], &[interaction]);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Consolidation marks (simulated forgetting) — DreamRAG-Forgetting-plan.md
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn processed_marks_persist_across_reopen_and_first_mark_wins() {
+    let dir = TempDir::new().unwrap();
+    {
+        let g = open_graph(&dir);
+        assert_eq!(g.processed_count().unwrap(), 0);
+        assert_eq!(g.mark_chunks_processed(&[1, 2, 3], 1, 10).unwrap(), 3);
+        // A chunk keeps the cycle that first consolidated it.
+        assert_eq!(g.mark_chunks_processed(&[3, 4], 2, 11).unwrap(), 1);
+    }
+    let g = open_graph(&dir);
+    let ids = g.processed_chunk_ids().unwrap();
+    assert_eq!(ids, [1, 2, 3, 4].into_iter().collect());
+    assert_eq!(g.processed_by_cycle().unwrap(), vec![(1, 3), (2, 1)]);
+}
+
+#[test]
+fn clear_processed_resets_marks_and_is_safe_when_empty() {
+    let dir = TempDir::new().unwrap();
+    let g = open_graph(&dir);
+    assert_eq!(g.clear_processed().unwrap(), 0);
+    g.mark_chunks_processed(&[7, 8], 1, 1).unwrap();
+    assert_eq!(g.clear_processed().unwrap(), 2);
+    assert!(g.processed_chunk_ids().unwrap().is_empty());
+}
+
+/// `graph clear` (and a rebuild from cycle 0) must not inherit an earlier run's
+/// forgetting state or cycle numbering.
+#[test]
+fn clear_graph_data_drops_marks_and_cycle_count() {
+    let dir = TempDir::new().unwrap();
+    let mut g = open_graph(&dir);
+    assert_eq!(g.bump_dream_cycle_count().unwrap(), 1);
+    assert_eq!(g.bump_dream_cycle_count().unwrap(), 2);
+    g.mark_chunks_processed(&[1], 2, 1).unwrap();
+    g.clear_graph_data().unwrap();
+    assert_eq!(g.processed_count().unwrap(), 0);
+    assert_eq!(g.dream_cycle_count(), 0);
+}
+
+/// The experiment restores graph snapshots to rewind a run; the marks must
+/// travel with the snapshot, or a restored c0 would still remember forgetting.
+#[test]
+fn copied_graph_db_carries_processed_marks() {
+    let src = TempDir::new().unwrap();
+    {
+        let g = open_graph(&src);
+        g.bump_dream_cycle_count().unwrap();
+        g.mark_chunks_processed(&[5, 6], 1, 2).unwrap();
+    } // closing the last connection checkpoints the WAL into the .db file
+    let dst = TempDir::new().unwrap();
+    let name = format!("graph-{}.db", test_tid());
+    std::fs::copy(src.path().join(&name), dst.path().join(&name)).unwrap();
+    let g = open_graph(&dst);
+    assert_eq!(
+        g.processed_chunk_ids().unwrap(),
+        [5, 6].into_iter().collect()
+    );
+    assert_eq!(g.dream_cycle_count(), 1);
+}
+
+#[test]
+fn graph_only_cards_lists_entities_with_content_in_id_order() {
+    let dir = TempDir::new().unwrap();
+    let mut g = open_graph(&dir);
+    let mut a = make_entity("Ada Example", "Person");
+    a.description = "Ada Example was a mathematician who wrote the first published program.".into();
+    let mut b = make_entity("Bletchley Example", "Place");
+    b.description =
+        "Bletchley Example is an estate that housed a wartime codebreaking unit.".into();
+    let (ida, idb) = (a.id, b.id);
+    g.upsert_entity(a).unwrap();
+    g.upsert_entity(b).unwrap();
+    let cards = kwaai_rag::retriever::graph_only_cards(&g);
+    let ids: Vec<i64> = cards.iter().map(|(id, _, _)| *id).collect();
+    let mut expected = vec![ida, idb];
+    expected.sort();
+    assert_eq!(ids, expected);
+    let ada = cards.iter().find(|(id, _, _)| *id == ida).unwrap();
+    assert!(ada.2.contains("first published program"), "{}", ada.2);
+}

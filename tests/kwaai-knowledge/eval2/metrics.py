@@ -36,7 +36,9 @@ _ABSTAIN = re.compile(r"(?i)(do(es)? not contain|not (mentioned|provided|availab
 
 def base_kb(kb: str) -> str:
     """The KB whose gold scores `kb`'s records: an Eval v2 clone scores against its source;
-    a slice clone (D6_s10, D6_s10A/B/E; pilot/d6_noseed.py) against the slice gold, D6_s10."""
+    a slice clone (D6_s10, D6_s10A/B/E; pilot/d6_noseed.py) against the slice gold, D6_s10;
+    a forgetting clone (Manhattan_df, Manhattan_dfR/F/R2/E; pilot/dream_forget.py) against its source."""
+    kb = re.sub(r"_df[A-Z0-9]*$", "", kb)
     kb = re.sub(r"(_s\d+)[ABE]$", r"\1", kb)
     return re.sub(r"_e2[ABE]?$", "", kb)
 

@@ -5177,6 +5177,65 @@ async fn cmd_graph(action: GraphAction, kb: String) -> Result<()> {
                 print_success("Sanitize complete. Run `graph score` to re-evaluate health.");
             }
 
+            GraphAction::Processed { clear, json } => {
+                let store = GraphStore::open(&rag_cfg.data_dir(), tenant_id)
+                    .context("opening graph store")?;
+                if clear {
+                    let n = store
+                        .clear_processed()
+                        .context("clearing processed marks")?;
+                    if json {
+                        println!("{}", serde_json::json!({ "cleared": n }));
+                    } else {
+                        print_success(&format!("Cleared {n} processed-chunk marks for '{kb}'."));
+                    }
+                    return Ok(());
+                }
+                let meta = kwaai_rag::meta_store::MetaStore::open(&rag_cfg.data_dir(), tenant_id)
+                    .context("opening meta store")?;
+                let total = meta.all_chunks()?.len();
+                let processed = store.processed_count()?;
+                let by_cycle = store.processed_by_cycle()?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "processed": processed,
+                            "total": total,
+                            "dream_cycles": store.dream_cycle_count(),
+                            "by_cycle": by_cycle
+                                .iter()
+                                .map(|(c, n)| serde_json::json!({ "cycle": c, "chunks": n }))
+                                .collect::<Vec<_>>(),
+                        }))?
+                    );
+                } else {
+                    print_box_header(&format!("Processed chunks ({kb})"));
+                    let pct = if total > 0 {
+                        processed as f64 * 100.0 / total as f64
+                    } else {
+                        0.0
+                    };
+                    println!("  Processed: {processed}/{total} ({pct:.1}%)");
+                    println!("  Dream cycles run: {}", store.dream_cycle_count());
+                    for (c, n) in &by_cycle {
+                        println!("    cycle {c:>3}: {n}");
+                    }
+                }
+            }
+            GraphAction::Cards => {
+                let store = GraphStore::open(&rag_cfg.data_dir(), tenant_id)
+                    .context("opening graph store")?;
+                let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+                for (entity_id, name, card) in kwaai_rag::retriever::graph_only_cards(&store) {
+                    writeln!(
+                        out,
+                        "{}",
+                        serde_json::json!({ "entity_id": entity_id, "name": name, "card": card })
+                    )?;
+                }
+                out.flush()?;
+            }
             GraphAction::Score { top, json } => {
                 let store = GraphStore::open(&rag_cfg.data_dir(), tenant_id)
                     .context("opening graph store")?;
@@ -8131,6 +8190,7 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                 prune_threshold,
                 no_relations,
                 relation_summary,
+                forget,
             } => {
                 let raw_urls: Vec<String> = {
                     let mut v: Vec<String> = inference_urls
@@ -8180,6 +8240,7 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                     prune_threshold,
                     no_relations,
                     relation_summary_mode: relation_summary,
+                    forget,
                     ..Default::default()
                 };
 
@@ -8240,6 +8301,14 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                 );
                 println!("  Entities merged:      {}", report.entities_merged);
                 println!("  Entities pruned:      {}", report.entities_pruned);
+                println!(
+                    "  Cycle {}  |  chunks marked: {}  |  processed: {}/{}{}",
+                    report.cycle,
+                    report.chunks_marked,
+                    report.chunks_processed_total,
+                    report.chunks_total,
+                    if forget { "  (forgetting)" } else { "" },
+                );
                 if !report.cycle_errors.is_empty() {
                     println!();
                     print_warning(&format!("{} non-fatal errors:", report.cycle_errors.len()));

@@ -1,0 +1,170 @@
+# DreamRAG Forgetting Experiment — consolidation curve under graph-only recall
+
+## Context
+
+DreamRAG models memory consolidation on biological memory (Friston: memory has a metabolic cost):
+- the vector store is high-resolution short-term memory (STM);
+- the graph is compact long-term memory (LTM);
+- dream cycles transfer facts from STM to LTM.
+
+The missing piece is **forgetting**: once facts have been consolidated, the STM trace stops being available.
+
+The experiment has two goals:
+1. Measure how answer quality tracks the knowledge archived in the graph when **only the graph is queried**.
+2. Test whether forgetting consumed STM costs anything.
+
+**Forgetting is simulated, not destructive.** A chunk is *marked processed*, never deleted, so many runs can share one ingest. The marks live in the graph DB, so restoring a graph snapshot also restores the forgetting state.
+
+The closest prior work is the D6 no-seed graph-only trial (`plans/D6-NoSeed-Dream-plan.md`, driver `eval2/pilot/d6_noseed.py`). In that trial:
+- coverage went 0.14 → 0.33, with most of the gain in cycle 1;
+- graph score kept rising (42 → 75) while coverage plateaued.
+
+So graph score is the wrong x-axis. This experiment replaces it with gold-fact coverage of the graph, and uses smaller cycles so the early rise has resolution.
+
+## Design
+
+**Corpora:**
+- D6, with results kept local only: never committed, never in a PR (see the D6-never-public rule);
+- Climate, DeepSea, Legal and Manhattan, using their frozen eval2 nugget gold.
+
+**Pipeline per KB:**
+1. **Ingest once.** Reuse the existing KBs and clone each to `<KB>_dfE` (the `D6_s10E` pattern), so the originals are never touched.
+2. **Cycle 0 (encoding).** Run `graph build --reset-graph --no-relations --graph-window 1` with no seed YAML and the KB's own entity types. A seed would put coverage into the graph that dreaming didn't produce. This step marks **no** chunks.
+3. **Arms**, both using `dream run` with relations (arm B, which gave the larger gain):
+   - **R, retain:** dream can see every chunk on every cycle. Marks are recorded but ignored, which gives R's consolidation fraction too.
+   - **F, forget:** dream evidence excludes processed chunks.
+   - **R′:** a repeat of R from the same c0 snapshot, to measure the noise floor.
+4. **Cycles.** Run 16 cycles at `--max-completions 50` (small steps), and snapshot the graph DB after every cycle. The snapshot carries the marks.
+5. **Measurement per snapshot** (restore it into the clone, then measure):
+   - **x, graph completion = gold-fact coverage.** The fraction of reachable gold nuggets entailed (NLI θ = 0.5, the same scorer as `metrics.py`) by *some* entity card in the graph. This doesn't depend on any query.
+   - **y₁, relevance.** eval2 `coverage`: the fraction of nuggets entailed by the retrieved, in-prompt graph cards, taken from `rag eval --mode graph-only -k 20 --dump-jsonl`. For public KBs only, the Claude-judged `p5` and nDCG@20 are secondary measures.
+   - **y₂, recall.** eval2 `answer_recall` on the generated answer, from the same eval run.
+   - **Logged as well:**
+     - consolidation fraction (processed / total chunks);
+     - graph score and its per-pillar scores;
+     - retrieval efficiency (y₁ ÷ x). By construction y₁ ≤ x, because retrieval can only surface what the graph holds.
+
+**Marking rule.** A chunk becomes processed when a dream completion has consumed it as evidence **and that completion's write was accepted** (it passed the improvement gate). The report also counts chunks that were consumed but rejected.
+
+**Hypotheses:**
+- **H1 (consolidation drives recall).** Within each arm, relevance and recall rise monotonically with x. Test: Spearman across snapshots, and a MixedLM with question as the random effect.
+- **H2 (forgetting is cheap).** At matched x, F is non-inferior to R on recall. Test: TOST with margin 0.05, using the R vs R′ spread as the noise reference. Also compare the plateau x each arm reaches.
+- **Confound to report, not hide.** Evidence is capped at 20 chunks per entity (`dream.rs:run_dream_cycle`, `fetch_limit = ids.len().min(20)`). Under F, processed chunks drop out and the *next* 20 become visible. F could therefore *beat* R on high-mention entities, which would be a result about the cap, not about forgetting. Log the number of capped entities per cycle.
+
+**Plot.** For each KB, x = graph coverage, left y = relevance, right y = recall:
+- R solid, F dashed, R′ as a light band;
+- points labelled by cycle;
+- a faint diagonal y = x on the relevance axis, marking the retrieval ceiling.
+
+A small-multiples page shows all five KBs. Load the `dataviz` skill before writing the plot code.
+
+## Implementation
+
+Work on a fresh branch from `origin/main`, in a worktree. The current tree is `docs/dtgwg-trust-stack-plan` and has uncommitted eval2 edits. The first step copies this plan to `projects/kwaai-knowledge/plans/DreamRAG-Forgetting-plan.md`.
+
+### Rust (`core/crates/kwaai-rag`, `kwaai-cli`)
+
+1. **`graph.rs`: the processed-chunk table.**
+   - Add `chunk_processed (chunk_id INTEGER PRIMARY KEY, cycle INTEGER, entity_id INTEGER)` to the graph store's schema batch, next to `entities` / `relations` / `metadata`.
+   - Add the methods `mark_chunks_processed(&[i64], cycle, entity_id)`, `processed_chunk_ids() -> HashSet<i64>`, `processed_count()` and `clear_processed()`.
+   - It lives in the graph DB, not `meta_store.rs`, so the existing snapshot/restore (copying the graph DB) captures it for free.
+2. **`dream.rs: run_dream_cycle` and `DreamConfig`.**
+   - Add `forget: bool`. When it is set, filter processed ids out of `node.evidence`, `store.chunks_for_entity(..)` and `fallback_chunks` **before** the 20-chunk cap.
+   - Always mark the chunks behind accepted completions, whatever `forget` is set to.
+   - Extend `DreamReport` with `chunks_marked`, `chunks_consumed_rejected`, `chunks_processed_total`, `chunks_total` and `entities_evidence_capped`.
+   - Leave the relation-integrity pass and the zombie prune alone: they use chunk ids and links, not text, and the chunks still exist.
+3. **CLI (`cli.rs` `DreamAction::Run`, `rag_cmd.rs`).**
+   - `dream run --forget`.
+   - `rag graph processed --kb X [--json] [--clear]`.
+   - `rag graph cards --kb X --jsonl`: dumps every entity card through the *same* renderer graph-only retrieval uses (`build_entity_fact_card_min_evidence(.., 1)` from `retriever.rs`), so x and y₁ are measured on identical text.
+4. **Regression tests (`kwaai-rag/tests/suite.rs`):**
+   - marks persist across a reopen;
+   - `forget` excludes marked chunks from evidence, and the cap applies after the filter;
+   - `clear_processed` resets the marks;
+   - a copied graph DB carries the marks;
+   - with `forget=false`, evidence selection is byte-identical to today's.
+
+### Python (`tests/kwaai-knowledge/eval2/`)
+
+5. **`graph_coverage.py`.**
+   - Read the cards JSONL and the frozen gold.
+   - For each nugget, take the top 30 cards by embedding cosine, then the maximum NLI score from `nli/scorer.py:Scorer` (cached).
+   - Write the covered fraction plus the covered-nugget ids, so per-nugget transitions can be analysed.
+6. **`pilot/dream_forget.py`.** Modelled on `d6_noseed.py`:
+   - resumable `state.json`, plus `progress.json` for telemetry;
+   - snapshot copy and restore;
+   - `do_dream` gains `--forget`;
+   - per snapshot: `graph cards` → `graph_coverage.py` → `rag eval --mode graph-only -k 20 --dump-jsonl` → `metrics.py`;
+   - flags `--kb`, `--arm {R,F,R2}`, `--cycles`, `--smoke`.
+   - Output goes to `tests/kwaai-knowledge/results/dream_forget/<KB>/`. D6's directory is never staged.
+7. **`pilot/dream_forget_analyze.py`.** Computes the H1/H2 statistics (reusing the bootstrap and MixedLM helpers from `d6_noseed_analyze.py` and `analysis/analyze.py`), then writes `report.{md,json}` and the dual-axis plots.
+
+### Run order
+
+1. Smoke test: Manhattan, 2 cycles, all arms.
+2. One full KB (Manhattan).
+3. Check the plot shape before spending GPU time on the other four.
+
+Before each run:
+- Confirm the inference peers over p2p. metro-linux has a **new peer id** since its rebuild; the `CLAUDE.md` table is stale.
+- Use about 2 workers per peer.
+- Run one heavy local job at a time on the Mac (NLI scoring and local Ollama together risk an OOM).
+
+## Verification
+
+- `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test -p kwaai-rag -p kwaainet`.
+- Build the binary, install it, and run `codesign -s - --force ~/.cargo/bin/kwaainet`.
+- **Negative cases:**
+  - `dream run --forget` on a graph with no marks behaves exactly like R;
+  - `graph processed --clear` on an empty table succeeds;
+  - restoring the c0 snapshot reports 0 processed.
+- **Smoke run on Manhattan, 2 cycles:**
+  - F's marks are a superset after cycle 2;
+  - F's cycle-2 evidence contains no cycle-1-processed chunk (checked from the dream log);
+  - x ≥ y₁ for every snapshot;
+  - R and R′ c0 values are identical.
+- **Sanity anchor:** D6 graph-only coverage at c0 and c1 should land in the same range as the no-seed trial (≈0.14 → ≈0.33), allowing for the full-book graph.
+- Run `/code-review` on `git diff origin/main...` before opening the PR, and log per-question results for every eval run.
+
+## Amendments (2026-10-20, after the Manhattan smoke run)
+
+The smoke run (Manhattan, 2 cycles, arms R/F/R2, default types) passed its
+mechanical checks:
+- marks are monotone, and each keeps its first cycle;
+- cycle 0 carries no marks;
+- cycle numbering held;
+- F consolidated more distinct chunks than R.
+
+It failed on measurement. Three decisions follow.
+
+1. **Card-support scoring must be calibrated first.**
+   - eval2's NLI scorer marks short entity cards as entailing unrelated
+     nuggets.
+   - On 121 Manhattan card–nugget pairs labelled by Claude
+     (`eval2/calib/card_support.py`), NLI ≥ 0.5 had **1.5% precision**, and
+     none of the 52 in-prompt cards it counted supported its nugget.
+   - Graph-only relevance, and x as defined above, cannot be used as they
+     are.
+   - The leading candidate is NLI behind a lexical-overlap gate. It caught
+     both true pairs, but two positives cannot choose a scorer. Recalibrate
+     on graphs built with curated ontologies, where supported pairs are
+     common, and add answer–nugget pairs: the empty-graph floor scored
+     0.135 recall on mostly abstaining answers.
+   - The llama3.1:8b judge is ruled out (0.5% precision).
+2. **Parametric floor.**
+   - Each KB also runs an empty-graph eval, arm `E0`: the cycle-0 graph with
+     every entity and link removed and its metadata kept.
+   - Recall is read against that floor. The 8B model answers famous corpora
+     from pretraining when cards are thin.
+3. **Curated ontologies (#248).**
+   - With the default types, Manhattan's gold (documents, events,
+     arguments) is unrepresentable, so the plateau of x would measure the
+     schema, not consolidation.
+   - Every cycle-0 graph is rebuilt with its KB's curated ontology.
+   - The corpora are Manhattan_v3, Legal, NIST and Astrophysics (complete
+     ontologies), plus D6 locally. DeepSea and Climate are dropped: their
+     ontologies are stubs.
+   - Gold for NIST, Astrophysics and Manhattan_v3 must be frozen first.
+
+Also from the smoke run: 50 completions per cycle take 42–51 s on one GPU
+peer, and a graph-only eval of 20 questions takes 35–53 s.

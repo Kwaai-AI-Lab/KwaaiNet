@@ -52,6 +52,75 @@ def test_spearman_matches_scipy_with_ties() -> None:
     assert spearman([1, 2, 3, 4], [4, 3, 2, 1]) == -1.0
 
 
+
+def test_base_kb_maps_forgetting_clones_to_their_source() -> None:
+    from metrics import base_kb
+
+    assert [base_kb(k) for k in ("Manhattan_df", "Manhattan_dfR2", "D6_dfE")] == ["Manhattan", "Manhattan", "D6"]
+    assert [base_kb(k) for k in ("D6_s10E", "Legal_e2B")] == ["D6_s10", "Legal"]  # unchanged
+
+
+def test_dream_forget_analysis_end_to_end_on_synthetic_runs() -> None:
+    """Synthetic R/F/R2 runs where recall rises with graph coverage and F equals R: H1 slopes are
+    positive, the forget term sits at zero, and the plot renders a panel with the y = x ceiling."""
+    import json
+    import random
+    import tempfile
+
+    import dream_forget_analyze as dfa
+
+    rng = random.Random(1)
+    with tempfile.TemporaryDirectory() as tmp:
+        dfa.ROOT = Path(tmp)
+        d = dfa.ROOT / "Toy"
+        (d / "snapshots").mkdir(parents=True)
+        cov, met = [], []
+        snaps = [("0", 0, 1), ("0", 0, 2), ("E0", 0, 1), ("E0", 0, 2)] + [(a, c, 1) for a in ("R", "F", "R2") for c in range(1, 6)]
+        for arm, c, rep in snaps:
+            x = 0.1 + 0.08 * c
+            snap = dfa.snapshot_name(arm, c)
+            if rep == 1:
+                cov.append({"snapshot": snap, "coverage": x, "by_question": {f"q{q}": x for q in range(12)}})
+                if c and arm != "E0":
+                    (d / "snapshots" / f"{snap}.dream.json").write_text(
+                        json.dumps({"chunks_processed_total": 10 * c, "chunks_total": 100}))
+            for q in range(12):
+                base = 0.05 * (q % 4) if arm != "E0" else 0.02
+                met.append({"run_tag": f"Toy_df:{arm}:c{c:02d}:r{rep}:graph-only", "qid": f"q{q}",
+                            "coverage": min(1, base + 0.8 * x + rng.gauss(0, 0.01)),
+                            "answer_recall": min(1, base + 0.5 * x + rng.gauss(0, 0.01))})
+        (d / "graph_coverage.jsonl").write_text("".join(json.dumps(r) + "\n" for r in cov))
+        (d / "metrics.jsonl").write_text("".join(json.dumps(r) + "\n" for r in met))
+        res = dfa.analyse("Toy")
+        assert [p["cycle"] for p in res["curves"]["F"]] == [0, 1, 2, 3, 4, 5]
+        assert res["curves"]["F"][2]["processed_frac"] == 0.2
+        # The empty-graph floor is a reference line, never a curve point.
+        assert res["recall_floor"] is not None and res["recall_floor"] < 0.1
+        assert all(p["cycle"] != 0 or p["x"] == 0.1 for p in res["curves"]["R"])
+        for arm in ("R", "F"):
+            assert res["h1"][arm]["recall"]["spearman"] > 0.9, res["h1"][arm]
+            assert res["h1"][arm]["recall"]["mixedlm_slope"]["coef"] > 0.3
+        assert res["h2"]["recall"]["equivalent_within_margin"], res["h2"]["recall"]
+        # Cycle 0 enters the pooled H2 model once, under R only.
+        h2 = dfa.long_rows(dfa.load_kb("Toy"), ("R", "F"), c0_arms=("R",))
+        c0 = [r for r in h2 if r["x"] == 0.1]
+        assert len(c0) == 12 and {r["arm"] for r in c0} == {"R"}
+        # x is the per-question mean, not the nugget-pooled share.
+        assert dfa.graph_x({"coverage": 0.5, "by_question": {"a": 1.0, "b": 0.0, "c": 0.0}}) == 1 / 3
+        page = dfa.write_html([res])
+        assert "Toy" in page and 'class="ceiling"' in page and "empty graph" in page and page.count("<circle") == 2 * 6 * 2  # R and F, cycles 0-5, two measures
+
+
+
+def test_floor_and_cycle0_evals_never_share_a_dump() -> None:
+    # Regression: the tag derived arm "0" from cycle 0, so the empty-graph floor ("E0", cycle 0)
+    # deleted and overwrote cycle 0's dump.
+    from dream_forget import eval_tag
+
+    assert eval_tag("Manhattan", "E0", 0, 1) != eval_tag("Manhattan", "0", 0, 1)
+    assert eval_tag("Manhattan", "F", 3, 1) == "Manhattan_df:F:c03:r1:graph-only"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

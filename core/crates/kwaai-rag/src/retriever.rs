@@ -913,6 +913,25 @@ pub fn origin_of(c: &RetrievedChunk) -> ChunkOrigin {
     }
 }
 
+/// Every entity's card exactly as graph-only retrieval would present it, as
+/// `(entity_id, name, card)` in ascending id order. Entities whose card has no
+/// content are omitted, matching `retrieve_graph_only`, which never surfaces them.
+///
+/// This is the whole of what the graph can say: any fact graph-only retrieval
+/// puts in front of the model is in one of these cards, so measuring gold
+/// coverage over them bounds retrieval coverage from above on identical text.
+pub fn graph_only_cards(graph: &GraphStore) -> Vec<(i64, String, String)> {
+    let mut entities: Vec<&crate::graph::EntityNode> = graph.all_entities().collect();
+    entities.sort_by_key(|n| n.id);
+    entities
+        .into_iter()
+        .filter_map(|e| {
+            let (card, has_content) = build_entity_fact_card_min_evidence(e, e.id, graph, 1);
+            has_content.then(|| (e.id, e.name.clone(), card))
+        })
+        .collect()
+}
+
 /// Build a synthetic `RetrievedChunk` from a doc name, text body, and score.
 fn make_synthetic_chunk(doc_name: String, text: String, score: f64) -> RetrievedChunk {
     RetrievedChunk {

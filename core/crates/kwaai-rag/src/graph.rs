@@ -990,7 +990,8 @@ impl GraphStore {
              CREATE TABLE IF NOT EXISTS chunk_mentions (key BLOB NOT NULL PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS entity_timeline_v1 (key BLOB NOT NULL PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS interactions (key BLOB NOT NULL PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS metadata (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS metadata (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS chunk_processed (chunk_id INTEGER NOT NULL PRIMARY KEY, cycle INTEGER NOT NULL, entity_id INTEGER NOT NULL);",
         )?;
 
         let mut store = Self {
@@ -4736,7 +4737,9 @@ impl GraphStore {
              DELETE FROM entity_chunk;
              DELETE FROM chunk_mentions;
              DELETE FROM entity_timeline_v1;
-             DELETE FROM interactions;",
+             DELETE FROM interactions;
+             DELETE FROM chunk_processed;
+             DELETE FROM metadata WHERE key = 'dream_cycle_count';",
         )?;
         self.nodes.clear();
         self.adj.clear();
@@ -4744,6 +4747,95 @@ impl GraphStore {
         self.entity_to_chunks.clear();
         self.alias_token_index.clear();
         Ok(())
+    }
+
+    // ── Consolidation marks (simulated forgetting) ───────────────────────────
+    //
+    // A chunk is "processed" once a dream completion has consumed it as
+    // evidence and written something to the graph. The chunk itself is never
+    // deleted: `dream run --forget` hides processed chunks from later cycles,
+    // which simulates short-term memory being released once its facts are in
+    // the graph, while every run can still start again from the same ingest.
+    // The marks live in the graph DB, so restoring a graph snapshot restores
+    // the forgetting state with it, and clearing the graph clears them.
+
+    /// Mark chunks processed by dream `cycle` on behalf of `entity_id`. The
+    /// first mark wins: a chunk keeps the cycle that first consolidated it.
+    pub fn mark_chunks_processed(
+        &self,
+        chunk_ids: &[i64],
+        cycle: u32,
+        entity_id: i64,
+    ) -> Result<usize> {
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT OR IGNORE INTO chunk_processed (chunk_id, cycle, entity_id) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut added = 0;
+        for &cid in chunk_ids {
+            added += stmt.execute(params![cid, cycle, entity_id])?;
+        }
+        Ok(added)
+    }
+
+    /// Every chunk marked processed so far.
+    pub fn processed_chunk_ids(&self) -> Result<HashSet<i64>> {
+        let mut stmt = self.conn.prepare("SELECT chunk_id FROM chunk_processed")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<HashSet<i64>>>()?;
+        Ok(ids)
+    }
+
+    /// Number of chunks marked processed.
+    pub fn processed_count(&self) -> Result<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunk_processed", [], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// Processed-chunk counts per dream cycle, ascending by cycle.
+    pub fn processed_by_cycle(&self) -> Result<Vec<(u32, usize)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT cycle, COUNT(*) FROM chunk_processed GROUP BY cycle ORDER BY cycle")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)? as usize))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Forget nothing: drop every processed mark.
+    pub fn clear_processed(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM chunk_processed", [])?)
+    }
+
+    /// Number of dream cycles that have written to this graph. Stamped onto
+    /// processed marks so the analysis can say which cycle consolidated what.
+    pub fn dream_cycle_count(&self) -> u32 {
+        self.conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'dream_cycle_count'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Record that one more dream cycle has run.
+    pub fn bump_dream_cycle_count(&self) -> Result<u32> {
+        let next = self.dream_cycle_count() + 1;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES ('dream_cycle_count', ?1)",
+            params![next.to_string()],
+        )?;
+        Ok(next)
     }
 
     /// Wipe everything, schema included.

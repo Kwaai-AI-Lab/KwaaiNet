@@ -1853,6 +1853,12 @@ pub enum DreamAction {
         /// chunk, instead of an incremental nudge from a capped evidence sample.
         #[arg(long)]
         relation_summary: bool,
+
+        /// Simulated forgetting: withhold chunks an earlier cycle already
+        /// consolidated into the graph (see `rag graph processed`). Chunks are
+        /// marked either way; this only decides whether the marks are honoured.
+        #[arg(long)]
+        forget: bool,
     },
 
     /// Show the last dream cycle report
@@ -2192,6 +2198,24 @@ pub enum GraphAction {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Chunks dream cycles have consolidated into the graph (simulated forgetting).
+    /// A chunk is marked once a completion that read it wrote to the graph; marks
+    /// live in the graph DB, so a restored graph snapshot carries its own.
+    Processed {
+        /// Drop every mark, so the next `dream run --forget` can read everything again
+        #[arg(long)]
+        clear: bool,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print every entity card as graph-only retrieval would present it, one JSON
+    /// object per line: {"entity_id", "name", "card"}. Used to measure what the
+    /// graph knows independently of any query.
+    Cards,
 
     /// Score every entity across three pillars: type (schema.org), summary, and relationships.
     /// Reports overall graph health and surfaces the worst-scoring entities.
