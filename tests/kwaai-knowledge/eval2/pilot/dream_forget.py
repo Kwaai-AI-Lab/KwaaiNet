@@ -350,6 +350,15 @@ class Run:
         ont = re.search(r"Ontology:\s+(.+)", out)
         if not ont or ont.group(1).startswith("none stored") or "never resolved" in out:
             raise RuntimeError(f"graph build ran without the selected ontology: {ont.group(0) if ont else 'no header'}")
+        # A chunk whose extraction answer was lost has no entities, which caps what dreaming can
+        # reach; before the build counted them, cycle-0 graphs silently linked 9-38% of a slice.
+        m = re.search(r"Chunks lost:\s+(\d+) \(parse (\d+) · truncated (\d+) · request (\d+)\)"
+                      r" · all entities filtered: (\d+)", out)
+        if not m:
+            raise RuntimeError("graph build printed no 'Chunks lost' line: binary predates the extraction fix")
+        drops = dict(zip(("lost", "parse", "truncated", "request", "all_filtered"), map(int, m.groups())))
+        if drops["lost"]:
+            raise RuntimeError(f"cycle-0 build lost the extraction of {drops['lost']} chunks: {drops}")
         restore_metadata(self.kb, base)  # --reset-graph drops the document titles `rag eval` uses
         sqlite_copy(self.graph_db(base), self.snap("0", 0))
         check = self.slice_check(self.snap("0", 0))
@@ -359,7 +368,8 @@ class Run:
         self.cards(base, self.snap("0", 0))
         score = graph_score(base, save_to=self.snap("0", 0).with_suffix(".scores.json"))
         chosen = [" ".join(l.split()) for l in selection.splitlines() if "next:" in l]
-        return {"seconds": secs, "ontology": ont.group(1).strip(), "selection": chosen, **check, "score": score}
+        return {"seconds": secs, "ontology": ont.group(1).strip(), "selection": chosen, **check,
+                "drops": drops, "score": score}
 
     def processed(self, name: str) -> dict:
         out = subprocess.run([BIN, "rag", "graph", "processed", "--kb", name, "--json"],
