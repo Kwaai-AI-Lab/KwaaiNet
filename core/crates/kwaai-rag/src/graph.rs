@@ -600,16 +600,19 @@ struct ExtractionPayload {
 /// answers with the bare array for some chunks, deterministically at
 /// temperature 0, and every such chunk used to be discarded with only a debug
 /// line: 6 of 6 unlinked D6 chunks probed, 14 of 41 Manhattan_v3 (2026-10-21).
-/// On failure the object form's error is returned, since that is the shape asked for.
+/// On failure the error returned is that of the shape the answer starts in:
+/// reporting the object form's error for an array hid why arrays failed.
 fn parse_extraction(cleaned: &str) -> Result<ExtractionPayload, serde_json::Error> {
     match serde_json::from_str::<ExtractionPayload>(cleaned) {
         Ok(p) => Ok(p),
-        Err(e) => serde_json::from_str::<Vec<ExtractedEntity>>(cleaned)
-            .map(|entities| ExtractionPayload {
+        Err(object_err) => match serde_json::from_str::<Vec<ExtractedEntity>>(cleaned) {
+            Ok(entities) => Ok(ExtractionPayload {
                 entities,
                 relations: Vec::new(),
-            })
-            .map_err(|_| e),
+            }),
+            Err(array_err) if cleaned.starts_with('[') => Err(array_err),
+            Err(_) => Err(object_err),
+        },
     }
 }
 
@@ -6429,7 +6432,7 @@ entities or omit the fictional one entirely.\n\n\
         "stream": true,
         "options": {
             "temperature": extraction_temperature(),
-            "num_predict": 1024,
+            "num_predict": EXTRACTION_MAX_TOKENS,
             "num_ctx": 8192,
         },
     });
@@ -6505,6 +6508,7 @@ entities or omit the fictional one entirely.\n\n\
                 ExtractionFailure::Parse(e.to_string())
             };
             tracing::warn!("{failure}; raw: {cleaned:.200}");
+            tracing::debug!("unparsed extraction answer in full: {cleaned}");
             Err(anyhow::Error::new(failure))
         }
     }
@@ -6517,6 +6521,14 @@ entities or omit the fictional one entirely.\n\n\
 /// peer on a later attempt, instead of exhausting all attempts against an instant
 /// local 503 in milliseconds.
 ///
+/// Output cap on an entity-extraction answer. 1024 cut off legitimate answers:
+/// 11-16 entities with descriptions and fields run to about 4,000 characters,
+/// and every one of 5 re-extracted Manhattan_v3 chunks that "failed to parse"
+/// was such an answer stopped mid-array (2026-10-21). The prompt allows 20-25
+/// entities, so 3072 covers a full answer and still fits `num_ctx` 8192 with the
+/// prompt. A shorter answer costs nothing extra.
+const EXTRACTION_MAX_TOKENS: u64 = 3072;
+
 /// Five attempts over about four minutes. Three (0, 15, 30 s) were not enough for
 /// a peer shedding load: metro-linux answers 502/503 above about two concurrent
 /// requests, and a 10% NIST cycle-0 build lost 14 chunks after the third attempt
@@ -7979,6 +7991,11 @@ mod extraction_parse_tests {
         assert!(e.is_eof());
         let e = parse_extraction(r#"{"entities": "none"}"#).unwrap_err();
         assert!(!e.is_eof());
+        // A bare array cut off at the output cap is truncation too. Reporting the
+        // object form's error ("map, expected a sequence") hid that it was.
+        let e = parse_extraction(r#"[{"name":"Leo Szilard","type":"Person"},{"name":"Ein"#)
+            .unwrap_err();
+        assert!(e.is_eof(), "got {e}");
     }
 
     /// One streamed /api/chat line carrying `content`.
