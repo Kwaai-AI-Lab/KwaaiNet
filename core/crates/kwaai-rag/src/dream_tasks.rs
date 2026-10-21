@@ -8,11 +8,77 @@
 //! existing write-back path in dream.rs.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
 use crate::dream::EntityCompletion;
 use crate::graph::{FieldValue, RELATION_TYPES};
+
+// ── Dream compute ─────────────────────────────────────────────────────────────
+
+/// Output cap on every dream completion call.
+pub const DREAM_MAX_TOKENS: u64 = 700;
+
+/// Tokens the dream LLM processed, prompt and generated: the unit a cycle's
+/// compute is measured and budgeted in. For a dense model both cost about
+/// 2 × parameters FLOPs per token, so their sum is a fair compute proxy, and
+/// unlike wall-clock it does not depend on which machine served the call.
+#[derive(Debug, Default)]
+pub struct LlmMeter {
+    pub prompt_tokens: AtomicU64,
+    pub completion_tokens: AtomicU64,
+    /// Calls that returned a body, parseable or not: the compute was spent.
+    pub calls: AtomicU64,
+    /// Calls whose response carried no `usage`; counted at their estimate.
+    pub calls_without_usage: AtomicU64,
+}
+
+impl LlmMeter {
+    pub fn spent(&self) -> u64 {
+        self.prompt_tokens.load(Ordering::Relaxed) + self.completion_tokens.load(Ordering::Relaxed)
+    }
+
+    fn record(&self, response: &serde_json::Value, prompt: &str) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let usage = &response["usage"];
+        match (
+            usage["prompt_tokens"].as_u64(),
+            usage["completion_tokens"].as_u64(),
+        ) {
+            (Some(p), Some(c)) => {
+                self.prompt_tokens.fetch_add(p, Ordering::Relaxed);
+                self.completion_tokens.fetch_add(c, Ordering::Relaxed);
+            }
+            // Without usage the budget would never bind: count the call at its
+            // ceiling and say so in the report.
+            _ => {
+                self.calls_without_usage.fetch_add(1, Ordering::Relaxed);
+                self.prompt_tokens
+                    .fetch_add(estimate_prompt_tokens(prompt.len()), Ordering::Relaxed);
+                self.completion_tokens
+                    .fetch_add(DREAM_MAX_TOKENS, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// About four characters per token for English prose under Llama 3's tokenizer.
+pub fn estimate_prompt_tokens(chars: usize) -> u64 {
+    (chars as u64).div_ceil(4)
+}
+
+tokio::task_local! {
+    /// The meter of the dream cycle a completion task belongs to.
+    pub static LLM_METER: Arc<LlmMeter>;
+}
+
+/// Add a completion response's token usage to the current cycle's meter, if
+/// the call runs inside one (outside a dream cycle it is not metered).
+pub(crate) fn meter_usage(response: &serde_json::Value, prompt: &str) {
+    let _ = LLM_METER.try_with(|m| m.record(response, prompt));
+}
 
 // ── Task dispatch ─────────────────────────────────────────────────────────────
 
@@ -262,7 +328,7 @@ async fn call_llm(prompt: &str, url: &str, model: &str) -> Option<String> {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.25,
-        "max_tokens": 700,
+        "max_tokens": DREAM_MAX_TOKENS,
     });
 
     let resp = tokio::time::timeout(
@@ -282,6 +348,7 @@ async fn call_llm(prompt: &str, url: &str, model: &str) -> Option<String> {
             .await
             .ok()?
             .ok()?;
+    meter_usage(&v, prompt);
 
     Some(
         v["choices"][0]["message"]["content"]
@@ -1426,5 +1493,75 @@ mod ontology_task_tests {
             None,
             "an explicit null fallback is kept"
         );
+    }
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One-shot HTTP server answering a chat completion with `body`.
+    async fn serve_once(body: serde_json::Value) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let _ = socket.read(&mut buf).await;
+            let body = body.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        url
+    }
+
+    fn completion(usage: Option<(u64, u64)>) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "choices": [{ "message": { "role": "assistant", "content": "{}" } }]
+        });
+        if let Some((p, c)) = usage {
+            v["usage"] = serde_json::json!({
+                "prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c
+            });
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn a_metered_call_charges_the_tokens_the_endpoint_reports() {
+        let url = serve_once(completion(Some((1_234, 56)))).await;
+        let meter = Arc::new(LlmMeter::default());
+        let out = LLM_METER
+            .scope(meter.clone(), call_llm("prompt", &url, "m"))
+            .await;
+        assert_eq!(out.as_deref(), Some("{}"));
+        assert_eq!(meter.prompt_tokens.load(Ordering::Relaxed), 1_234);
+        assert_eq!(meter.completion_tokens.load(Ordering::Relaxed), 56);
+        assert_eq!(meter.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(meter.calls_without_usage.load(Ordering::Relaxed), 0);
+        assert_eq!(meter.spent(), 1_290);
+    }
+
+    #[tokio::test]
+    async fn a_response_without_usage_is_charged_its_ceiling_and_flagged() {
+        let url = serve_once(completion(None)).await;
+        let meter = Arc::new(LlmMeter::default());
+        let prompt = "p".repeat(4_000);
+        LLM_METER
+            .scope(meter.clone(), call_llm(&prompt, &url, "m"))
+            .await;
+        assert_eq!(meter.calls_without_usage.load(Ordering::Relaxed), 1);
+        assert_eq!(meter.spent(), 1_000 + DREAM_MAX_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn a_call_outside_a_dream_cycle_is_not_metered_and_does_not_panic() {
+        let url = serve_once(completion(Some((10, 10)))).await;
+        assert_eq!(call_llm("prompt", &url, "m").await.as_deref(), Some("{}"));
     }
 }

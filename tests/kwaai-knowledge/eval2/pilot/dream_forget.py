@@ -4,7 +4,9 @@ consolidated short-term memory cost anything? Plan: projects/kwaai-knowledge/pla
 
 Short-term memory is the chunk store, long-term memory the graph; every eval queries the graph only
 (`rag eval --mode graph-only`, entity cards, no chunk text). From one no-seed cycle-0 graph, three
-arms dream with relation completion, `COMPLETIONS` per cycle:
+arms dream with relation completion, `COMPLETIONS` per cycle, or with `--token-budget B` a fixed
+compute budget of B dream-LLM tokens per cycle (unspendable budget is left unspent, so the x-axis
+can be cumulative tokens: equal units of computation across arms, KBs and stages):
   R   retain   dream may read every chunk on every cycle (marks recorded, not honoured)
   F   forget   `dream run --forget`: chunks an accepted completion already read are withheld
   R2  repeat of R from the same cycle 0, for the run-to-run noise floor
@@ -71,6 +73,7 @@ PCTS = (1, 10, 100)
 ARMS = ("R", "F", "R2")
 CYCLES = 16
 COMPLETIONS = 50     # small steps, so the early rise of graph coverage has resolution
+UNCAPPED = 100_000   # --max-completions under a token budget: the budget is the limit
 WORKERS_PER_URL = 2  # metro-linux sheds load above ~2 concurrent requests
 R2_EVAL_CYCLES = (1, 2, 4, 8, 16)
 KEEP_SNAPSHOTS = {0, *R2_EVAL_CYCLES}  # plus each arm's latest; cards, dream.json, scores always kept
@@ -103,12 +106,15 @@ def questions_of(path: Path) -> list[dict]:
 
 
 class Run:
-    def __init__(self, kb: str, pct: int, urls: list[str], cycles: int):
+    def __init__(self, kb: str, pct: int, urls: list[str], cycles: int, token_budget: int | None = None):
         if kb not in FORGET_KBS:
             raise SystemExit(f"unknown KB {kb}; one of {FORGET_KBS}")
         self.kb, self.pct, self.urls, self.cycles = kb, pct, urls, cycles
+        self.token_budget = token_budget
         self.gold_src = self.source_gold()
-        self.out = OUT_ROOT / f"{kb}_p{pct}"
+        # A budgeted run is a different experiment from a completion-capped one: its own state.
+        # Clone names are shared, so two runs of one KB and pct must not run at once.
+        self.out = OUT_ROOT / (f"{kb}_p{pct}" + (f"_b{token_budget}" if token_budget else ""))
         self.snap_dir, self.dumps, self.logs = self.out / "snapshots", self.out / "dumps", self.out / "logs"
         for d in (self.out, self.snap_dir, self.dumps, self.logs):
             d.mkdir(parents=True, exist_ok=True)
@@ -353,7 +359,8 @@ class Run:
         restore_graph(self.snap(arm, c - 1) if c > 1 else self.snap("0", 0), name)
         args = [BIN, "rag", "dream", "run", "--kb", name, "--model", MODEL,
                 "--inference-urls", ",".join(self.urls), "--workers", str(WORKERS_PER_URL * len(self.urls)),
-                "--max-completions", str(COMPLETIONS)]
+                *(["--max-completions", str(UNCAPPED), "--token-budget", str(self.token_budget)]
+                  if self.token_budget else ["--max-completions", str(COMPLETIONS)])]
         if arm == "F":
             args.append("--forget")
         t0 = time.time()
@@ -381,8 +388,13 @@ class Run:
         outside = sum(cid not in sliced for (cid,) in con.execute("SELECT chunk_id FROM chunk_processed"))
         con.close()
         work = rep["entities_summary_completed"] + rep["entities_type_completed"] + rep["entities_relations_added"]
+        if self.token_budget and rep.get("llm_calls_without_usage"):
+            raise RuntimeError(f"{rep['llm_calls_without_usage']} calls returned no token usage: "
+                               "the cycle's compute is estimated, not measured")
         keys = ("chunks_marked", "chunks_consumed_rejected", "chunks_processed_total", "chunks_total",
-                "entities_evidence_capped", "entities_skipped_forgotten")
+                "entities_evidence_capped", "entities_skipped_forgotten",
+                "llm_prompt_tokens", "llm_completion_tokens", "llm_calls", "llm_calls_without_usage",
+                "token_budget", "items_deferred_by_budget")
         return {"seconds": round(time.time() - t0), "work": work, "saturated": work == 0, "cards": n_cards,
                 "score": score, "marked_outside_slice": outside, **{k: rep.get(k) for k in keys}}
 
@@ -454,7 +466,8 @@ class Run:
 
     # -- the queue -------------------------------------------------------------------------------
     def main(self, score_only: bool) -> None:
-        self.log(f"dream_forget {self.kb} p{self.pct} start; binary {BIN}; urls {self.urls}; gold {self.gold_src.name}")
+        self.log(f"dream_forget {self.kb} p{self.pct} start; binary {BIN}; urls {self.urls}; gold {self.gold_src.name}"
+                 f"; {f'budget {self.token_budget} tokens/cycle' if self.token_budget else f'{COMPLETIONS} completions/cycle'}")
         if not score_only:
             self.step("slice", self.do_slice)
             self.step("c0", self.do_c0)
@@ -482,17 +495,21 @@ def main(argv: list[str]) -> None:
     ap.add_argument("--kb", required=True, choices=FORGET_KBS)
     ap.add_argument("--pct", type=int, required=True, choices=PCTS, help="share of each document in the slice")
     ap.add_argument("--cycles", type=int, default=CYCLES)
+    ap.add_argument("--token-budget", type=int, help="dream-LLM tokens per cycle, replacing the completion cap")
     ap.add_argument("--score", action="store_true", help="only the NLI phase over what exists")
     ap.add_argument("--peers", default=",".join(PEERS),
                     help=f"GPU peers for a public KB (default: all of {sorted(PEERS)}); 'local' for this Mac")
     a = ap.parse_args(argv)
     if not Path(BIN).exists():
         raise SystemExit(f"{BIN} not installed (set KWAAINET_BIN)")
+    if a.token_budget and "--token-budget" not in subprocess.run(
+            [BIN, "rag", "dream", "run", "--help"], capture_output=True, text=True).stdout:
+        raise SystemExit(f"{BIN} predates --token-budget (set KWAAINET_BIN)")
     if a.kb in PRIVATE:
         urls = [LOCAL_URL]
     else:
         urls = [LOCAL_URL if p == "local" else f"p2p://{PEERS[p]}" for p in a.peers.split(",") if p]
-    Run(a.kb, a.pct, urls, a.cycles).main(a.score)
+    Run(a.kb, a.pct, urls, a.cycles, a.token_budget).main(a.score)
 
 
 if __name__ == "__main__":

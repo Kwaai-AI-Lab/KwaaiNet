@@ -1859,6 +1859,14 @@ pub enum DreamAction {
         /// marked either way; this only decides whether the marks are honoured.
         #[arg(long)]
         forget: bool,
+
+        /// Compute budget for the cycle in dream-LLM tokens (prompt + generated,
+        /// as the endpoint reports them). Completions stop being scheduled once
+        /// the next one would pass it, so every cycle is the same amount of
+        /// computation; budget a cycle cannot use is left unspent.
+        /// --max-completions still applies.
+        #[arg(long, value_name = "TOKENS")]
+        token_budget: Option<u64>,
     },
 
     /// Show the last dream cycle report

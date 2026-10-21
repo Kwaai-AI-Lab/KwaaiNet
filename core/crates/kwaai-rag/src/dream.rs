@@ -12,7 +12,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use tokio::sync::{mpsc, Semaphore};
@@ -62,6 +62,14 @@ pub struct DreamConfig {
     /// are honoured.
     #[serde(default)]
     pub forget: bool,
+    /// Compute budget for the cycle, in dream-LLM tokens (prompt + generated;
+    /// `dream_tasks::LlmMeter`). Completions stop being scheduled once spent
+    /// tokens plus the next call's estimate would pass it, so cycles are equal
+    /// units of computation rather than equal counts of completions, whose
+    /// cost varies with their evidence. A budget an arm cannot spend is left
+    /// unspent. `None`: only `max_completions_per_cycle` applies.
+    #[serde(default)]
+    pub token_budget: Option<u64>,
 }
 
 impl Default for DreamConfig {
@@ -76,6 +84,7 @@ impl Default for DreamConfig {
             no_relations: false,
             relation_summary_mode: false,
             forget: false,
+            token_budget: None,
         }
     }
 }
@@ -115,6 +124,23 @@ pub struct DreamReport {
     /// (only under `forget`).
     #[serde(default)]
     pub entities_skipped_forgotten: usize,
+    /// Dream-LLM tokens this cycle (`dream_tasks::LlmMeter`): the cycle's compute.
+    #[serde(default)]
+    pub llm_prompt_tokens: u64,
+    #[serde(default)]
+    pub llm_completion_tokens: u64,
+    #[serde(default)]
+    pub llm_calls: u64,
+    /// Calls with no `usage` in the response, counted at their estimate. Non-zero
+    /// means the token figures above are partly estimated.
+    #[serde(default)]
+    pub llm_calls_without_usage: u64,
+    /// The `token_budget` the cycle ran under, if any.
+    #[serde(default)]
+    pub token_budget: Option<u64>,
+    /// Work items not scheduled because the token budget was reached.
+    #[serde(default)]
+    pub items_deferred_by_budget: usize,
 }
 
 // ── Entity completion ─────────────────────────────────────────────────────────
@@ -311,7 +337,7 @@ pub async fn complete_entity(
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.25,
-        "max_tokens": 700,
+        "max_tokens": crate::dream_tasks::DREAM_MAX_TOKENS,
     });
 
     // 30s was well under what a 700-token completion takes on a remote or busy
@@ -359,6 +385,7 @@ pub async fn complete_entity(
         Ok(Err(e)) => return empty(&format!("decode: {e}")),
         Err(_) => return empty("timeout reading body"),
     };
+    crate::dream_tasks::meter_usage(&v, &prompt);
 
     let content = v["choices"][0]["message"]["content"]
         .as_str()
@@ -486,6 +513,47 @@ fn fields_add_information(
 /// Most chunks a single completion reads as evidence.
 const EVIDENCE_CHUNK_CAP: usize = 20;
 
+/// Prompt tokens a completion carries besides its evidence and the entity's
+/// own text: instructions and, with an ontology, its types and predicates.
+/// Used only to decide whether the next call fits the token budget; the
+/// budget itself is charged the tokens the endpoint reports.
+const PROMPT_OVERHEAD_TOKENS: u64 = 1500;
+
+/// Upper estimate of the tokens one work item will cost, made before its
+/// prompt is built: evidence and entity text, the fixed overhead, and the full
+/// output cap. A map-reduce item (`relation_summary_mode`) makes several calls
+/// and is counted as two outputs, so it is underestimated.
+/// Whether a call estimated at `estimate` tokens may start, given the tokens
+/// already spent or reserved by calls in flight. No budget: always.
+fn fits_budget(budget: Option<u64>, committed: u64, estimate: u64) -> bool {
+    budget.is_none_or(|b| committed + estimate <= b)
+}
+
+/// The estimate a call is scheduled at: once any call this cycle has returned,
+/// the cycle's measured mean per call; before that, the item's static upper
+/// estimate. The static one charges the full output cap and the full prompt
+/// overhead, about 4× a measured NIST call (≈ 660 tokens), and with several
+/// calls reserved at once it stopped a 20k budget at 16.6k. The mean keeps a
+/// cycle within about one call of its budget either way.
+fn call_estimate(spent: u64, calls: u64, static_estimate: u64) -> u64 {
+    if calls == 0 {
+        static_estimate
+    } else {
+        spent.div_ceil(calls)
+    }
+}
+
+fn item_token_estimate(item: &WorkItem) -> u64 {
+    let chars = item.evidence_text.len()
+        + item.description.len()
+        + item.name.len()
+        + item.chunk_texts.iter().map(String::len).sum::<usize>();
+    let outputs = if item.is_full_summary { 2 } else { 1 };
+    crate::dream_tasks::estimate_prompt_tokens(chars)
+        + PROMPT_OVERHEAD_TOKENS
+        + outputs * crate::dream_tasks::DREAM_MAX_TOKENS
+}
+
 /// The chunk ids an entity's completion draws evidence from: its `evidence`
 /// field when populated, else the chunk index, with forgotten chunks removed
 /// from each *before* the choice and before the cap. Filtering after the cap
@@ -537,6 +605,12 @@ pub async fn run_dream_cycle(
         chunks_total: 0,
         entities_evidence_capped: 0,
         entities_skipped_forgotten: 0,
+        llm_prompt_tokens: 0,
+        llm_completion_tokens: 0,
+        llm_calls: 0,
+        llm_calls_without_usage: 0,
+        token_budget: cfg.token_budget,
+        items_deferred_by_budget: 0,
     };
 
     // ── Step 1: Score, collect work items ────────────────────────────────────
@@ -858,8 +932,30 @@ pub async fn run_dream_cycle(
     }
 
     let no_rel = cfg.no_relations;
+    // Compute accounting: every completion task runs inside this meter's scope,
+    // and `reserved` holds the estimates of calls in flight. A permit is only
+    // granted once an earlier call has finished, so the check below sees that
+    // call's actual tokens, not its estimate.
+    let meter = Arc::new(crate::dream_tasks::LlmMeter::default());
+    let reserved = Arc::new(AtomicU64::new(0));
+    let mut scheduled = 0usize;
     for item in work_items {
         let permit = sem.clone().acquire_owned().await.expect("semaphore closed");
+        let estimate = call_estimate(
+            meter.spent(),
+            meter.calls.load(Ordering::Relaxed),
+            item_token_estimate(&item),
+        );
+        if !fits_budget(
+            cfg.token_budget,
+            meter.spent() + reserved.load(Ordering::Relaxed),
+            estimate,
+        ) {
+            report.items_deferred_by_budget = total - scheduled;
+            break;
+        }
+        scheduled += 1;
+        reserved.fetch_add(estimate, Ordering::Relaxed);
         let tx = tx.clone();
         let urls = urls.clone();
         let url_counter = url_counter.clone();
@@ -867,9 +963,10 @@ pub async fn run_dream_cycle(
         let doc_titles = document_titles.clone();
         let doc_ctx = doc_context_arc.clone();
         let ontology = ontology.clone();
+        let task_meter = meter.clone();
+        let task_reserved = reserved.clone();
 
-        tokio::spawn(async move {
-            let _permit = permit;
+        let body = async move {
             let idx = url_counter.fetch_add(1, Ordering::Relaxed) % urls.len().max(1);
             let url = &urls[idx % urls.len()];
 
@@ -941,6 +1038,13 @@ pub async fn run_dream_cycle(
             )
             .await;
             let _ = tx.send(Ok(result)).await;
+        };
+        tokio::spawn(async move {
+            crate::dream_tasks::LLM_METER.scope(task_meter, body).await;
+            // Release the estimate before the permit, so the next check sees
+            // this call's actual tokens and nothing of its reservation.
+            task_reserved.fetch_sub(estimate, Ordering::Relaxed);
+            drop(permit);
         });
     }
     drop(tx);
@@ -950,13 +1054,18 @@ pub async fn run_dream_cycle(
     while let Some(res) = rx.recv().await {
         done += 1;
         if let Some(ref cb) = progress {
-            cb(done, total, "completing");
+            cb(done, scheduled, "completing");
         }
         match res {
             Ok(c) => completions.push(c),
             Err(e) => cycle_errors.push(e.to_string()),
         }
     }
+    // Every task has sent its result, so every metered call has been counted.
+    report.llm_prompt_tokens = meter.prompt_tokens.load(Ordering::Relaxed);
+    report.llm_completion_tokens = meter.completion_tokens.load(Ordering::Relaxed);
+    report.llm_calls = meter.calls.load(Ordering::Relaxed);
+    report.llm_calls_without_usage = meter.calls_without_usage.load(Ordering::Relaxed);
 
     // ── Step 5: Write completions to GraphStore ───────────────────────────────
     {
@@ -1296,6 +1405,45 @@ mod tests {
         assert_eq!(
             accepted_relations(proposed(), false),
             vec![(RELATION_TYPES[0].to_string(), "Target Entity".to_string())]
+        );
+    }
+
+    #[test]
+    fn token_budget_admits_calls_until_the_next_would_pass_it() {
+        assert!(fits_budget(None, u64::MAX / 2, u64::MAX / 2));
+        assert!(fits_budget(Some(10_000), 0, 3_000));
+        assert!(fits_budget(Some(10_000), 7_000, 3_000)); // lands exactly on it
+        assert!(!fits_budget(Some(10_000), 7_001, 3_000));
+        // A single call larger than the whole budget never starts.
+        assert!(!fits_budget(Some(1_000), 0, 2_200));
+    }
+
+    #[test]
+    fn calls_are_estimated_at_the_measured_mean_once_one_has_returned() {
+        assert_eq!(call_estimate(0, 0, 2_500), 2_500);
+        assert_eq!(call_estimate(16_566, 25, 2_500), 663);
+    }
+
+    #[test]
+    fn item_estimate_is_evidence_plus_overhead_plus_the_output_cap() {
+        let item = WorkItem {
+            entity_id: 1,
+            name: "abcd".into(),
+            entity_type: "Person".into(),
+            schema_type: None,
+            description: "x".repeat(396),
+            evidence_text: "y".repeat(4_000),
+            mention_count: 1,
+            chunk_count: 1,
+            evidence_chunk_ids: vec![1],
+            consumed_chunk_ids: vec![1],
+            chunk_texts: vec![],
+            is_full_summary: false,
+        };
+        // (4 + 396 + 4000) / 4 = 1100 prompt tokens.
+        assert_eq!(
+            item_token_estimate(&item),
+            1_100 + PROMPT_OVERHEAD_TOKENS + crate::dream_tasks::DREAM_MAX_TOKENS
         );
     }
 

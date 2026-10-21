@@ -8191,6 +8191,7 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                 no_relations,
                 relation_summary,
                 forget,
+                token_budget,
             } => {
                 let raw_urls: Vec<String> = {
                     let mut v: Vec<String> = inference_urls
@@ -8241,12 +8242,16 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                     no_relations,
                     relation_summary_mode: relation_summary,
                     forget,
+                    token_budget,
                     ..Default::default()
                 };
 
                 print_box_header(&format!("Dream RAG ({})", kb));
                 println!("  Inference: {}", urls.join(", "));
                 println!("  Workers:   {workers}  |  Max completions: {max_completions}");
+                if let Some(b) = token_budget {
+                    println!("  Budget:    {b} dream-LLM tokens this cycle");
+                }
                 if relation_summary {
                     println!(
                         "  Mode:      relation-summary (every entity with >=1 relation, \
@@ -8309,6 +8314,26 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                     report.chunks_total,
                     if forget { "  (forgetting)" } else { "" },
                 );
+                println!(
+                    "  Compute:              {} tokens ({} prompt + {} generated) over {} calls{}",
+                    report.llm_prompt_tokens + report.llm_completion_tokens,
+                    report.llm_prompt_tokens,
+                    report.llm_completion_tokens,
+                    report.llm_calls,
+                    match report.token_budget {
+                        Some(b) => format!(
+                            "  |  budget {b}, {} items deferred",
+                            report.items_deferred_by_budget
+                        ),
+                        None => String::new(),
+                    },
+                );
+                if report.llm_calls_without_usage > 0 {
+                    print_warning(&format!(
+                        "{} calls returned no token usage; counted at their estimate",
+                        report.llm_calls_without_usage
+                    ));
+                }
                 if !report.cycle_errors.is_empty() {
                     println!();
                     print_warning(&format!("{} non-fatal errors:", report.cycle_errors.len()));

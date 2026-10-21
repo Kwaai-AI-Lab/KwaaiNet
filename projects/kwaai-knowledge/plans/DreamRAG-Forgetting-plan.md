@@ -208,3 +208,34 @@ lean on introductions. So the 10% stage already asks nearly every
 question, and coverage of the openings will dominate x at every stage.
 Read a stage-to-stage rise in x with this in mind: it is not evidence of
 consolidation over the whole corpus.
+
+5. **Dream cycles are equal units of computation (2026-10-21).**
+   - The completion cap made a cycle an unequal unit. A completion carries 1
+     to 20 evidence chunks, so its cost varies. The cap is a ceiling, so at 1%
+     F spent nothing from cycle 3 while R kept working.
+   - The unit is now **dream-LLM tokens**, prompt plus generated, taken from
+     each response's `usage`. Tokens are hardware-independent. For a dense 8B
+     model both kinds cost about 2 × parameters FLOPs per token.
+   - Each cycle gets a **fixed budget B** (`dream run --token-budget B`).
+     Completions stop being scheduled once the tokens spent, plus those in
+     flight, plus the next call's estimate would pass B.
+     - The estimate is the cycle's measured mean per call once one has
+       returned.
+     - Live on NIST 1% through metro-linux: a 20,000-token budget spent
+       19,937 tokens over 30 calls.
+     - The first, static-estimate version stopped at 16,566 tokens.
+   - Reza's two decisions:
+     - **(a) Unspendable budget is left unspent.** F's curve ends early on the
+       token axis, and the compute it saves is itself a result. Forced replay
+       from long-term memory is a possible later arm.
+     - **B is fixed across stages**, as sleep does not lengthen after a busier
+       day. 1% / 10% / 100% then become ratios of experience to sleep: the
+       budget exceeds the need at 1%, and pressure appears as the slice grows.
+   - The analysis axis becomes cumulative dream tokens, not cycle index.
+   - The driver's `--token-budget` runs write to `results/dream_forget/<KB>_p<pct>_b<B>/`.
+   - A response without `usage` fails a budgeted step, because the cycle's
+     compute would be estimated rather than measured.
+   - B is not yet chosen. It must leave the 10% stage unsaturated through 16
+     cycles. The live test measured about 660 tokens per call on NIST 1%,
+     with 74 candidate work items at cycle 0.
+   - Later: document sampling strategies (Reza, 2026-10-21).
