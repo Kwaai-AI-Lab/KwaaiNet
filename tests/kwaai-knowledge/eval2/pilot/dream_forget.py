@@ -81,6 +81,12 @@ C0_REPEATS = 2
 GENERATION_FAILURES = ("(error:", "(inference error:", "(no response")
 MIN_FREE_PCT, MIN_FREE_GB = 20, 15
 MIN_GOLD_IN_KB = 0.95
+# Cycle 0's lost chunks: a request lost to a busy peer is re-extracted, up to this many more
+# rounds; parse or truncation losses are deterministic at temperature 0, and tolerated up to
+# this share of the slice (at least one chunk), recorded in the step result.
+C0_RETRY_ROUNDS = 2
+MAX_DETERMINISTIC_LOSS = 0.02
+LOST_CHUNK = re.compile(r"entity extraction error for chunk (-?\d+): (.*)")
 OUT_ROOT = RESULTS.parent / "dream_forget"  # gitignored: D6 results must never be committed
 LIBRARY = KNOWLEDGE_TESTS / "ontologies"
 # The ontology that is the KB's own corpus-scoped one (`schema select --own-corpus`).
@@ -342,23 +348,14 @@ class Run:
             sel += ["--own-corpus", OWN_CORPUS[self.kb]]
         selection = self.run(sel, "build.log")
         t0 = time.time()
-        out = self.run([BIN, "rag", "graph", "build", "--kb", base, "--model", MODEL,
-                        "--inference-urls", ",".join(self.urls), "--workers", str(WORKERS_PER_URL * len(self.urls)),
-                        "--no-relations", "--graph-window", "1", "--reset-graph", "--chunk-ids", str(self.ids_file)],
-                       "build.log", env={"KWAAI_EXTRACTION_TEMPERATURE": "0"})
+        out = self.build(base, self.ids_file, reset=True)
         secs = round(time.time() - t0)
         ont = re.search(r"Ontology:\s+(.+)", out)
         if not ont or ont.group(1).startswith("none stored") or "never resolved" in out:
             raise RuntimeError(f"graph build ran without the selected ontology: {ont.group(0) if ont else 'no header'}")
         # A chunk whose extraction answer was lost has no entities, which caps what dreaming can
         # reach; before the build counted them, cycle-0 graphs silently linked 9-38% of a slice.
-        m = re.search(r"Chunks lost:\s+(\d+) \(parse (\d+) · truncated (\d+) · request (\d+)\)"
-                      r" · all entities filtered: (\d+)", out)
-        if not m:
-            raise RuntimeError("graph build printed no 'Chunks lost' line: binary predates the extraction fix")
-        drops = dict(zip(("lost", "parse", "truncated", "request", "all_filtered"), map(int, m.groups())))
-        if drops["lost"]:
-            raise RuntimeError(f"cycle-0 build lost the extraction of {drops['lost']} chunks: {drops}")
+        drops = self.recover_lost(base, out)
         restore_metadata(self.kb, base)  # --reset-graph drops the document titles `rag eval` uses
         sqlite_copy(self.graph_db(base), self.snap("0", 0))
         check = self.slice_check(self.snap("0", 0))
@@ -370,6 +367,53 @@ class Run:
         chosen = [" ".join(l.split()) for l in selection.splitlines() if "next:" in l]
         return {"seconds": secs, "ontology": ont.group(1).strip(), "selection": chosen, **check,
                 "drops": drops, "score": score}
+
+    def build(self, name: str, ids_file: Path, reset: bool) -> str:
+        return self.run([BIN, "rag", "graph", "build", "--kb", name, "--model", MODEL,
+                         "--inference-urls", ",".join(self.urls),
+                         "--workers", str(WORKERS_PER_URL * len(self.urls)),
+                         "--no-relations", "--graph-window", "1", *(["--reset-graph"] if reset else []),
+                         "--chunk-ids", str(ids_file)],
+                        "build.log", env={"KWAAI_EXTRACTION_TEMPERATURE": "0"})
+
+    @staticmethod
+    def lost_chunks(out: str) -> tuple[dict, dict[int, str]]:
+        """The build's loss counts, and each lost chunk's cause: 'request', 'truncated' or 'parse'."""
+        m = re.search(r"Chunks lost:\s+(\d+) \(parse (\d+) · truncated (\d+) · request (\d+)\)"
+                      r" · all entities filtered: (\d+)", out)
+        if not m:
+            raise RuntimeError("graph build printed no 'Chunks lost' line: binary predates the extraction fix")
+        counts = dict(zip(("lost", "parse", "truncated", "request", "all_filtered"), map(int, m.groups())))
+        causes = {}
+        for cid, msg in LOST_CHUNK.findall(re.sub(r"\x1b\[[0-9;]*m", "", out)):
+            causes[int(cid)] = ("truncated" if "was cut off" in msg
+                                else "parse" if "did not parse" in msg else "request")
+        if len(causes) != counts["lost"]:
+            raise RuntimeError(f"build counted {counts['lost']} lost chunks but named {len(causes)}")
+        return counts, causes
+
+    def recover_lost(self, base: str, out: str) -> dict:
+        """Re-extract chunks lost to requests; tolerate few deterministic losses; else fail."""
+        first, causes = self.lost_chunks(out)
+        rounds = 0
+        while rounds < C0_RETRY_ROUNDS and (retry := [c for c, why in causes.items() if why == "request"]):
+            rounds += 1
+            retry_file = self.out / f"c0_retry{rounds}_chunk_ids.txt"
+            retry_file.write_text("\n".join(map(str, retry)) + "\n")
+            self.log(f"cycle 0: re-extracting {len(retry)} chunks lost to requests (round {rounds})")
+            _, again = self.lost_chunks(self.build(base, retry_file, reset=False))
+            causes = {**{c: w for c, w in causes.items() if c not in retry}, **again}
+        final = {w: sum(v == w for v in causes.values()) for w in ("request", "parse", "truncated")}
+        if final["request"]:
+            raise RuntimeError(f"cycle 0: {final['request']} chunks still lost to requests after {rounds} retries")
+        allowed = max(1, int(MAX_DETERMINISTIC_LOSS * len(self.slice_ids())))
+        if final["parse"] + final["truncated"] > allowed:
+            raise RuntimeError(f"cycle 0 lost {final} chunks' extraction, over the {allowed} tolerated")
+        return {"first_pass": first, "retry_rounds": rounds, "final": final,
+                "lost_chunk_ids": sorted(causes)}
+
+    def slice_ids(self) -> list[int]:
+        return [int(l) for l in self.ids_file.read_text().split("\n") if l and not l.startswith("#")]
 
     def processed(self, name: str) -> dict:
         out = subprocess.run([BIN, "rag", "graph", "processed", "--kb", name, "--json"],
