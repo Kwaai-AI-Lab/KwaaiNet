@@ -106,15 +106,19 @@ def questions_of(path: Path) -> list[dict]:
 
 
 class Run:
-    def __init__(self, kb: str, pct: int, urls: list[str], cycles: int, token_budget: int | None = None):
+    def __init__(self, kb: str, pct: int, urls: list[str], cycles: int, token_budget: int | None = None,
+                 c0_only: bool = False):
         if kb not in FORGET_KBS:
             raise SystemExit(f"unknown KB {kb}; one of {FORGET_KBS}")
         self.kb, self.pct, self.urls, self.cycles = kb, pct, urls, cycles
-        self.token_budget = token_budget
+        self.token_budget, self.c0_only = token_budget, c0_only
         self.gold_src = self.source_gold()
         # A budgeted run is a different experiment from a completion-capped one: its own state.
         # Clone names are shared, so two runs of one KB and pct must not run at once.
-        self.out = OUT_ROOT / (f"{kb}_p{pct}" + (f"_b{token_budget}" if token_budget else ""))
+        # Every budgeted run of a stage starts from one cycle-0 graph, built once by `--c0-only`.
+        self.c0_dir = OUT_ROOT / f"{kb}_p{pct}_c0"
+        self.out = (self.c0_dir if c0_only
+                    else OUT_ROOT / (f"{kb}_p{pct}" + (f"_b{token_budget}" if token_budget else "")))
         self.snap_dir, self.dumps, self.logs = self.out / "snapshots", self.out / "dumps", self.out / "logs"
         for d in (self.out, self.snap_dir, self.dumps, self.logs):
             d.mkdir(parents=True, exist_ok=True)
@@ -307,7 +311,30 @@ class Run:
                                f"the slice, {relations} relations, doc ontologies stored: {bool(ontologies)}")
         return {"chunks_with_entities": len(keys)}
 
+    def reuse_c0(self) -> dict | None:
+        """The stage's shared cycle 0 (`--c0-only`), copied in, if a budgeted run can use it."""
+        if not self.token_budget:
+            return None
+        st = self.c0_dir / "state.json"
+        built = json.loads(st.read_text())["steps"].get("c0", {}) if st.exists() else {}
+        if built.get("status") != "done":
+            return None
+        if (self.c0_dir / "slice_chunk_ids.txt").read_text() != self.ids_file.read_text():
+            raise RuntimeError(f"{self.c0_dir} was built from a different slice")
+        for suffix in (".db", ".cards.jsonl", ".scores.json"):
+            shutil.copy(self.c0_dir / "snapshots" / f"c00{suffix}", self.snap_dir / f"c00{suffix}")
+        base = self.clone_name()
+        clone(self.kb, base)
+        restore_graph(self.snap("0", 0), base)
+        processed = self.processed(base)
+        if processed["processed"] or processed["dream_cycles"]:
+            raise RuntimeError(f"shared cycle-0 graph carries dream state: {processed}")
+        return {"reused": str(self.c0_dir), **built["result"]}
+
     def do_c0(self) -> dict:
+        reused = self.reuse_c0()
+        if reused:
+            return reused
         base = self.clone_name()
         clone(self.kb, base)
         sel = [BIN, "rag", "graph", "schema", "select", "--kb", base, "--library", str(self.library())]
@@ -471,6 +498,9 @@ class Run:
         if not score_only:
             self.step("slice", self.do_slice)
             self.step("c0", self.do_c0)
+            if self.c0_only:
+                self.log("cycle 0 built; stopping (--c0-only)")
+                return
             for rep in range(1, C0_REPEATS + 1):
                 self.step(f"eval:0:c00:r{rep}", lambda rep=rep: self.do_eval("0", 0, rep))
             # Parametric floor: arm "E0" is the empty graph, evaluated like cycle 0.
@@ -496,6 +526,8 @@ def main(argv: list[str]) -> None:
     ap.add_argument("--pct", type=int, required=True, choices=PCTS, help="share of each document in the slice")
     ap.add_argument("--cycles", type=int, default=CYCLES)
     ap.add_argument("--token-budget", type=int, help="dream-LLM tokens per cycle, replacing the completion cap")
+    ap.add_argument("--c0-only", action="store_true",
+                    help="build the stage's shared cycle 0 (in <KB>_p<pct>_c0/) and stop; budgeted runs reuse it")
     ap.add_argument("--score", action="store_true", help="only the NLI phase over what exists")
     ap.add_argument("--peers", default=",".join(PEERS),
                     help=f"GPU peers for a public KB (default: all of {sorted(PEERS)}); 'local' for this Mac")
@@ -509,7 +541,9 @@ def main(argv: list[str]) -> None:
         urls = [LOCAL_URL]
     else:
         urls = [LOCAL_URL if p == "local" else f"p2p://{PEERS[p]}" for p in a.peers.split(",") if p]
-    Run(a.kb, a.pct, urls, a.cycles, a.token_budget).main(a.score)
+    if a.c0_only and (a.token_budget or a.score):
+        raise SystemExit("--c0-only builds cycle 0 only: no --token-budget or --score")
+    Run(a.kb, a.pct, urls, a.cycles, a.token_budget, a.c0_only).main(a.score)
 
 
 if __name__ == "__main__":
