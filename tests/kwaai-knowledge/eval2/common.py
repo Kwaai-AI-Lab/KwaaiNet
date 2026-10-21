@@ -40,6 +40,14 @@ KBS: dict[str, KB] = {
                   "Climate/eval_questions.json", True),
     "Legal": KB("Legal", "Person,Organization,Legislation", "Legal Documents.xlsx",
                 "Legal/eval_questions.json", True),
+    # Eval v3 candidates (2026-09-27): corpora >= 90% clean in corpus_hygiene_20260825. Entity
+    # types are unused in Eval v3, where each KB's ontology decides the vocabulary.
+    "Astrophysics": KB("Astrophysics", "", "Astrophysics - Space Exploration.xlsx",
+                       "Astrophysics/eval_questions.json", True),
+    "NIST": KB("NIST", "", "NIST_AI Security _ Governance.xlsx", "NIST/eval_questions.json", True),
+    # Manhattan re-ingested from source (2026-09-27) with the HTML and PDF-sniffing fixes:
+    # 505 chunks, 99.4% prose, Smyth Report included. Same tracker and questions as Manhattan.
+    "Manhattan_v3": KB("Manhattan_v3", "", "Manhattan Project.xlsx", "Manhattan/eval_questions.json", True),
     # DreamMem is excluded: its tracker's NotebookLM column holds the Climate answers (question/answer
     # vocabulary overlap 0.01 vs 0.44-0.67 elsewhere), so it has no usable gold. Legal replaces it.
     # PythonDocs is excluded from the experiment: 80% of its chunks are HTML markup (56% of all

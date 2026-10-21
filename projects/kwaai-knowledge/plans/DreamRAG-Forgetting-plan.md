@@ -168,3 +168,43 @@ It failed on measurement. Three decisions follow.
 
 Also from the smoke run: 50 completions per cycle take 42–51 s on one GPU
 peer, and a graph-only eval of 20 questions takes 35–53 s.
+4. **Staged at 1% → 10% → 100% of each corpus.**
+   - Each stage is a full end-to-end pass, run before the next is scaled
+     up. `dream_forget.py --pct {1,10,100}` writes to
+     `results/dream_forget/<KB>_p<pct>/`, and its clones are named
+     `<KB>_df<pct>{,R,F,R2,E}`.
+   - Cycle 0 is always built by the driver and never reused from Eval v2.
+     The steps are `graph schema select` from the ontology library, then
+     `graph build --chunk-ids <slice> --no-relations --graph-window 1
+     --reset-graph` at `KWAAI_EXTRACTION_TEMPERATURE=0`. The build header
+     must name the chosen ontology.
+   - The 1% and 10% stages may score against draft (`_verified`) gold. The
+     100% stage refuses to run without frozen gold.
+
+### The slice (2026-10-20, during implementation)
+
+The slice is **the first `pct`% of every document** in reading order,
+rounded up, so that every document contributes even at 1%. It is not one
+prefix of the whole KB. Slice gold keeps the nuggets that have a gold
+passage inside the slice; the questions are those with at least one
+reachable such nugget.
+
+The first design took a single prefix of the KB sorted by `(doc_name,
+chunk_index)`. At 1%, that prefix falls inside the alphabetically first
+document. Questions kept, single prefix → per-document prefix:
+
+| KB | 1% | 10% | 100% |
+|---|---|---|---|
+| Manhattan_v3 | 2 → 10 | 4 → 10 | 14 |
+| Legal | 3 → 13 | 9 → 19 | 20 |
+| NIST | 4 → 12 | 9 → 19 | 19 |
+| Astrophysics | 3 → 10 | 4 → 16 | 17 |
+| D6 (one document) | 10 | 31 | 40 |
+
+**Gold is concentrated in document openings.** For example, 22 of
+Manhattan_v3's 37 reachable nuggets have a gold passage in the first 1%
+of their document. NotebookLM's answers, which the gold is drafted from,
+lean on introductions. So the 10% stage already asks nearly every
+question, and coverage of the openings will dominate x at every stage.
+Read a stage-to-stage rise in x with this in mind: it is not evidence of
+consolidation over the whole corpus.
