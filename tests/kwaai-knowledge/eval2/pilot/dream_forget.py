@@ -75,6 +75,10 @@ CYCLES = 16
 COMPLETIONS = 50     # small steps, so the early rise of graph coverage has resolution
 UNCAPPED = 100_000   # --max-completions under a token budget: the budget is the limit
 WORKERS_PER_URL = 2  # metro-linux sheds load above ~2 concurrent requests
+# Cycle-0 extraction answers run to 3072 tokens and hold a GPU slot far longer than a dream
+# completion: at 2 per peer the Astrophysics 10% build met 808 502/503s and lost 16 chunks
+# after two retry rounds, while both peers answered probes in < 30 ms (2026-10-21).
+BUILD_WORKERS_PER_URL = 1
 R2_EVAL_CYCLES = (1, 2, 4, 8, 16)
 KEEP_SNAPSHOTS = {0, *R2_EVAL_CYCLES}  # plus each arm's latest; cards, dream.json, scores always kept
 C0_REPEATS = 2
@@ -371,7 +375,7 @@ class Run:
     def build(self, name: str, ids_file: Path, reset: bool) -> str:
         return self.run([BIN, "rag", "graph", "build", "--kb", name, "--model", MODEL,
                          "--inference-urls", ",".join(self.urls),
-                         "--workers", str(WORKERS_PER_URL * len(self.urls)),
+                         "--workers", str(BUILD_WORKERS_PER_URL * len(self.urls)),
                          "--no-relations", "--graph-window", "1", *(["--reset-graph"] if reset else []),
                          "--chunk-ids", str(ids_file)],
                         "build.log", env={"KWAAI_EXTRACTION_TEMPERATURE": "0"})
