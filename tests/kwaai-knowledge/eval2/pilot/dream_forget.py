@@ -354,12 +354,14 @@ class Run:
         t0 = time.time()
         out = self.build(base, self.ids_file, reset=True)
         secs = round(time.time() - t0)
+        drops = self.recover_lost(base, out)
+        return self.finish_c0(base, selection, out, secs, drops)
+
+    def finish_c0(self, base: str, selection: str, out: str, secs: int, drops: dict) -> dict:
+        """Cycle 0 after extraction: checks, metadata, snapshot, cards, score."""
         ont = re.search(r"Ontology:\s+(.+)", out)
         if not ont or ont.group(1).startswith("none stored") or "never resolved" in out:
             raise RuntimeError(f"graph build ran without the selected ontology: {ont.group(0) if ont else 'no header'}")
-        # A chunk whose extraction answer was lost has no entities, which caps what dreaming can
-        # reach; before the build counted them, cycle-0 graphs silently linked 9-38% of a slice.
-        drops = self.recover_lost(base, out)
         restore_metadata(self.kb, base)  # --reset-graph drops the document titles `rag eval` uses
         sqlite_copy(self.graph_db(base), self.snap("0", 0))
         check = self.slice_check(self.snap("0", 0))
@@ -407,14 +409,44 @@ class Run:
             self.log(f"cycle 0: re-extracting {len(retry)} chunks lost to requests (round {rounds})")
             _, again = self.lost_chunks(self.build(base, retry_file, reset=False))
             causes = {**{c: w for c, w in causes.items() if c not in retry}, **again}
+        return self.settle_losses(first, causes, rounds)
+
+    def settle_losses(self, first: dict, causes: dict[int, str], rounds: int) -> dict:
+        """Tolerate few lost chunks, or fail. A chunk lost to requests in every one of the
+        1 + C0_RETRY_ROUNDS passes is chunk-specific, not a busy peer: on Astrophysics at 10%
+        the same 7 chunks failed all three passes, several with HTTP 409 from the p2p relay
+        (2026-10-22). It counts with the deterministic losses."""
         final = {w: sum(v == w for v in causes.values()) for w in ("request", "parse", "truncated")}
-        if final["request"]:
-            raise RuntimeError(f"cycle 0: {final['request']} chunks still lost to requests after {rounds} retries")
+        if final["request"] and rounds < C0_RETRY_ROUNDS:
+            raise RuntimeError(f"cycle 0: {final['request']} chunks lost to requests after only {rounds} retries")
         allowed = max(1, int(MAX_DETERMINISTIC_LOSS * len(self.slice_ids())))
-        if final["parse"] + final["truncated"] > allowed:
+        if sum(final.values()) > allowed:
             raise RuntimeError(f"cycle 0 lost {final} chunks' extraction, over the {allowed} tolerated")
         return {"first_pass": first, "retry_rounds": rounds, "final": final,
                 "lost_chunk_ids": sorted(causes)}
+
+    def finalize_c0(self) -> dict:
+        """Finish a cycle 0 whose extraction and retries completed but failed the loss check,
+        from the build already in the clone and its log, without re-extracting. Its result says so."""
+        runs = (self.logs / "build.log").read_text().split("\n$ ")
+        last_reset = max(i for i, r in enumerate(runs)
+                         if r.startswith(BIN) and " graph build " in r.split("\n", 1)[0]
+                         and "--reset-graph" in r.split("\n", 1)[0])
+        selection = runs[last_reset - 1] if " schema select " in runs[last_reset - 1].split("\n", 1)[0] else ""
+        out = runs[last_reset]
+        first, causes = self.lost_chunks(out)
+        rounds = 0
+        for r in runs[last_reset + 1:]:
+            head = r.split("\n", 1)[0]
+            if " graph build " not in head or "--chunk-ids" not in head:
+                continue
+            rounds += 1
+            ids_file = Path(head.split("--chunk-ids ", 1)[1].split()[0])
+            retried = {int(l) for l in ids_file.read_text().split() if l.lstrip("-").isdigit()}
+            _, again = self.lost_chunks(r)
+            causes = {**{c: w for c, w in causes.items() if c not in retried}, **again}
+        drops = {**self.settle_losses(first, causes, rounds), "finalized_from_existing_build": True}
+        return self.finish_c0(self.clone_name(), selection, out, 0, drops)
 
     def slice_ids(self) -> list[int]:
         return [int(l) for l in self.ids_file.read_text().split("\n") if l and not l.startswith("#")]
@@ -584,6 +616,8 @@ def main(argv: list[str]) -> None:
     ap.add_argument("--pct", type=int, required=True, choices=PCTS, help="share of each document in the slice")
     ap.add_argument("--cycles", type=int, default=CYCLES)
     ap.add_argument("--token-budget", type=int, help="dream-LLM tokens per cycle, replacing the completion cap")
+    ap.add_argument("--c0-finalize", action="store_true",
+                    help="finish a --c0-only cycle 0 that failed its loss check, from the build in the clone")
     ap.add_argument("--c0-only", action="store_true",
                     help="build the stage's shared cycle 0 (in <KB>_p<pct>_c0/) and stop; budgeted runs reuse it")
     ap.add_argument("--score", action="store_true", help="only the NLI phase over what exists")
@@ -601,7 +635,14 @@ def main(argv: list[str]) -> None:
         urls = [LOCAL_URL if p == "local" else f"p2p://{PEERS[p]}" for p in a.peers.split(",") if p]
     if a.c0_only and (a.token_budget or a.score):
         raise SystemExit("--c0-only builds cycle 0 only: no --token-budget or --score")
-    Run(a.kb, a.pct, urls, a.cycles, a.token_budget, a.c0_only).main(a.score)
+    run = Run(a.kb, a.pct, urls, a.cycles, a.token_budget, a.c0_only or a.c0_finalize)
+    if a.c0_finalize:
+        if run.st["steps"].get("c0", {}).get("status") == "done":
+            raise SystemExit("cycle 0 is already done")
+        run.st["steps"]["c0"] = {"status": "pending", "attempts": 0}  # a human chose to finalize
+        run.step("c0", run.finalize_c0)
+        return
+    run.main(a.score)
 
 
 if __name__ == "__main__":
