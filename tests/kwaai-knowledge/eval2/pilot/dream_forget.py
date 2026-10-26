@@ -82,6 +82,14 @@ BUILD_WORKERS_PER_URL = 1
 R2_EVAL_CYCLES = (1, 2, 4, 8, 16)
 KEEP_SNAPSHOTS = {0, *R2_EVAL_CYCLES}  # plus each arm's latest; cards, dream.json, scores always kept
 C0_REPEATS = 2
+# What an eval may read besides the graph (Reza, 2026-10-26). "graph-only" runs every cycle;
+# the two chunk views run where a graph snapshot is kept. "unforgotten" is the slice less the
+# chunks this graph marks consolidated, by its own marks in every arm: for F what it can still
+# see, for R and R2 what they would have released. At cycle 0 and on the empty graph nothing
+# is consolidated, so there "unforgotten" is "all" and only "all" is run.
+VIEWS = ("graph-only", "graph+unforgotten", "graph+all")
+CHUNK_VIEWS = VIEWS[1:]
+CHUNK_FILTER = re.compile(r"Chunk filter: (\d+) of (\d+) chunks retrievable \((\d+) listed, (\d+) withheld")
 GENERATION_FAILURES = ("(error:", "(inference error:", "(no response")
 MIN_FREE_PCT, MIN_FREE_GB = 20, 15
 MIN_GOLD_IN_KB = 0.95
@@ -102,12 +110,18 @@ D6_QUESTIONS = Path(os.environ.get("D6_QUESTIONS",
                                    REPO.parent / "KwaaiNet/tests/kwaai-knowledge/d6_eval_questions.json"))
 
 
-def eval_tag(kb: str, pct: int, arm: str, c: int, rep: int) -> str:
+def eval_tag(kb: str, pct: int, arm: str, c: int, rep: int, view: str = "graph-only") -> str:
     """Run tag (and, with ':' -> '_', dump stem) of one eval.
 
     The arm is always explicit: cycle 0 passes "0", the empty-graph floor "E0". Deriving "0" from
     c == 0, as d6_noseed.py does, made the floor overwrite cycle 0's dump."""
-    return f"{kb}_df{pct}:{arm}:c{c:02d}:r{rep}:graph-only"
+    return f"{kb}_df{pct}:{arm}:c{c:02d}:r{rep}:{view}"
+
+
+def eval_key(arm: str, c: int, rep: int, view: str = "graph-only") -> str:
+    """State key of one eval; graph-only keeps the key it had before the chunk views."""
+    key = f"eval:{arm}:c{c:02d}:r{rep}"
+    return key if view == "graph-only" else f"{key}:{view}"
 
 
 def questions_of(path: Path) -> list[dict]:
@@ -172,7 +186,8 @@ class Run:
     def planned(self) -> int:
         dreams = len(ARMS) * self.cycles
         evals = 2 * C0_REPEATS + 1 + sum(len(self.eval_cycles(a)) for a in ARMS)
-        return 2 + dreams + evals + 1
+        chunk_evals = 2 + len(ARMS) * len(self.view_cycles()) * len(CHUNK_VIEWS)
+        return 2 + dreams + evals + chunk_evals + 1
 
     def step(self, key: str, fn):
         s = self.st["steps"].get(key, {})
@@ -235,6 +250,10 @@ class Run:
 
     def snap(self, arm: str, c: int) -> Path:
         return self.snap_dir / ("c00.db" if c == 0 else f"{arm}_c{c:02d}.db")
+
+    def view_cycles(self) -> list[int]:
+        """Cycles whose snapshot is kept, so the chunk views can be evaluated on them."""
+        return [c for c in R2_EVAL_CYCLES if c <= self.cycles]
 
     def eval_cycles(self, arm: str) -> list[int]:
         if arm == "R2":
@@ -532,20 +551,36 @@ class Run:
             raise RuntimeError(f"empty graph still has {left} entities")
         return {"snapshot": str(dst)}
 
-    def do_eval(self, arm: str, c: int, rep: int, snapshot: Path | None = None) -> dict:
+    def do_eval(self, arm: str, c: int, rep: int, snapshot: Path | None = None,
+                view: str = "graph-only") -> dict:
         name = self.clone_name("E")
         clone(self.kb, name)
         restore_graph(snapshot or self.snap(arm, c), name)
-        tag = eval_tag(self.kb, self.pct, arm, c, rep)
+        tag = eval_tag(self.kb, self.pct, arm, c, rep, view)
         stem = tag.replace(":", "_")
         dump = self.dumps / f"{stem}.jsonl"
         dump.unlink(missing_ok=True)  # a retried eval must not append to a partial dump
+        if view == "graph-only":
+            mode = ["--mode", "graph-only"]
+        else:
+            mode = ["--mode", "graph+chunks", "--chunk-ids", str(self.ids_file)]
+            if view == "graph+unforgotten":
+                mode.append("--exclude-consolidated")
         t0 = time.time()
-        self.run([BIN, "rag", "eval", "--kb", name, "--questions", str(self.questions),
-                  "--inference-url", self.urls[(c + rep) % len(self.urls)], "--model", MODEL, "-k", "20", "--mode", "graph-only",
-                  "--output", str(self.dumps / f"{stem}.md"),
-                  "--progress-file", str(self.dumps / f"{stem}.progress.json"),
-                  "--dump-jsonl", str(dump), "--run-tag", tag], "eval.log")
+        out = self.run([BIN, "rag", "eval", "--kb", name, "--questions", str(self.questions),
+                        "--inference-url", self.urls[(c + rep) % len(self.urls)], "--model", MODEL, "-k", "20", *mode,
+                        "--output", str(self.dumps / f"{stem}.md"),
+                        "--progress-file", str(self.dumps / f"{stem}.progress.json"),
+                        "--dump-jsonl", str(dump), "--run-tag", tag], "eval.log")
+        res: dict = {}
+        if view != "graph-only":
+            m = CHUNK_FILTER.search(out)
+            if not m:
+                raise RuntimeError(f"{tag}: the eval did not report its chunk filter")
+            retrievable, kb_chunks, listed, withheld = map(int, m.groups())
+            if listed != len(self.slice_ids()):
+                raise RuntimeError(f"{tag}: {listed} chunks listed, the slice has {len(self.slice_ids())}")
+            res = {"chunks_retrievable": retrievable, "chunks_withheld": withheld}
         recs = read_jsonl(dump)
         bad = [r["qid"] for r in recs if r["answer"].startswith(GENERATION_FAILURES)]
         if bad:
@@ -553,7 +588,7 @@ class Run:
         expected = len(questions_of(self.questions))
         if len(recs) != expected:
             raise RuntimeError(f"{dump.name} has {len(recs)} records, expected {expected}")
-        return {"seconds": round(time.time() - t0), "records": len(recs)}
+        return {"seconds": round(time.time() - t0), "records": len(recs), **res}
 
     def do_score(self) -> dict:
         """NLI phase: graph coverage of every snapshot's cards, then metrics.py over every dump."""
@@ -598,13 +633,22 @@ class Run:
             for rep in range(1, C0_REPEATS + 1):
                 self.step(f"eval:E0:c00:r{rep}",
                           lambda rep=rep: self.do_eval("E0", 0, rep, self.snap_dir / "empty.db"))
+            # Nothing is consolidated yet: "unforgotten" is "all" (see VIEWS). On the empty graph
+            # this is retrieval from the slice's chunks alone.
+            self.step(eval_key("0", 0, 1, "graph+all"), lambda: self.do_eval("0", 0, 1, view="graph+all"))
+            self.step(eval_key("E0", 0, 1, "graph+all"),
+                      lambda: self.do_eval("E0", 0, 1, self.snap_dir / "empty.db", view="graph+all"))
             # Arms interleave cycle by cycle, so a run stopped early still compares R and F at
             # the same depth.
             for c in range(1, self.cycles + 1):
                 for arm in ARMS:
                     self.step(f"dream:{arm}:c{c:02d}", lambda arm=arm, c=c: self.do_dream(arm, c))
                     if c in self.eval_cycles(arm):
-                        self.step(f"eval:{arm}:c{c:02d}:r1", lambda arm=arm, c=c: self.do_eval(arm, c, 1))
+                        self.step(eval_key(arm, c, 1), lambda arm=arm, c=c: self.do_eval(arm, c, 1))
+                    if c in self.view_cycles():
+                        for view in CHUNK_VIEWS:
+                            self.step(eval_key(arm, c, 1, view),
+                                      lambda arm=arm, c=c, view=view: self.do_eval(arm, c, 1, view=view))
         self.st["steps"].pop("score", None)  # always rescore: both phases skip what they already did
         self.step("score", self.do_score)
         self.log("dream_forget finished")

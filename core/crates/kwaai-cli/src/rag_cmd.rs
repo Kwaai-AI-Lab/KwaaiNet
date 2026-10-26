@@ -17,7 +17,10 @@ use kwaai_rag::{
     iterative::retrieve_iterative,
     meta_store::{MetaStore, SyncMeta},
     prompt::{build_chat_messages, ChatMessage},
-    retriever::{retrieve_graph_anchored, retrieve_graph_only, retrieve_hybrid, RetrieveConfig},
+    retriever::{
+        retrieve_graph_anchored, retrieve_graph_only, retrieve_hybrid, retrieve_hybrid_within,
+        RetrieveConfig,
+    },
     seed_json,
 };
 
@@ -307,6 +310,8 @@ pub async fn run(args: RagArgs) -> Result<()> {
             semantic_high,
             dump_jsonl,
             run_tag,
+            chunk_ids,
+            exclude_consolidated,
         } => {
             cmd_eval(
                 questions,
@@ -332,6 +337,8 @@ pub async fn run(args: RagArgs) -> Result<()> {
                 semantic_high,
                 dump_jsonl,
                 run_tag,
+                chunk_ids,
+                exclude_consolidated,
             )
             .await
         }
@@ -3757,13 +3764,7 @@ async fn cmd_graph(action: GraphAction, kb: String) -> Result<()> {
                 let total = all_chunks.len();
                 let only_chunk_ids: Option<std::collections::HashSet<i64>> = match &chunk_ids {
                     Some(path) => {
-                        let ids: std::collections::HashSet<i64> = std::fs::read_to_string(path)
-                            .with_context(|| format!("reading {}", path.display()))?
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                            .map(|l| l.parse::<i64>().with_context(|| format!("chunk id `{l}`")))
-                            .collect::<Result<_>>()?;
+                        let ids = read_chunk_id_file(path)?;
                         let in_kb = ids.iter().filter(|id| kb_chunk_ids.contains(id)).count();
                         if in_kb != ids.len() {
                             anyhow::bail!(
@@ -8715,6 +8716,42 @@ struct EvalQuestion {
     numeric_answer: Option<NumericAnswer>,
 }
 
+/// Chunks `--mode graph+chunks` adds to its `top_k` cards: half as many, so the cards
+/// (~7k chars at k=20) and chunks (~1.2k chars each with their sentence window) stay inside
+/// [`EVAL_CONTEXT_CHARS`] and nothing is dropped from the end of the plan.
+fn graph_plus_chunks_k(top_k: usize) -> usize {
+    top_k.div_ceil(2)
+}
+
+/// Alternate cards and chunks, best first, with the leftover cards after. The prompt shows
+/// even ranks first and odd ranks reversed ([`kwaai_rag::prompt::context_order`]), so this
+/// puts the best card first and the best chunk last: both kinds get a prime slot.
+fn interleave_cards_and_chunks(
+    cards: Vec<kwaai_rag::retriever::RetrievedChunk>,
+    chunks: Vec<kwaai_rag::retriever::RetrievedChunk>,
+) -> Vec<kwaai_rag::retriever::RetrievedChunk> {
+    let mut out = Vec::with_capacity(cards.len() + chunks.len());
+    let mut cards = cards.into_iter();
+    let mut chunks = chunks.into_iter();
+    loop {
+        match (cards.next(), chunks.next()) {
+            (None, None) => return out,
+            (card, chunk) => out.extend(card.into_iter().chain(chunk)),
+        }
+    }
+}
+
+/// Chunk ids from a file: one decimal id per line, blank lines and `#` comments skipped.
+fn read_chunk_id_file(path: &std::path::Path) -> Result<std::collections::HashSet<i64>> {
+    std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.parse::<i64>().with_context(|| format!("chunk id `{l}`")))
+        .collect()
+}
+
 /// Character budget for the eval prompt's context block. `--dump-jsonl` reads it
 /// too, so the recorded manifest is the plan the generator actually saw.
 const EVAL_CONTEXT_CHARS: usize = 24_000;
@@ -8744,6 +8781,8 @@ async fn cmd_eval(
     semantic_high: f32,
     dump_jsonl: Option<std::path::PathBuf>,
     run_tag: Option<String>,
+    chunk_ids: Option<std::path::PathBuf>,
+    exclude_consolidated: bool,
 ) -> Result<()> {
     #[cfg(not(feature = "storage"))]
     bail!("RAG requires the 'storage' feature.");
@@ -8902,6 +8941,58 @@ async fn cmd_eval(
             }
         } else {
             mode.as_str()
+        };
+
+        if effective_mode == "graph+chunks" && (rerank || understand) {
+            bail!("--mode graph+chunks takes neither --rerank nor --understand: both rebuild the context it composes");
+        }
+
+        // --chunk-ids / --exclude-consolidated: the chunks retrieval may return. Only the
+        // plain hybrid path honours it, so any mode that reaches chunks another way is refused
+        // rather than silently reading past the list.
+        let chunk_allow: Option<std::collections::HashSet<i64>> = if chunk_ids.is_some()
+            || exclude_consolidated
+        {
+            if !matches!(effective_mode, "vector" | "graph+chunks") || understand {
+                bail!(
+                        "--chunk-ids/--exclude-consolidated need --mode vector or graph+chunks \
+                         (without --understand); mode {effective_mode} retrieves chunks by other paths"
+                    );
+            }
+            let kb_ids: std::collections::HashSet<i64> =
+                meta.all_chunks()?.into_iter().map(|(id, _)| id).collect();
+            let mut allow = match &chunk_ids {
+                Some(path) => {
+                    let ids = read_chunk_id_file(path)?;
+                    let foreign = ids.iter().filter(|id| !kb_ids.contains(id)).count();
+                    if foreign > 0 {
+                        bail!(
+                            "--chunk-ids: {foreign} of {} ids are not chunks of this KB",
+                            ids.len()
+                        );
+                    }
+                    ids
+                }
+                None => kb_ids.clone(),
+            };
+            let listed = allow.len();
+            if exclude_consolidated {
+                let consolidated = GraphStore::open(&rag_cfg.data_dir(), tenant_id)
+                    .context("opening graph store for consolidation marks")?
+                    .processed_chunk_ids()
+                    .context("reading consolidation marks")?;
+                allow.retain(|id| !consolidated.contains(id));
+            }
+            println!(
+                    "  Chunk filter: {} of {} chunks retrievable ({} listed, {} withheld as consolidated)",
+                    allow.len(),
+                    kb_ids.len(),
+                    listed,
+                    listed - allow.len()
+                );
+            Some(allow)
+        } else {
+            None
         };
 
         // --dump-jsonl: one record per question, for offline re-scoring. The graph
@@ -9126,6 +9217,36 @@ async fn cmd_eval(
                 retrieve_graph_only(&q.question, &retrieve_cfg, &embed, &graph)
                     .await
                     .with_context(|| format!("graph-only retrieval for {}", q.id))?
+            } else if effective_mode == "graph+chunks" {
+                // Long-term memory plus what short-term memory still holds: the graph-only
+                // cards, then the best chunks. Failures are errors, as for graph-only.
+                let graph = GraphStore::open(&rag_cfg.data_dir(), tenant_id)
+                    .context("opening graph store")?;
+                let cards = retrieve_graph_only(&q.question, &retrieve_cfg, &embed, &graph)
+                    .await
+                    .with_context(|| format!("graph-only retrieval for {}", q.id))?;
+                let chunk_cfg = RetrieveConfig {
+                    top_k: graph_plus_chunks_k(top_k),
+                    ..retrieve_cfg.clone()
+                };
+                let chunks = match &chunk_allow {
+                    Some(allow) => {
+                        retrieve_hybrid_within(
+                            &q.question,
+                            &chunk_cfg,
+                            &embed,
+                            &meta,
+                            search_fn,
+                            allow,
+                        )
+                        .await
+                    }
+                    None => {
+                        retrieve_hybrid(&q.question, &chunk_cfg, &embed, &meta, search_fn).await
+                    }
+                }
+                .with_context(|| format!("chunk retrieval for {}", q.id))?;
+                interleave_cards_and_chunks(cards, chunks)
             } else if effective_mode == "graph" {
                 let graph = GraphStore::open(&rag_cfg.data_dir(), tenant_id)
                     .context("opening graph store")?;
@@ -9151,6 +9272,10 @@ async fn cmd_eval(
                 )
                 .await
                 .unwrap_or_default()
+            } else if let Some(allow) = &chunk_allow {
+                retrieve_hybrid_within(&q.question, &retrieve_cfg, &embed, &meta, search_fn, allow)
+                    .await
+                    .with_context(|| format!("chunk retrieval for {}", q.id))?
             } else {
                 retrieve_hybrid(&q.question, &retrieve_cfg, &embed, &meta, search_fn)
                     .await
@@ -11345,6 +11470,87 @@ fn vocabulary_report(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod graph_plus_chunks_tests {
+    use super::{
+        graph_plus_chunks_k, interleave_cards_and_chunks, read_chunk_id_file, EVAL_CONTEXT_CHARS,
+    };
+    use kwaai_rag::prompt::{context_order, context_plan};
+    use kwaai_rag::retriever::RetrievedChunk;
+
+    fn item(text: &str) -> RetrievedChunk {
+        RetrievedChunk {
+            chunk_id: None,
+            chunk_meta: serde_json::from_value(serde_json::json!({
+                "doc_name": "d", "chunk_index": 0, "text": text, "surrounding": "",
+                "page_num": null, "ingested_at": "",
+            }))
+            .unwrap(),
+            score: 0.0,
+            source_kb: None,
+            rerank_score: None,
+        }
+    }
+
+    fn texts(v: &[RetrievedChunk]) -> Vec<&str> {
+        v.iter().map(|c| c.chunk_meta.text.as_str()).collect()
+    }
+
+    #[test]
+    fn interleave_alternates_then_appends_the_longer_side() {
+        let cards = ["c1", "c2", "c3", "c4"].map(item).to_vec();
+        let chunks = ["k1", "k2"].map(item).to_vec();
+        let out = interleave_cards_and_chunks(cards, chunks);
+        assert_eq!(texts(&out), ["c1", "k1", "c2", "k2", "c3", "c4"]);
+        let out = interleave_cards_and_chunks(vec![], ["k1", "k2"].map(item).to_vec());
+        assert_eq!(
+            texts(&out),
+            ["k1", "k2"],
+            "an empty graph leaves the chunks alone"
+        );
+    }
+
+    /// The point of interleaving: the prompt puts the best card first and the best
+    /// chunk last, rather than burying every chunk mid-context after the cards.
+    #[test]
+    fn the_best_card_and_the_best_chunk_take_the_two_end_slots() {
+        let cards: Vec<_> = (1..=20).map(|i| item(&format!("c{i}"))).collect();
+        let chunks: Vec<_> = (1..=graph_plus_chunks_k(20))
+            .map(|i| item(&format!("k{i}")))
+            .collect();
+        let out = interleave_cards_and_chunks(cards, chunks);
+        let order = context_order(out.len());
+        assert_eq!(out[order[0]].chunk_meta.text, "c1");
+        assert_eq!(out[*order.last().unwrap()].chunk_meta.text, "k1");
+    }
+
+    /// At the driver's k=20, typical cards (~350 chars) and chunks with their
+    /// sentence window (~1.2k chars) all fit the eval budget: nothing is dropped.
+    #[test]
+    fn twenty_cards_and_their_chunks_fit_the_eval_budget() {
+        let cards: Vec<_> = (0..20).map(|_| item(&"c".repeat(350))).collect();
+        let chunks: Vec<_> = (0..graph_plus_chunks_k(20))
+            .map(|_| item(&"k".repeat(1_250)))
+            .collect();
+        let out = interleave_cards_and_chunks(cards, chunks);
+        assert_eq!(context_plan(&out, EVAL_CONTEXT_CHARS).len(), 30);
+    }
+
+    #[test]
+    fn chunk_id_files_skip_comments_and_reject_junk() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok.txt");
+        std::fs::write(&ok, "# slice\n12\n\n-7\n12\n").unwrap();
+        assert_eq!(
+            read_chunk_id_file(&ok).unwrap(),
+            [12, -7].into_iter().collect()
+        );
+        let bad = dir.path().join("bad.txt");
+        std::fs::write(&bad, "12\nnot-an-id\n").unwrap();
+        assert!(read_chunk_id_file(&bad).is_err());
+    }
 }
 
 #[cfg(test)]

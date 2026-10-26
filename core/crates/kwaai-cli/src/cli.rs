@@ -1678,7 +1678,8 @@ pub enum RagAction {
         /// Retrieval mode: "vector" (hybrid), "graph" (entity-anchored), "auto" (router),
         /// "iterative" (multi-round gap-fill with narration), "smart" (iterative for most queries,
         /// graph+replace for family-relation queries), "graph-only" (entity cards from the graph,
-        /// no chunk text: tests what dreaming moved into long-term memory)
+        /// no chunk text: tests what dreaming moved into long-term memory), "graph+chunks" (the
+        /// graph-only cards followed by the top-k hybrid chunks)
         #[arg(long, default_value = "iterative", value_name = "MODE")]
         mode: String,
 
@@ -1767,6 +1768,18 @@ pub enum RagAction {
         /// Free-form label stored in every --dump-jsonl record (e.g. a snapshot id).
         #[arg(long, value_name = "TAG")]
         run_tag: Option<String>,
+
+        /// Retrieve chunks only from those listed in FILE (one decimal chunk id per line,
+        /// `#` comments), as if no other chunk were stored. Modes "vector" and
+        /// "graph+chunks" only: the other modes reach chunks by paths the list cannot cover.
+        #[arg(long, value_name = "FILE")]
+        chunk_ids: Option<std::path::PathBuf>,
+
+        /// Also withhold the chunks the graph marks consolidated by dreaming (what
+        /// `dream run --forget` hides), leaving the unconsolidated ones. Modes "vector" and
+        /// "graph+chunks" only.
+        #[arg(long)]
+        exclude_consolidated: bool,
     },
 
     /// Autonomous knowledge graph completion (Dream RAG)

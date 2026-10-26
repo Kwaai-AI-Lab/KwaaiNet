@@ -155,6 +155,34 @@ pub async fn retrieve_hybrid(
     meta: &MetaStore,
     search_fn: impl Fn(Vec<f32>, usize) -> Pin<Box<dyn Future<Output = Result<Vec<(i64, f64)>>> + Send>>,
 ) -> Result<Vec<RetrievedChunk>> {
+    hybrid(query, cfg, embed, meta, search_fn, None).await
+}
+
+/// [`retrieve_hybrid`] over the chunks in `allow` only, as if no other chunk were stored.
+///
+/// Both halves search the whole corpus and the lists are filtered before fusion, so the
+/// result is exactly the ranking a store holding only `allow` would give; filtering the
+/// usual top `4 × top_k` candidates instead would leave a small allow-list with few or
+/// none.
+pub async fn retrieve_hybrid_within(
+    query: &str,
+    cfg: &RetrieveConfig,
+    embed: &EmbedClient,
+    meta: &MetaStore,
+    search_fn: impl Fn(Vec<f32>, usize) -> Pin<Box<dyn Future<Output = Result<Vec<(i64, f64)>>> + Send>>,
+    allow: &HashSet<i64>,
+) -> Result<Vec<RetrievedChunk>> {
+    hybrid(query, cfg, embed, meta, search_fn, Some(allow)).await
+}
+
+async fn hybrid(
+    query: &str,
+    cfg: &RetrieveConfig,
+    embed: &EmbedClient,
+    meta: &MetaStore,
+    search_fn: impl Fn(Vec<f32>, usize) -> Pin<Box<dyn Future<Output = Result<Vec<(i64, f64)>>> + Send>>,
+    allow: Option<&HashSet<i64>>,
+) -> Result<Vec<RetrievedChunk>> {
     // Keyword index: the caller's persistent index when provided, else a
     // transient rebuild from all stored chunks (including doc name for
     // title-word discrimination).
@@ -183,12 +211,32 @@ pub async fn retrieve_hybrid(
         _ => embed.embed_one(query).await?,
     };
 
-    let semantic_raw = search_fn(embedding, candidate_k).await?;
-    let keyword_raw = bm25.search(query, candidate_k);
+    let (semantic_raw, keyword_raw) = match allow {
+        None => (
+            search_fn(embedding, candidate_k).await?,
+            bm25.search(query, candidate_k),
+        ),
+        Some(allow) => {
+            let corpus = meta.chunk_count()?;
+            (
+                keep_allowed(search_fn(embedding, corpus).await?, allow, candidate_k),
+                keep_allowed(bm25.search(query, corpus), allow, candidate_k),
+            )
+        }
+    };
 
     // Merge with RRF.
     let merged = rrf_merge(&semantic_raw, &keyword_raw, cfg.top_k * 2);
     assemble_results(merged, cfg, meta)
+}
+
+/// The first `k` hits of a ranked list that are in `allow`, order kept.
+fn keep_allowed(ranked: Vec<(i64, f64)>, allow: &HashSet<i64>, k: usize) -> Vec<(i64, f64)> {
+    ranked
+        .into_iter()
+        .filter(|(id, _)| allow.contains(id))
+        .take(k)
+        .collect()
 }
 
 /// Order the graph side of `retrieve_graph_anchored` before RRF fusion.
@@ -1239,6 +1287,20 @@ mod tests {
             })
             .unwrap();
         (store, dir)
+    }
+
+    /// An allow-list keeps the corpus-wide order of the chunks it admits and fills `k`
+    /// from below the usual candidate window: a slice's best chunk may rank far down.
+    #[test]
+    fn keep_allowed_filters_in_order_and_reaches_past_the_window() {
+        let ranked: Vec<(i64, f64)> = (1..=100).map(|id| (id, 1.0 / id as f64)).collect();
+        let allow: HashSet<i64> = [90, 7, 55, 3].into_iter().collect();
+        let kept = keep_allowed(ranked, &allow, 3);
+        assert_eq!(
+            kept.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![3, 7, 55]
+        );
+        assert_eq!(kept[0].1, 1.0 / 3.0, "scores pass through unchanged");
     }
 
     #[test]

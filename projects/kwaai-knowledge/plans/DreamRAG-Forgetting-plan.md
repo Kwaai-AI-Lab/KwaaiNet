@@ -239,3 +239,48 @@ consolidation over the whole corpus.
      cycles. The live test measured about 660 tokens per call on NIST 1%,
      with 74 candidate work items at cycle 0.
    - Later: document sampling strategies (Reza, 2026-10-21).
+   - **B = 40,000** (Reza, 2026-10-24), from `pilot/calibrate_budget.py`. The 10%
+     stage ran it on Manhattan_v3, D6, Legal and NIST (2026-10-25). F ran out of
+     material at cycles 3 / 5 / 7 / 8, earlier than the calibration predicted
+     (5 / 8 / 13 / 23).
+
+6. **Recall is measured three ways (Reza, 2026-10-26).**
+   - Graph-only recall cannot tell whether forgetting costs anything the
+     chunks would still have supplied. Each eval now has three views:
+     1. **graph-only**: entity cards only, as before. Evaluated every cycle.
+     2. **graph+unforgotten**: the cards, plus hybrid retrieval over the
+        slice's chunks less those this graph marks consolidated
+        (`chunk_processed`).
+     3. **graph+all**: the cards, plus hybrid retrieval over every chunk in
+        the slice.
+   - "Unforgotten" uses each graph's own marks, in every arm. R and R2 mark
+     chunks just as F does; they only do not hide them from their own dreams.
+     So for F the view is what it can still see, and for R and R2 it is what
+     they would have released. R's "nothing forgotten" case is view 3.
+   - "All" means the slice, not the KB. At 100% the two coincide.
+   - At cycle 0 and on the empty graph nothing is consolidated, so views 2
+     and 3 are the same, and only view 3 is run. On the empty graph, view 3
+     is chunk retrieval alone, a reference point that does not depend on the
+     graph.
+   - Views 2 and 3 run where a snapshot is kept: c00, then c01, c02, c04, c08
+     and c16 for each arm. Finished runs gain them by re-running the driver;
+     no dream is repeated.
+   - Code:
+     - `rag eval --mode graph+chunks` takes the graph-only cards (k) and the
+       hybrid chunks (k/2), alternating card and chunk. The prompt's
+       best-at-both-ends ordering then puts the best card first and the best
+       chunk last.
+     - At k = 20 this is about 20k of the 24k-character budget. In the
+       Manhattan_v3 F_c16 smoke test, nothing was dropped.
+     - `--chunk-ids FILE` restricts retrieval to the listed chunks, and
+       `--exclude-consolidated` withholds marked ones.
+     - Both halves of hybrid retrieval search the whole corpus and are then
+       filtered, so the ranking is exactly that of a store holding only the
+       allowed chunks.
+     - Only `--mode vector` and `--mode graph+chunks` accept the filter. Any
+       other mode reaches chunks by other paths and is refused.
+   - All three stages run at B = 40k:
+     - **1%:** cycle 0 is rebuilt with the fixed extraction. The earlier 1%
+       runs used pre-fix cycle-0 graphs, which linked 9–38% of chunks.
+     - **10%:** re-evaluated in place.
+     - **100%:** Legal and D6 only, the two KBs with frozen gold.
