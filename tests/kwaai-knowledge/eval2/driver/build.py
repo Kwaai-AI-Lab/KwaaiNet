@@ -68,7 +68,11 @@ def clone(kb: str, name: str) -> None:
     cfg = cfg_path.read_text()
     src, dst = data_dir(kb), data_dir(name)
     if re.search(rf"(?m)^  {re.escape(name)}:$", cfg):
-        return  # already registered (and copied)
+        # Already registered and copied. A registration whose data was deleted would otherwise
+        # hand the CLI an empty KB that it silently recreates.
+        if not (dst / f"{tenant_of(kb)}.db").exists():
+            raise SystemExit(f"{name} is registered but {dst} has no chunk store; unregister it first")
+        return
     if dst.exists():
         raise SystemExit(f"{dst} exists but {name} is not registered; refusing to overwrite")
     dst.mkdir(parents=True)
