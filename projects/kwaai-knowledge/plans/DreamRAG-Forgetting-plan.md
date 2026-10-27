@@ -284,3 +284,43 @@ consolidation over the whole corpus.
        runs used pre-fix cycle-0 graphs, which linked 9–38% of chunks.
      - **10%:** re-evaluated in place.
      - **100%:** Legal and D6 only, the two KBs with frozen gold.
+
+7. **A chunk is consolidated only when the graph answers it (Reza, 2026-10-27).**
+   - At 10%, withholding the chunks the graph had marked cost recall the graph
+     did not recover. NIST, graph + unforgotten chunks, c00 → c16: R 0.88 →
+     0.38, F 0.88 → 0.29. Graph + all chunks stayed at 0.84–0.93. A mark meant
+     only that an accepted completion had read the chunk, which is not what
+     forgetting assumes.
+   - The capture check (`kwaai-rag/src/capture.rs`, `dream run --capture-check
+     [SHARE]`) runs before marking, on each chunk an accepted completion read
+     that is not yet marked:
+     1. The model writes up to three short question/answer pairs from the
+        chunk, at temperature 0. They are cached per chunk (`chunk_capture`)
+        and reused when the chunk is checked again. A pair whose question
+        already contains every word of its answer is dropped.
+     2. Each question goes to `retrieve_graph_only` (8 cards), the path the
+        graph-only eval uses.
+     3. A second call answers each question from those cards alone, or null.
+        It never sees the reference answers.
+     4. The code, not the model, compares each answer with the reference:
+        every number must appear, plus at least half the content words. An 8B
+        judge asked "is this supported?" over-accepts on entity cards
+        (`project_nli_graph_card_false_positives`).
+     5. The chunk is marked when the share of probes answered reaches SHARE
+        (default 1.0). A chunk with no probes is marked. A chunk whose call
+        failed is not, and the failure is a cycle error.
+   - The check's tokens are metered apart from B and reported as
+     `capture_*_tokens`. B keeps buying the same dreaming with the check on or
+     off. The check's cost is a separate result, not hidden inside B.
+   - It runs in every arm, because every arm marks.
+   - Driver: `--capture-check [SHARE]` with `--token-budget`. The run goes in
+     `<KB>_p<pct>_b<B>_cap<SHARE>/`, with clones `<KB>_df<pct>C<arm>`. It reuses
+     the stage's cycle 0 and can run beside the unchecked run. The binary is
+     `KWAAINET_BIN=~/.cargo/bin/kwaainet-capture` until `kwaainet-forget` is
+     rebuilt.
+   - Smoke test: Manhattan_v3, 10%, F, cycle 1, one peer.
+     - 29 chunks were judged; 3 were marked and 26 kept. Without the check,
+       F marks about 26 of 56 at cycle 1.
+     - 34 of 86 probes were answered.
+     - The check cost 39.9k tokens over 58 calls. The dreaming itself cost
+       31.3k. The check roughly doubles a cycle's compute.

@@ -8206,6 +8206,7 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                 relation_summary,
                 forget,
                 token_budget,
+                capture_check,
             } => {
                 let raw_urls: Vec<String> = {
                     let mut v: Vec<String> = inference_urls
@@ -8257,6 +8258,7 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                     relation_summary_mode: relation_summary,
                     forget,
                     token_budget,
+                    capture_threshold: capture_check,
                     ..Default::default()
                 };
 
@@ -8265,6 +8267,12 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                 println!("  Workers:   {workers}  |  Max completions: {max_completions}");
                 if let Some(b) = token_budget {
                     println!("  Budget:    {b} dream-LLM tokens this cycle");
+                }
+                if let Some(t) = capture_check {
+                    println!(
+                        "  Capture:   a chunk is marked when the graph answers {:.0}% of its probes",
+                        t * 100.0
+                    );
                 }
                 if relation_summary {
                     println!(
@@ -8347,6 +8355,19 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                         "{} calls returned no token usage; counted at their estimate",
                         report.llm_calls_without_usage
                     ));
+                }
+                if report.capture_threshold.is_some() {
+                    println!(
+                        "  Capture check:        {} chunks judged, {} kept unmarked, {} errors  |  \
+                         {}/{} probes answered  |  {} tokens over {} calls (outside the budget)",
+                        report.chunks_capture_checked,
+                        report.chunks_capture_failed,
+                        report.chunks_capture_errors,
+                        report.capture_probes_answered,
+                        report.capture_probes,
+                        report.capture_prompt_tokens + report.capture_completion_tokens,
+                        report.capture_calls,
+                    );
                 }
                 if !report.cycle_errors.is_empty() {
                     println!();

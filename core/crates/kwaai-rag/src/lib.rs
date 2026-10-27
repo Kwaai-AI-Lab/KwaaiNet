@@ -1,6 +1,7 @@
 pub mod axiom_extract;
 pub mod bm25;
 pub mod cache;
+pub mod capture;
 pub mod chunker;
 pub mod doc_schema;
 pub mod document;

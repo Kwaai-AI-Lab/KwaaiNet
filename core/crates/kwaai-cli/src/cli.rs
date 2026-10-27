@@ -1880,6 +1880,15 @@ pub enum DreamAction {
         /// --max-completions still applies.
         #[arg(long, value_name = "TOKENS")]
         token_budget: Option<u64>,
+
+        /// Mark a chunk consolidated only when the graph alone answers what it
+        /// says: the model writes up to three questions from the chunk, each is
+        /// put to graph-only retrieval, and a second call answers from the cards.
+        /// The chunk is marked when at least SHARE of them (default 1.0, all)
+        /// are answered. The check's tokens are reported apart from --token-budget.
+        #[arg(long, value_name = "SHARE", num_args = 0..=1, default_missing_value = "1.0",
+              value_parser = parse_share)]
+        capture_check: Option<f32>,
     },
 
     /// Show the last dream cycle report
@@ -2849,6 +2858,16 @@ pub enum PeersAction {
 }
 
 /// `start` flags are ephemeral and travel by argv, never via config.yaml.
+/// A share in (0, 1], for `dream run --capture-check`.
+fn parse_share(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    if v > 0.0 && v <= 1.0 {
+        Ok(v)
+    } else {
+        Err(format!("{v} is not in (0, 1]"))
+    }
+}
+
 #[cfg(test)]
 mod start_flags_are_ephemeral {
     use super::*;

@@ -1090,7 +1090,8 @@ impl GraphStore {
              CREATE TABLE IF NOT EXISTS entity_timeline_v1 (key BLOB NOT NULL PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS interactions (key BLOB NOT NULL PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS metadata (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS chunk_processed (chunk_id INTEGER NOT NULL PRIMARY KEY, cycle INTEGER NOT NULL, entity_id INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS chunk_processed (chunk_id INTEGER NOT NULL PRIMARY KEY, cycle INTEGER NOT NULL, entity_id INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS chunk_capture (chunk_id INTEGER NOT NULL PRIMARY KEY, probes TEXT NOT NULL, cycle INTEGER, answered INTEGER);",
         )?;
 
         let mut store = Self {
@@ -4838,6 +4839,7 @@ impl GraphStore {
              DELETE FROM entity_timeline_v1;
              DELETE FROM interactions;
              DELETE FROM chunk_processed;
+             DELETE FROM chunk_capture;
              DELETE FROM metadata WHERE key = 'dream_cycle_count';",
         )?;
         self.nodes.clear();
@@ -4883,6 +4885,38 @@ impl GraphStore {
             .query_map([], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<HashSet<i64>>>()?;
         Ok(ids)
+    }
+
+    /// A chunk's capture-check probes (`capture::Probe` list as JSON), if
+    /// written in an earlier cycle. They depend only on the chunk's text.
+    pub fn capture_probes(&self, chunk_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT probes FROM chunk_capture WHERE chunk_id = ?1",
+                params![chunk_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_capture_probes(&self, chunk_id: i64, probes_json: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO chunk_capture (chunk_id, probes) VALUES (?1, ?2)
+             ON CONFLICT(chunk_id) DO UPDATE SET probes = excluded.probes",
+            params![chunk_id, probes_json],
+        )?;
+        Ok(())
+    }
+
+    /// The latest capture verdict for a chunk: how many of its probes the
+    /// graph answered in `cycle`.
+    pub fn record_capture(&self, chunk_id: i64, cycle: u32, answered: usize) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chunk_capture SET cycle = ?2, answered = ?3 WHERE chunk_id = ?1",
+            params![chunk_id, cycle, answered as i64],
+        )?;
+        Ok(())
     }
 
     /// Number of chunks marked processed.

@@ -131,18 +131,21 @@ def questions_of(path: Path) -> list[dict]:
 
 class Run:
     def __init__(self, kb: str, pct: int, urls: list[str], cycles: int, token_budget: int | None = None,
-                 c0_only: bool = False):
+                 c0_only: bool = False, capture: float | None = None):
         if kb not in FORGET_KBS:
             raise SystemExit(f"unknown KB {kb}; one of {FORGET_KBS}")
         self.kb, self.pct, self.urls, self.cycles = kb, pct, urls, cycles
-        self.token_budget, self.c0_only = token_budget, c0_only
+        self.token_budget, self.c0_only, self.capture = token_budget, c0_only, capture
         self.gold_src = self.source_gold()
         # A budgeted run is a different experiment from a completion-capped one: its own state.
         # Clone names are shared, so two runs of one KB and pct must not run at once.
         # Every budgeted run of a stage starts from one cycle-0 graph, built once by `--c0-only`.
         self.c0_dir = OUT_ROOT / f"{kb}_p{pct}_c0"
+        # A capture-checked run (amendment 7) is a third experiment: its own state and clones,
+        # so it can run beside an unchecked run of the same stage.
         self.out = (self.c0_dir if c0_only
-                    else OUT_ROOT / (f"{kb}_p{pct}" + (f"_b{token_budget}" if token_budget else "")))
+                    else OUT_ROOT / (f"{kb}_p{pct}" + (f"_b{token_budget}" if token_budget else "")
+                                     + (f"_cap{capture:g}" if capture else "")))
         self.snap_dir, self.dumps, self.logs = self.out / "snapshots", self.out / "dumps", self.out / "logs"
         for d in (self.out, self.snap_dir, self.dumps, self.logs):
             d.mkdir(parents=True, exist_ok=True)
@@ -243,7 +246,7 @@ class Run:
 
     # -- names and paths -------------------------------------------------------------------------
     def clone_name(self, role: str = "") -> str:
-        return f"{self.kb}_df{self.pct}{role}"
+        return f"{self.kb}_df{self.pct}{'C' if self.capture else ''}{role}"
 
     def graph_db(self, name: str) -> Path:
         return data_dir(name) / f"graph-{tenant_of(name)}.db"
@@ -499,6 +502,8 @@ class Run:
                   if self.token_budget else ["--max-completions", str(COMPLETIONS)])]
         if arm == "F":
             args.append("--forget")
+        if self.capture:
+            args += ["--capture-check", f"{self.capture:g}"]
         t0 = time.time()
         self.run(args, f"dream_{arm}.log")
         report = data_dir(name) / f"dream-report-{tenant_of(name)}.json"
@@ -530,7 +535,9 @@ class Run:
         keys = ("chunks_marked", "chunks_consumed_rejected", "chunks_processed_total", "chunks_total",
                 "entities_evidence_capped", "entities_skipped_forgotten",
                 "llm_prompt_tokens", "llm_completion_tokens", "llm_calls", "llm_calls_without_usage",
-                "token_budget", "items_deferred_by_budget")
+                "token_budget", "items_deferred_by_budget", "capture_threshold", "chunks_capture_checked",
+                "chunks_capture_failed", "chunks_capture_errors", "capture_probes", "capture_probes_answered",
+                "capture_prompt_tokens", "capture_completion_tokens", "capture_calls")
         return {"seconds": round(time.time() - t0), "work": work, "saturated": work == 0, "cards": n_cards,
                 "score": score, "marked_outside_slice": outside, **{k: rep.get(k) for k in keys}}
 
@@ -619,7 +626,8 @@ class Run:
     # -- the queue -------------------------------------------------------------------------------
     def main(self, score_only: bool) -> None:
         self.log(f"dream_forget {self.kb} p{self.pct} start; binary {BIN}; urls {self.urls}; gold {self.gold_src.name}"
-                 f"; {f'budget {self.token_budget} tokens/cycle' if self.token_budget else f'{COMPLETIONS} completions/cycle'}")
+                 f"; {f'budget {self.token_budget} tokens/cycle' if self.token_budget else f'{COMPLETIONS} completions/cycle'}"
+                 f"{f'; capture check {self.capture:g}' if self.capture else ''}")
         if not score_only:
             self.step("slice", self.do_slice)
             self.step("c0", self.do_c0)
@@ -660,6 +668,8 @@ def main(argv: list[str]) -> None:
     ap.add_argument("--pct", type=int, required=True, choices=PCTS, help="share of each document in the slice")
     ap.add_argument("--cycles", type=int, default=CYCLES)
     ap.add_argument("--token-budget", type=int, help="dream-LLM tokens per cycle, replacing the completion cap")
+    ap.add_argument("--capture-check", type=float, nargs="?", const=1.0, metavar="SHARE",
+                    help="mark a chunk consolidated only when the graph answers SHARE of its probes (amendment 7)")
     ap.add_argument("--c0-finalize", action="store_true",
                     help="finish a --c0-only cycle 0 that failed its loss check, from the build in the clone")
     ap.add_argument("--c0-only", action="store_true",
@@ -673,13 +683,21 @@ def main(argv: list[str]) -> None:
     if a.token_budget and "--token-budget" not in subprocess.run(
             [BIN, "rag", "dream", "run", "--help"], capture_output=True, text=True).stdout:
         raise SystemExit(f"{BIN} predates --token-budget (set KWAAINET_BIN)")
+    if a.capture_check is not None:
+        if not 0 < a.capture_check <= 1:
+            raise SystemExit("--capture-check takes a share in (0, 1]")
+        if a.c0_only or not a.token_budget:
+            raise SystemExit("--capture-check is for a budgeted run that reuses the stage's cycle 0")
+        if "--capture-check" not in subprocess.run(
+                [BIN, "rag", "dream", "run", "--help"], capture_output=True, text=True).stdout:
+            raise SystemExit(f"{BIN} predates --capture-check (set KWAAINET_BIN)")
     if a.kb in PRIVATE:
         urls = [LOCAL_URL]
     else:
         urls = [LOCAL_URL if p == "local" else f"p2p://{PEERS[p]}" for p in a.peers.split(",") if p]
     if a.c0_only and (a.token_budget or a.score):
         raise SystemExit("--c0-only builds cycle 0 only: no --token-budget or --score")
-    run = Run(a.kb, a.pct, urls, a.cycles, a.token_budget, a.c0_only or a.c0_finalize)
+    run = Run(a.kb, a.pct, urls, a.cycles, a.token_budget, a.c0_only or a.c0_finalize, a.capture_check)
     if a.c0_finalize:
         if run.st["steps"].get("c0", {}).get("status") == "done":
             raise SystemExit("cycle 0 is already done")

@@ -70,6 +70,13 @@ pub struct DreamConfig {
     /// unspent. `None`: only `max_completions_per_cycle` applies.
     #[serde(default)]
     pub token_budget: Option<u64>,
+    /// Capture check (`capture`): a chunk is marked consolidated only when
+    /// graph-only retrieval answers at least this share of the questions the
+    /// chunk answers. `None` marks every chunk an accepted completion read.
+    /// The check's LLM calls are metered apart from `token_budget`, which keeps
+    /// buying the same dreaming with the check on or off.
+    #[serde(default)]
+    pub capture_threshold: Option<f32>,
 }
 
 impl Default for DreamConfig {
@@ -85,6 +92,7 @@ impl Default for DreamConfig {
             relation_summary_mode: false,
             forget: false,
             token_budget: None,
+            capture_threshold: None,
         }
     }
 }
@@ -141,6 +149,30 @@ pub struct DreamReport {
     /// Work items not scheduled because the token budget was reached.
     #[serde(default)]
     pub items_deferred_by_budget: usize,
+    /// The capture threshold the cycle ran under, if the check was on.
+    #[serde(default)]
+    pub capture_threshold: Option<f32>,
+    /// Chunks the check reached a verdict on, and those it kept unmarked
+    /// because the graph did not answer enough of their probes.
+    #[serde(default)]
+    pub chunks_capture_checked: usize,
+    #[serde(default)]
+    pub chunks_capture_failed: usize,
+    /// Chunks left unmarked because a check call failed or returned no usable reply.
+    #[serde(default)]
+    pub chunks_capture_errors: usize,
+    /// Probes put to the graph this cycle, and how many it answered.
+    #[serde(default)]
+    pub capture_probes: usize,
+    #[serde(default)]
+    pub capture_probes_answered: usize,
+    /// The check's own LLM compute, outside `token_budget`.
+    #[serde(default)]
+    pub capture_prompt_tokens: u64,
+    #[serde(default)]
+    pub capture_completion_tokens: u64,
+    #[serde(default)]
+    pub capture_calls: u64,
 }
 
 // ── Entity completion ─────────────────────────────────────────────────────────
@@ -575,6 +607,185 @@ fn evidence_ids(node_evidence: &[i64], index: &[i64], forgotten: &HashSet<i64>) 
     live(index)
 }
 
+/// The chunks the capture check has to judge: each chunk once, with the first
+/// entity that read it, and none already marked (a mark is never revisited).
+fn capture_candidates(pairs: Vec<(i64, i64)>, already: &HashSet<i64>) -> Vec<(i64, i64)> {
+    let mut seen = HashSet::new();
+    pairs
+        .into_iter()
+        .filter(|(cid, _)| !already.contains(cid) && seen.insert(*cid))
+        .collect()
+}
+
+/// (chunk, entity) pairs grouped by entity, entities in first-seen order, so
+/// marks are written in the order the completions came back.
+fn by_entity(pairs: Vec<(i64, i64)>) -> Vec<(i64, Vec<i64>)> {
+    let mut out: Vec<(i64, Vec<i64>)> = Vec::new();
+    for (cid, eid) in pairs {
+        match out.iter_mut().find(|(e, _)| *e == eid) {
+            Some((_, ids)) => ids.push(cid),
+            None => out.push((eid, vec![cid])),
+        }
+    }
+    out
+}
+
+/// Run the capture check (`crate::capture`) on `candidates` and return the
+/// chunks the graph captured. A chunk whose probes or verdict could not be
+/// obtained is left out: an unchecked chunk is never forgotten.
+#[allow(clippy::too_many_arguments)]
+async fn capture_check(
+    store: &GraphStore,
+    data_dir: &Path,
+    tenant_id: Uuid,
+    embed: &EmbedClient,
+    candidates: &[(i64, i64)],
+    threshold: f32,
+    urls: &[String],
+    model: &str,
+    workers: usize,
+    report: &mut DreamReport,
+    cycle_errors: &mut Vec<String>,
+) -> Result<HashSet<i64>> {
+    use crate::capture;
+    let mut captured = HashSet::new();
+    if candidates.is_empty() || urls.is_empty() {
+        return Ok(captured);
+    }
+    let meter = Arc::new(crate::dream_tasks::LlmMeter::default());
+    let sem = Arc::new(Semaphore::new(workers.max(1)));
+    let ids: Vec<i64> = candidates.iter().map(|(cid, _)| *cid).collect();
+
+    // Probes: cached from an earlier cycle, or written now from the chunk text.
+    let mut probes: HashMap<i64, Vec<capture::Probe>> = HashMap::new();
+    let mut missing: Vec<(i64, String)> = Vec::new();
+    {
+        let meta = MetaStore::open(data_dir, tenant_id).context("open meta store for capture")?;
+        let chunks = meta.get_chunks(&ids)?;
+        for (&cid, chunk) in ids.iter().zip(chunks) {
+            let cached = store
+                .capture_probes(cid)?
+                .and_then(|j| serde_json::from_str::<Vec<capture::Probe>>(&j).ok());
+            match (cached, chunk) {
+                (Some(p), _) => {
+                    probes.insert(cid, p);
+                }
+                (None, Some(c)) => missing.push((cid, c.text)),
+                (None, None) => {
+                    report.chunks_capture_errors += 1;
+                    cycle_errors.push(format!("capture {cid}: chunk text not found"));
+                }
+            }
+        }
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, (cid, text)) in missing.into_iter().enumerate() {
+        let (sem, meter) = (sem.clone(), meter.clone());
+        let (url, model) = (urls[i % urls.len()].clone(), model.to_string());
+        tasks.spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore closed");
+            let p = crate::dream_tasks::LLM_METER
+                .scope(meter, capture::generate_probes(&text, &url, &model))
+                .await;
+            (cid, p)
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((cid, Some(p))) => {
+                store.set_capture_probes(cid, &serde_json::to_string(&p)?)?;
+                probes.insert(cid, p);
+            }
+            Ok((cid, None)) => {
+                report.chunks_capture_errors += 1;
+                cycle_errors.push(format!("capture {cid}: no probes written"));
+            }
+            Err(e) => {
+                report.chunks_capture_errors += 1;
+                cycle_errors.push(format!("capture task: {e}"));
+            }
+        }
+    }
+
+    // Verdicts: each probe's question goes to graph-only retrieval, and the
+    // judge answers from those cards alone.
+    let rcfg = crate::retriever::RetrieveConfig {
+        top_k: capture::CARDS_PER_PROBE,
+        ..Default::default()
+    };
+    let mut judged: Vec<(i64, usize)> = Vec::new(); // (chunk, answered) settled without a call
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, &cid) in ids.iter().enumerate() {
+        let Some(p) = probes.get(&cid) else {
+            continue;
+        };
+        if p.is_empty() {
+            judged.push((cid, 0));
+            continue;
+        }
+        let mut per_probe = Vec::with_capacity(p.len());
+        let mut retrieval_failed = false;
+        for probe in p {
+            match crate::retriever::retrieve_graph_only(&probe.question, &rcfg, embed, store).await
+            {
+                Ok(cards) => per_probe.push(cards.into_iter().map(|c| c.chunk_meta.text).collect()),
+                Err(e) => {
+                    cycle_errors.push(format!("capture {cid}: retrieval: {e}"));
+                    retrieval_failed = true;
+                    break;
+                }
+            }
+        }
+        if retrieval_failed {
+            report.chunks_capture_errors += 1;
+            continue;
+        }
+        let cards = capture::judge_cards(per_probe);
+        if cards.is_empty() {
+            judged.push((cid, 0));
+            continue;
+        }
+        let (sem, meter, p) = (sem.clone(), meter.clone(), p.clone());
+        let (url, model) = (urls[i % urls.len()].clone(), model.to_string());
+        tasks.spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore closed");
+            let answers = crate::dream_tasks::LLM_METER
+                .scope(meter, capture::judge(&p, &cards, &url, &model))
+                .await;
+            (cid, answers.map(|a| capture::answered(&p, &a)))
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((cid, Some(n))) => judged.push((cid, n)),
+            Ok((cid, None)) => {
+                report.chunks_capture_errors += 1;
+                cycle_errors.push(format!("capture {cid}: no verdict"));
+            }
+            Err(e) => {
+                report.chunks_capture_errors += 1;
+                cycle_errors.push(format!("capture task: {e}"));
+            }
+        }
+    }
+    for (cid, answered) in judged {
+        let n = probes.get(&cid).map_or(0, Vec::len);
+        report.chunks_capture_checked += 1;
+        report.capture_probes += n;
+        report.capture_probes_answered += answered;
+        store.record_capture(cid, report.cycle, answered)?;
+        if capture::chunk_captured(n, answered, threshold) {
+            captured.insert(cid);
+        } else {
+            report.chunks_capture_failed += 1;
+        }
+    }
+    report.capture_prompt_tokens = meter.prompt_tokens.load(Ordering::Relaxed);
+    report.capture_completion_tokens = meter.completion_tokens.load(Ordering::Relaxed);
+    report.capture_calls = meter.calls.load(Ordering::Relaxed);
+    Ok(captured)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_dream_cycle(
     data_dir: &Path,
@@ -611,6 +822,15 @@ pub async fn run_dream_cycle(
         llm_calls_without_usage: 0,
         token_budget: cfg.token_budget,
         items_deferred_by_budget: 0,
+        capture_threshold: cfg.capture_threshold,
+        chunks_capture_checked: 0,
+        chunks_capture_failed: 0,
+        chunks_capture_errors: 0,
+        capture_probes: 0,
+        capture_probes_answered: 0,
+        capture_prompt_tokens: 0,
+        capture_completion_tokens: 0,
+        capture_calls: 0,
     };
 
     // ── Step 1: Score, collect work items ────────────────────────────────────
@@ -1218,18 +1438,51 @@ pub async fn run_dream_cycle(
         // A chunk counts as consolidated once a completion that read it wrote
         // something to the graph. Completions that wrote nothing leave their
         // chunks unmarked: nothing was transferred, so nothing may be forgotten.
+        // With the capture check on, the graph must also answer what the chunk
+        // says before it is marked.
+        let mut candidates: Vec<(i64, i64)> = Vec::new();
         for completion in &completions {
             let eid = completion.entity_id;
             let Some(ids) = consumed_by_entity.get(&eid) else {
                 continue;
             };
             if accepted.contains(&eid) {
-                match store.mark_chunks_processed(ids, report.cycle, eid) {
-                    Ok(n) => report.chunks_marked += n,
-                    Err(e) => cycle_errors.push(format!("mark processed {eid}: {e}")),
-                }
+                candidates.extend(ids.iter().map(|&cid| (cid, eid)));
             } else {
                 report.chunks_consumed_rejected += ids.len();
+            }
+        }
+        let candidates = match cfg.capture_threshold {
+            None => candidates,
+            Some(threshold) => {
+                let already = store
+                    .processed_chunk_ids()
+                    .context("read processed chunks")?;
+                let unmarked = capture_candidates(candidates, &already);
+                let captured = capture_check(
+                    &store,
+                    data_dir,
+                    tenant_id,
+                    embed,
+                    &unmarked,
+                    threshold,
+                    &urls,
+                    &model_str,
+                    cfg.workers,
+                    &mut report,
+                    &mut cycle_errors,
+                )
+                .await?;
+                unmarked
+                    .into_iter()
+                    .filter(|(cid, _)| captured.contains(cid))
+                    .collect()
+            }
+        };
+        for (eid, ids) in by_entity(candidates) {
+            match store.mark_chunks_processed(&ids, report.cycle, eid) {
+                Ok(n) => report.chunks_marked += n,
+                Err(e) => cycle_errors.push(format!("mark processed {eid}: {e}")),
             }
         }
         report.chunks_processed_total = store.processed_count().unwrap_or(0);
@@ -1475,6 +1728,26 @@ mod tests {
 
     /// With nothing forgotten the selection is exactly the pre-forgetting one:
     /// the evidence field when populated, else the chunk index.
+    #[test]
+    fn capture_candidates_skip_marked_chunks_and_judge_each_chunk_once() {
+        let already: HashSet<i64> = [2].into_iter().collect();
+        let pairs = vec![(1, 10), (2, 10), (3, 11), (1, 11), (4, 12)];
+        assert_eq!(
+            capture_candidates(pairs, &already),
+            vec![(1, 10), (3, 11), (4, 12)],
+            "chunk 2 is already marked; chunk 1 keeps the first entity that read it"
+        );
+    }
+
+    #[test]
+    fn marks_are_grouped_by_entity_in_completion_order() {
+        let pairs = vec![(1, 10), (3, 11), (2, 10), (4, 12)];
+        assert_eq!(
+            by_entity(pairs),
+            vec![(10, vec![1, 2]), (11, vec![3]), (12, vec![4])]
+        );
+    }
+
     #[test]
     fn evidence_ids_unchanged_when_nothing_forgotten() {
         let none = HashSet::new();

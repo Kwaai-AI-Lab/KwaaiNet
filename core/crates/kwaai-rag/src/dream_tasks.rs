@@ -317,6 +317,16 @@ struct TaskRelation {
 }
 
 async fn call_llm(prompt: &str, url: &str, model: &str) -> Option<String> {
+    call_llm_at(prompt, url, model, 0.25).await
+}
+
+/// `call_llm` at a chosen temperature, metered the same way.
+pub(crate) async fn call_llm_at(
+    prompt: &str,
+    url: &str,
+    model: &str,
+    temperature: f32,
+) -> Option<String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -327,7 +337,7 @@ async fn call_llm(prompt: &str, url: &str, model: &str) -> Option<String> {
     let body = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.25,
+        "temperature": temperature,
         "max_tokens": DREAM_MAX_TOKENS,
     });
 

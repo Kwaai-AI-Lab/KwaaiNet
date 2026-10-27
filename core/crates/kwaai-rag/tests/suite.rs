@@ -3602,6 +3602,28 @@ fn clear_graph_data_drops_marks_and_cycle_count() {
     assert_eq!(g.dream_cycle_count(), 0);
 }
 
+/// Capture-check probes are cached per chunk and outlive a reopen, so a chunk
+/// rechecked in a later cycle is not asked for new ones; a rebuilt graph drops them.
+#[test]
+fn capture_probes_persist_and_clear_with_the_graph() {
+    let dir = TempDir::new().unwrap();
+    {
+        let g = open_graph(&dir);
+        assert_eq!(g.capture_probes(9).unwrap(), None);
+        g.set_capture_probes(9, "[]").unwrap();
+        g.set_capture_probes(9, r#"[{"question":"Q","answer":"A"}]"#)
+            .unwrap();
+        g.record_capture(9, 3, 1).unwrap();
+    }
+    let mut g = open_graph(&dir);
+    assert_eq!(
+        g.capture_probes(9).unwrap().as_deref(),
+        Some(r#"[{"question":"Q","answer":"A"}]"#)
+    );
+    g.clear_graph_data().unwrap();
+    assert_eq!(g.capture_probes(9).unwrap(), None);
+}
+
 /// The experiment restores graph snapshots to rewind a run; the marks must
 /// travel with the snapshot, or a restored c0 would still remember forgetting.
 #[test]
