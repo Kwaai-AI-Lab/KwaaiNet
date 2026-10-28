@@ -173,6 +173,10 @@ pub struct DreamReport {
     pub capture_completion_tokens: u64,
     #[serde(default)]
     pub capture_calls: u64,
+    /// Check errors under the tolerated share: their chunks stay unmarked and
+    /// are checked again next cycle. Above the share they go to `cycle_errors`.
+    #[serde(default)]
+    pub capture_warnings: Vec<String>,
 }
 
 // ── Entity completion ─────────────────────────────────────────────────────────
@@ -652,6 +656,7 @@ async fn capture_check(
     if candidates.is_empty() || urls.is_empty() {
         return Ok(captured);
     }
+    let mut errors: Vec<String> = Vec::new();
     let meter = Arc::new(crate::dream_tasks::LlmMeter::default());
     let sem = Arc::new(Semaphore::new(workers.max(1)));
     let ids: Vec<i64> = candidates.iter().map(|(cid, _)| *cid).collect();
@@ -673,7 +678,7 @@ async fn capture_check(
                 (None, Some(c)) => missing.push((cid, c.text)),
                 (None, None) => {
                     report.chunks_capture_errors += 1;
-                    cycle_errors.push(format!("capture {cid}: chunk text not found"));
+                    errors.push(format!("capture {cid}: chunk text not found"));
                 }
             }
         }
@@ -698,11 +703,11 @@ async fn capture_check(
             }
             Ok((cid, None)) => {
                 report.chunks_capture_errors += 1;
-                cycle_errors.push(format!("capture {cid}: no probes written"));
+                errors.push(format!("capture {cid}: no probes written"));
             }
             Err(e) => {
                 report.chunks_capture_errors += 1;
-                cycle_errors.push(format!("capture task: {e}"));
+                errors.push(format!("capture task: {e}"));
             }
         }
     }
@@ -730,7 +735,7 @@ async fn capture_check(
             {
                 Ok(cards) => per_probe.push(cards.into_iter().map(|c| c.chunk_meta.text).collect()),
                 Err(e) => {
-                    cycle_errors.push(format!("capture {cid}: retrieval: {e}"));
+                    errors.push(format!("capture {cid}: retrieval: {e}"));
                     retrieval_failed = true;
                     break;
                 }
@@ -760,11 +765,11 @@ async fn capture_check(
             Ok((cid, Some(n))) => judged.push((cid, n)),
             Ok((cid, None)) => {
                 report.chunks_capture_errors += 1;
-                cycle_errors.push(format!("capture {cid}: no verdict"));
+                errors.push(format!("capture {cid}: no verdict"));
             }
             Err(e) => {
                 report.chunks_capture_errors += 1;
-                cycle_errors.push(format!("capture task: {e}"));
+                errors.push(format!("capture task: {e}"));
             }
         }
     }
@@ -783,6 +788,11 @@ async fn capture_check(
     report.capture_prompt_tokens = meter.prompt_tokens.load(Ordering::Relaxed);
     report.capture_completion_tokens = meter.completion_tokens.load(Ordering::Relaxed);
     report.capture_calls = meter.calls.load(Ordering::Relaxed);
+    if capture::errors_fail_cycle(errors.len(), ids.len()) {
+        cycle_errors.extend(errors);
+    } else {
+        report.capture_warnings = errors;
+    }
     Ok(captured)
 }
 
@@ -831,6 +841,7 @@ pub async fn run_dream_cycle(
         capture_prompt_tokens: 0,
         capture_completion_tokens: 0,
         capture_calls: 0,
+        capture_warnings: vec![],
     };
 
     // ── Step 1: Score, collect work items ────────────────────────────────────

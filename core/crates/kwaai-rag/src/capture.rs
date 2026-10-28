@@ -27,6 +27,11 @@ pub const MAX_CARD_CHARS: usize = 12_000;
 /// Both check calls run at temperature 0, so a verdict does not depend on the draw.
 pub const CHECK_TEMPERATURE: f32 = 0.0;
 
+/// Judge calls per chunk before it is left without a verdict.
+pub const JUDGE_ATTEMPTS: usize = 2;
+/// Share of checked chunks whose check may fail before the cycle does.
+pub const MAX_ERROR_SHARE: f32 = 0.1;
+
 /// One thing a chunk tells a reader, as a question and its short answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Probe {
@@ -197,6 +202,16 @@ pub fn chunk_captured(probes: usize, answered: usize, threshold: f32) -> bool {
     probes == 0 || answered as f32 >= threshold * probes as f32 - 1e-6
 }
 
+/// Whether a cycle's capture errors are too many to be one-off failures.
+///
+/// A chunk the check could not settle stays unmarked and is checked again next
+/// cycle, so an occasional error only delays its mark. An error on more than
+/// [`MAX_ERROR_SHARE`] of the chunks points at something systematic — a peer
+/// down, a prompt the model cannot follow — and fails the cycle.
+pub fn errors_fail_cycle(errors: usize, chunks: usize) -> bool {
+    errors as f32 > MAX_ERROR_SHARE * chunks as f32 + 1e-6
+}
+
 /// Cards for the judge: each probe's cards in retrieval order, each card once,
 /// cut at [`MAX_CARD_CHARS`] on a card boundary.
 pub fn judge_cards(per_probe: Vec<Vec<String>>) -> Vec<String> {
@@ -232,14 +247,14 @@ pub async fn judge(
     url: &str,
     model: &str,
 ) -> Option<Vec<Option<String>>> {
-    let raw = crate::dream_tasks::call_llm_at(
-        &judge_prompt(probes, cards),
-        url,
-        model,
-        CHECK_TEMPERATURE,
-    )
-    .await?;
-    parse_judge(&raw, probes.len())
+    let prompt = judge_prompt(probes, cards);
+    for _ in 0..JUDGE_ATTEMPTS {
+        let raw = crate::dream_tasks::call_llm_at(&prompt, url, model, CHECK_TEMPERATURE).await;
+        if let Some(answers) = raw.and_then(|r| parse_judge(&r, probes.len())) {
+            return Some(answers);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -262,6 +277,21 @@ mod tests {
         assert_eq!(p.len(), MAX_PROBES);
         assert_eq!(p[0], probe("Who?", "Ada"));
         assert_eq!(p[1], probe("When?", "1843"));
+    }
+
+    /// Regression: two judge replies without a verdict among 63 chunks failed
+    /// the whole NIST capture run at cycle 2, and one among Legal's failed it at
+    /// cycle 1. A few unsettled chunks only stay unmarked; a cycle fails only when
+    /// errors pass the tolerated share.
+    #[test]
+    fn a_few_capture_errors_do_not_fail_the_cycle() {
+        assert!(!errors_fail_cycle(0, 0));
+        assert!(!errors_fail_cycle(2, 63));
+        assert!(!errors_fail_cycle(6, 63));
+        assert!(errors_fail_cycle(7, 63));
+        assert!(!errors_fail_cycle(1, 10));
+        assert!(errors_fail_cycle(1, 9));
+        assert!(errors_fail_cycle(1, 1));
     }
 
     #[test]

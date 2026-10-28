@@ -8369,6 +8369,15 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                         report.capture_calls,
                     );
                 }
+                if !report.capture_warnings.is_empty() {
+                    print_warning(&format!(
+                        "{} chunks left unmarked by check errors (checked again next cycle):",
+                        report.capture_warnings.len()
+                    ));
+                    for e in report.capture_warnings.iter().take(5) {
+                        print_warning(&format!("  {e}"));
+                    }
+                }
                 if !report.cycle_errors.is_empty() {
                     println!();
                     print_warning(&format!("{} non-fatal errors:", report.cycle_errors.len()));
