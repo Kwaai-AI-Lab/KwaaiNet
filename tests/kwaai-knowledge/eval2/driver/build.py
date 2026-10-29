@@ -12,6 +12,7 @@ Resumable: a KB whose c00 snapshot exists is skipped.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 import shutil
@@ -64,6 +65,14 @@ def sqlite_copy(src: Path, dst: Path) -> None:
 
 
 def clone(kb: str, name: str) -> None:
+    # Two drivers cloning at once each read config.yaml, then write it back with only their own
+    # registration: the 10% per-pair lanes started in the same second and lost D6_df10PE.
+    with (KWAAINET_HOME / ".clone.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _clone(kb, name)
+
+
+def _clone(kb: str, name: str) -> None:
     cfg_path = KWAAINET_HOME / "config.yaml"
     cfg = cfg_path.read_text()
     src, dst = data_dir(kb), data_dir(name)
