@@ -40,7 +40,7 @@ def base_kb(kb: str) -> str:
     a staged forgetting clone (NIST_df10, NIST_df10R/F/R2/E; pilot/dream_forget.py) against its
     slice gold, NIST_p10, or its source at 100% (a capture-checked run adds a C: NIST_df10CF); a smoke-run forgetting clone (Manhattan_df,
     Manhattan_dfR/F/R2/E) against its source."""
-    m = re.fullmatch(r"(.+)_df(1|10|100)C?(?:R2|R|F|E)?", kb)
+    m = re.fullmatch(r"(.+)_df(1|10|100)C?P?(?:R2|R|F|E)?", kb)
     if m:
         return m[1] if m[2] == "100" else f"{m[1]}_p{m[2]}"
     kb = re.sub(r"_df(?:R2|R|F|E)?$", "", kb)

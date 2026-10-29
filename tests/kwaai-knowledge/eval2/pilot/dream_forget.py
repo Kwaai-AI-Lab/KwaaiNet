@@ -131,21 +131,23 @@ def questions_of(path: Path) -> list[dict]:
 
 class Run:
     def __init__(self, kb: str, pct: int, urls: list[str], cycles: int, token_budget: int | None = None,
-                 c0_only: bool = False, capture: float | None = None):
+                 c0_only: bool = False, capture: float | None = None, pairs: bool = False):
         if kb not in FORGET_KBS:
             raise SystemExit(f"unknown KB {kb}; one of {FORGET_KBS}")
         self.kb, self.pct, self.urls, self.cycles = kb, pct, urls, cycles
-        self.token_budget, self.c0_only, self.capture = token_budget, c0_only, capture
+        self.token_budget, self.c0_only, self.capture, self.pairs = token_budget, c0_only, capture, pairs
         self.gold_src = self.source_gold()
         # A budgeted run is a different experiment from a completion-capped one: its own state.
         # Clone names are shared, so two runs of one KB and pct must not run at once.
         # Every budgeted run of a stage starts from one cycle-0 graph, built once by `--c0-only`.
         self.c0_dir = OUT_ROOT / f"{kb}_p{pct}_c0"
         # A capture-checked run (amendment 7) is a third experiment: its own state and clones,
-        # so it can run beside an unchecked run of the same stage.
+        # so it can run beside an unchecked run of the same stage. So is one under per-(chunk, entity)
+        # marks (amendment 8): without its own state it would resume a per-chunk run.
         self.out = (self.c0_dir if c0_only
                     else OUT_ROOT / (f"{kb}_p{pct}" + (f"_b{token_budget}" if token_budget else "")
-                                     + (f"_cap{capture:g}" if capture else "")))
+                                     + (f"_cap{capture:g}" if capture else "")
+                                     + ("_pairs" if pairs else "")))
         self.snap_dir, self.dumps, self.logs = self.out / "snapshots", self.out / "dumps", self.out / "logs"
         for d in (self.out, self.snap_dir, self.dumps, self.logs):
             d.mkdir(parents=True, exist_ok=True)
@@ -246,7 +248,7 @@ class Run:
 
     # -- names and paths -------------------------------------------------------------------------
     def clone_name(self, role: str = "") -> str:
-        return f"{self.kb}_df{self.pct}{'C' if self.capture else ''}{role}"
+        return f"{self.kb}_df{self.pct}{'C' if self.capture else ''}{'P' if self.pairs else ''}{role}"
 
     def graph_db(self, name: str) -> Path:
         return data_dir(name) / f"graph-{tenant_of(name)}.db"
@@ -627,7 +629,8 @@ class Run:
     def main(self, score_only: bool) -> None:
         self.log(f"dream_forget {self.kb} p{self.pct} start; binary {BIN}; urls {self.urls}; gold {self.gold_src.name}"
                  f"; {f'budget {self.token_budget} tokens/cycle' if self.token_budget else f'{COMPLETIONS} completions/cycle'}"
-                 f"{f'; capture check {self.capture:g}' if self.capture else ''}")
+                 f"{f'; capture check {self.capture:g}' if self.capture else ''}"
+                 f"{'; per-(chunk, entity) marks' if self.pairs else ''}")
         if not score_only:
             self.step("slice", self.do_slice)
             self.step("c0", self.do_c0)
@@ -670,6 +673,8 @@ def main(argv: list[str]) -> None:
     ap.add_argument("--token-budget", type=int, help="dream-LLM tokens per cycle, replacing the completion cap")
     ap.add_argument("--capture-check", type=float, nargs="?", const=1.0, metavar="SHARE",
                     help="mark a chunk consolidated only when the graph answers SHARE of its probes (amendment 7)")
+    ap.add_argument("--pair-marks", action="store_true",
+                    help="a run under per-(chunk, entity) marks (amendment 8): its own state and clones")
     ap.add_argument("--c0-finalize", action="store_true",
                     help="finish a --c0-only cycle 0 that failed its loss check, from the build in the clone")
     ap.add_argument("--c0-only", action="store_true",
@@ -691,13 +696,20 @@ def main(argv: list[str]) -> None:
         if "--capture-check" not in subprocess.run(
                 [BIN, "rag", "dream", "run", "--help"], capture_output=True, text=True).stdout:
             raise SystemExit(f"{BIN} predates --capture-check (set KWAAINET_BIN)")
+    if a.pair_marks:
+        if a.c0_only or not a.token_budget:
+            raise SystemExit("--pair-marks is for a budgeted run that reuses the stage's cycle 0")
+        if "for that entity" not in subprocess.run(
+                [BIN, "rag", "dream", "run", "--help"], capture_output=True, text=True).stdout:
+            raise SystemExit(f"{BIN} predates per-(chunk, entity) marks (set KWAAINET_BIN)")
     if a.kb in PRIVATE:
         urls = [LOCAL_URL]
     else:
         urls = [LOCAL_URL if p == "local" else f"p2p://{PEERS[p]}" for p in a.peers.split(",") if p]
     if a.c0_only and (a.token_budget or a.score):
         raise SystemExit("--c0-only builds cycle 0 only: no --token-budget or --score")
-    run = Run(a.kb, a.pct, urls, a.cycles, a.token_budget, a.c0_only or a.c0_finalize, a.capture_check)
+    run = Run(a.kb, a.pct, urls, a.cycles, a.token_budget, a.c0_only or a.c0_finalize, a.capture_check,
+              a.pair_marks)
     if a.c0_finalize:
         if run.st["steps"].get("c0", {}).get("status") == "done":
             raise SystemExit("cycle 0 is already done")

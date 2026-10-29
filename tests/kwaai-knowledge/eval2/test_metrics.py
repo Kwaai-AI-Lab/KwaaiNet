@@ -70,6 +70,14 @@ def test_base_kb_maps_capture_checked_clones_to_their_slice_gold() -> None:
     assert [base_kb(k) for k in ("NIST_df10", "NIST_df1R2")] == ["NIST_p10", "NIST_p1"]
 
 
+def test_base_kb_maps_pair_mark_clones_to_their_slice_gold() -> None:
+    """The per-(chunk, entity) runs' clones carry a P after the optional C (NIST_df10PF)."""
+    from metrics import base_kb
+
+    assert [base_kb(k) for k in ("NIST_df10P", "NIST_df10PF", "Legal_df10PR2", "Legal_df10CPF")] == [
+        "NIST_p10", "NIST_p10", "Legal_p10", "Legal_p10"]
+
+
 def test_dream_forget_analysis_end_to_end_on_synthetic_runs() -> None:
     """Synthetic R/F/R2 runs where recall rises with graph coverage and F equals R: H1 slopes are
     positive, the forget term sits at zero, and the plot renders a panel with the y = x ceiling."""
