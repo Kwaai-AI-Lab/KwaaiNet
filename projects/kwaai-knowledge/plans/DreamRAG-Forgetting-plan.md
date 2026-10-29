@@ -324,3 +324,53 @@ consolidation over the whole corpus.
      - 34 of 86 probes were answered.
      - The check cost 39.9k tokens over 58 calls. The dreaming itself cost
        31.3k. The check roughly doubles a cycle's compute.
+   - Result, 10% slice, B = 40k, threshold 1.0 (2026-10-28). The check
+     consolidates almost nothing in either corpus:
+
+     | 10%, arm F, c16 | kept, no check | recall | kept, check | recall |
+     |---|---|---|---|---|
+     | NIST  | 29 / 399 | 0.29 | 392 / 399 | 0.82 |
+     | Legal |  4 / 377 | 0.76 | 372 / 377 | 0.82 |
+
+     The graph answered 15–25% of probes in both. The check removes NIST's
+     loss, but it also refuses Legal, where forgetting cost nothing; it does not
+     tell the corpora apart. It cost 35–107k tokens per cycle, outside B.
+
+8. **A mark is per (chunk, entity) (Reza, 2026-10-28).**
+   - Why: extracting a fact from a chunk does not exhaust it. Under the
+     per-chunk mark, the first accepted completion for *any* entity that read a
+     chunk consolidated it (`chunk_processed`, one row per chunk). Under
+     `--forget` the chunk was then withheld from every other entity it
+     mentions, so F starved its own dreaming, not only its eval. That may be
+     why F's graph never beat R's.
+   - Now:
+     - A completion marks each (chunk, entity) pair it read
+       (`chunk_entity_processed`).
+     - A chunk is consolidated only when every live entity linked to it is
+       marked. A chunk linked to no entity is never consolidated. Its cycle is
+       the latest of those marks.
+     - `--forget` withholds from an entity only the chunks marked for that
+       entity. A chunk read for one entity stays open to the others.
+     - `--exclude-consolidated`, `processed_count` and the report's
+       `chunks_marked` / `chunks_processed_total` count consolidated chunks.
+       `chunk_entity_marks` counts new pairs.
+     - Merging an alias drops its marks rather than passing them to the
+       canonical entity, whose card has not read those chunks. A pruned entity
+       no longer holds a chunk back.
+     - The capture check still judges a chunk, once per cycle, and a verdict
+       marks every unmarked pair of that chunk read that cycle.
+   - Graphs dreamed under the old scheme carry `chunk_processed` rows, which
+     are no longer read. Runs before this amendment are not comparable on
+     marks and are kept under their own binary (`kwaainet-forget`).
+
+   Next steps, not started:
+
+   - **Count facts, not probes.** Extract every claim a chunk makes, not three,
+     and consolidate the chunk only when each claim is in the graph. That is
+     the real coverage test. It costs about a second extraction pass per
+     chunk, so it should be sampled first: on a few hundred chunks, how many
+     claims a chunk holds and what share the graph holds after 16 cycles.
+   - **Separate the two exclusions.** Withholding a chunk from dreaming saves
+     effort; withholding it from retrieval saves storage and is what loses
+     recall. One mark decides both today. Give each its own test and arm, so
+     that a chunk can stop being dreamed over long before it can be forgotten.

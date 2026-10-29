@@ -5201,7 +5201,7 @@ async fn cmd_graph(action: GraphAction, kb: String) -> Result<()> {
                     if json {
                         println!("{}", serde_json::json!({ "cleared": n }));
                     } else {
-                        print_success(&format!("Cleared {n} processed-chunk marks for '{kb}'."));
+                        print_success(&format!("Cleared {n} (chunk, entity) marks for '{kb}'."));
                     }
                     return Ok(());
                 }
@@ -5210,11 +5210,13 @@ async fn cmd_graph(action: GraphAction, kb: String) -> Result<()> {
                 let total = meta.all_chunks()?.len();
                 let processed = store.processed_count()?;
                 let by_cycle = store.processed_by_cycle()?;
+                let pairs = store.processed_pair_count()?;
                 if json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "processed": processed,
+                            "pairs": pairs,
                             "total": total,
                             "dream_cycles": store.dream_cycle_count(),
                             "by_cycle": by_cycle
@@ -5230,7 +5232,8 @@ async fn cmd_graph(action: GraphAction, kb: String) -> Result<()> {
                     } else {
                         0.0
                     };
-                    println!("  Processed: {processed}/{total} ({pct:.1}%)");
+                    println!("  Consolidated: {processed}/{total} ({pct:.1}%)  — every linked entity has read the chunk");
+                    println!("  (chunk, entity) marks: {pairs}");
                     println!("  Dream cycles run: {}", store.dream_cycle_count());
                     for (c, n) in &by_cycle {
                         println!("    cycle {c:>3}: {n}");
@@ -8329,8 +8332,9 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                 println!("  Entities merged:      {}", report.entities_merged);
                 println!("  Entities pruned:      {}", report.entities_pruned);
                 println!(
-                    "  Cycle {}  |  chunks marked: {}  |  processed: {}/{}{}",
+                    "  Cycle {}  |  (chunk, entity) marks: {}  |  chunks consolidated: {}  |  total: {}/{}{}",
                     report.cycle,
+                    report.chunk_entity_marks,
                     report.chunks_marked,
                     report.chunks_processed_total,
                     report.chunks_total,

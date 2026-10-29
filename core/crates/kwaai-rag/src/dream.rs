@@ -113,13 +113,17 @@ pub struct DreamReport {
     /// Which dream cycle this was on this graph (1-based).
     #[serde(default)]
     pub cycle: u32,
-    /// Chunks newly marked processed this cycle.
+    /// Chunks newly consolidated this cycle: the last of their linked entities
+    /// was marked.
     #[serde(default)]
     pub chunks_marked: usize,
+    /// (chunk, entity) marks newly written this cycle.
+    #[serde(default)]
+    pub chunk_entity_marks: usize,
     /// Chunks consumed by completions that wrote nothing — not marked.
     #[serde(default)]
     pub chunks_consumed_rejected: usize,
-    /// Chunks marked processed after this cycle, all cycles included.
+    /// Chunks consolidated after this cycle, all cycles included.
     #[serde(default)]
     pub chunks_processed_total: usize,
     /// Chunks in the KB, processed or not.
@@ -128,8 +132,8 @@ pub struct DreamReport {
     /// Work items whose evidence was cut to `EVIDENCE_CHUNK_CAP` chunks.
     #[serde(default)]
     pub entities_evidence_capped: usize,
-    /// Candidates skipped because every chunk they had was already processed
-    /// (only under `forget`).
+    /// Candidates skipped because every chunk they had was already consolidated
+    /// for them (only under `forget`).
     #[serde(default)]
     pub entities_skipped_forgotten: usize,
     /// Dream-LLM tokens this cycle (`dream_tasks::LlmMeter`): the cycle's compute.
@@ -591,7 +595,8 @@ fn item_token_estimate(item: &WorkItem) -> u64 {
 }
 
 /// The chunk ids an entity's completion draws evidence from: its `evidence`
-/// field when populated, else the chunk index, with forgotten chunks removed
+/// field when populated, else the chunk index, with the chunks already
+/// consolidated for this entity (`forgotten`) removed
 /// from each *before* the choice and before the cap. Filtering after the cap
 /// would let an entity whose first 20 chunks were consolidated starve while
 /// unread chunks remain. Empty means fall back to name search.
@@ -611,13 +616,29 @@ fn evidence_ids(node_evidence: &[i64], index: &[i64], forgotten: &HashSet<i64>) 
     live(index)
 }
 
-/// The chunks the capture check has to judge: each chunk once, with the first
-/// entity that read it, and none already marked (a mark is never revisited).
-fn capture_candidates(pairs: Vec<(i64, i64)>, already: &HashSet<i64>) -> Vec<(i64, i64)> {
+/// The (chunk, entity) pairs the capture check decides: each pair once, and
+/// none already marked (a mark is never revisited).
+fn capture_candidates(
+    pairs: Vec<(i64, i64)>,
+    marked: &HashMap<i64, HashSet<i64>>,
+) -> Vec<(i64, i64)> {
     let mut seen = HashSet::new();
     pairs
         .into_iter()
-        .filter(|(cid, _)| !already.contains(cid) && seen.insert(*cid))
+        .filter(|&(cid, eid)| {
+            !marked.get(&eid).is_some_and(|c| c.contains(&cid)) && seen.insert((cid, eid))
+        })
+        .collect()
+}
+
+/// The chunks behind `pairs`, each once in first-seen order: the check judges
+/// a chunk, not a pair, so a chunk read for several entities costs one verdict.
+fn judged_chunks(pairs: &[(i64, i64)]) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    pairs
+        .iter()
+        .map(|&(cid, _)| cid)
+        .filter(|cid| seen.insert(*cid))
         .collect()
 }
 
@@ -659,7 +680,7 @@ async fn capture_check(
     let mut errors: Vec<String> = Vec::new();
     let meter = Arc::new(crate::dream_tasks::LlmMeter::default());
     let sem = Arc::new(Semaphore::new(workers.max(1)));
-    let ids: Vec<i64> = candidates.iter().map(|(cid, _)| *cid).collect();
+    let ids = judged_chunks(candidates);
 
     // Probes: cached from an earlier cycle, or written now from the chunk text.
     let mut probes: HashMap<i64, Vec<capture::Probe>> = HashMap::new();
@@ -821,6 +842,7 @@ pub async fn run_dream_cycle(
         cycle_errors: vec![],
         cycle: 0,
         chunks_marked: 0,
+        chunk_entity_marks: 0,
         chunks_consumed_rejected: 0,
         chunks_processed_total: 0,
         chunks_total: 0,
@@ -854,13 +876,16 @@ pub async fn run_dream_cycle(
         report.cycle = store
             .bump_dream_cycle_count()
             .context("record dream cycle")?;
-        let forgotten: HashSet<i64> = if cfg.forget {
+        // Under `forget`, each entity is denied only the chunks already
+        // consolidated for it; a chunk read for one entity stays open to the rest.
+        let forgotten_by_entity: HashMap<i64, HashSet<i64>> = if cfg.forget {
             store
-                .processed_chunk_ids()
-                .context("read processed chunks")?
+                .processed_by_entity()
+                .context("read processed marks")?
         } else {
-            HashSet::new()
+            HashMap::new()
         };
+        let no_marks = HashSet::new();
         let document_titles = store.get_document_titles();
         let doc_meta = store.get_doc_metadata();
         let doc_context_line: Option<String> = if doc_meta.is_empty() {
@@ -940,6 +965,7 @@ pub async fn run_dream_cycle(
             if items.len() >= budget {
                 break;
             }
+            let forgotten = forgotten_by_entity.get(&entity_id).unwrap_or(&no_marks);
             let node = match store.get_entity(entity_id) {
                 Some(n) => n,
                 None => continue,
@@ -1016,7 +1042,7 @@ pub async fn run_dream_cycle(
             let ids = evidence_ids(
                 &node.evidence,
                 store.chunks_for_entity(entity_id),
-                &forgotten,
+                forgotten,
             );
             let (chunk_ids, consumed, evidence_text): (Vec<i64>, Vec<i64>, String) = if !ids
                 .is_empty()
@@ -1051,7 +1077,7 @@ pub async fn run_dream_cycle(
                     .join("\n---\n");
                 (ids, consumed, text)
             } else {
-                // An entity whose linked chunks have all been consolidated is done:
+                // An entity whose linked chunks have all been consolidated for it is done:
                 // under `forget` it must not fall through to name search, which
                 // retain never uses for linked entities and which can pick up a
                 // different entity of the same name.
@@ -1466,10 +1492,10 @@ pub async fn run_dream_cycle(
         let candidates = match cfg.capture_threshold {
             None => candidates,
             Some(threshold) => {
-                let already = store
-                    .processed_chunk_ids()
-                    .context("read processed chunks")?;
-                let unmarked = capture_candidates(candidates, &already);
+                let marked = store
+                    .processed_by_entity()
+                    .context("read processed marks")?;
+                let unmarked = capture_candidates(candidates, &marked);
                 let captured = capture_check(
                     &store,
                     data_dir,
@@ -1490,13 +1516,17 @@ pub async fn run_dream_cycle(
                     .collect()
             }
         };
+        let consolidated_before = store.processed_count().unwrap_or(0);
         for (eid, ids) in by_entity(candidates) {
             match store.mark_chunks_processed(&ids, report.cycle, eid) {
-                Ok(n) => report.chunks_marked += n,
+                Ok(n) => report.chunk_entity_marks += n,
                 Err(e) => cycle_errors.push(format!("mark processed {eid}: {e}")),
             }
         }
         report.chunks_processed_total = store.processed_count().unwrap_or(0);
+        report.chunks_marked = report
+            .chunks_processed_total
+            .saturating_sub(consolidated_before);
 
         // ── Guard: a cycle that completed nothing must not still mutate ──────
         //
@@ -1740,14 +1770,16 @@ mod tests {
     /// With nothing forgotten the selection is exactly the pre-forgetting one:
     /// the evidence field when populated, else the chunk index.
     #[test]
-    fn capture_candidates_skip_marked_chunks_and_judge_each_chunk_once() {
-        let already: HashSet<i64> = [2].into_iter().collect();
-        let pairs = vec![(1, 10), (2, 10), (3, 11), (1, 11), (4, 12)];
+    fn capture_candidates_skip_marked_pairs_and_judge_each_chunk_once() {
+        let marked: HashMap<i64, HashSet<i64>> = [(10, set(&[2]))].into_iter().collect();
+        let pairs = vec![(1, 10), (2, 10), (2, 11), (1, 11), (1, 10)];
+        let unmarked = capture_candidates(pairs, &marked);
         assert_eq!(
-            capture_candidates(pairs, &already),
-            vec![(1, 10), (3, 11), (4, 12)],
-            "chunk 2 is already marked; chunk 1 keeps the first entity that read it"
+            unmarked,
+            vec![(1, 10), (2, 11), (1, 11)],
+            "chunk 2 is marked for entity 10 only; it is still open for entity 11"
         );
+        assert_eq!(judged_chunks(&unmarked), vec![1, 2]);
     }
 
     #[test]

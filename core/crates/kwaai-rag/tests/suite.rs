@@ -3562,30 +3562,109 @@ fn render_mermaid_with_interaction_no_panic() {
 // Consolidation marks (simulated forgetting) — DreamRAG-Forgetting-plan.md
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Entities A, B, C; chunk 1 mentions A and B, chunk 2 only A, chunk 3 only C,
+/// chunk 4 nothing.
+fn marks_fixture(g: &mut GraphStore) -> (i64, i64, i64) {
+    let ids: Vec<i64> = ["A", "B", "C"]
+        .iter()
+        .map(|n| {
+            let e = make_entity(n, "Person");
+            let id = e.id;
+            g.upsert_entity(e).unwrap();
+            id
+        })
+        .collect();
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    g.link_chunk(1, &[a, b]).unwrap();
+    g.link_chunk(2, &[a]).unwrap();
+    g.link_chunk(3, &[c]).unwrap();
+    (a, b, c)
+}
+
+/// Regression: a mark was per chunk, so the first entity whose completion read
+/// a chunk consolidated it for every entity it mentions — under `forget` the
+/// others never saw it. A chunk is now consolidated only once every entity
+/// linked to it has read it.
 #[test]
-fn processed_marks_persist_across_reopen_and_first_mark_wins() {
+fn a_chunk_is_consolidated_only_when_every_linked_entity_has_read_it() {
     let dir = TempDir::new().unwrap();
-    {
-        let g = open_graph(&dir);
+    let (a, b) = {
+        let mut g = open_graph(&dir);
+        let (a, b, _) = marks_fixture(&mut g);
         assert_eq!(g.processed_count().unwrap(), 0);
-        assert_eq!(g.mark_chunks_processed(&[1, 2, 3], 1, 10).unwrap(), 3);
-        // A chunk keeps the cycle that first consolidated it.
-        assert_eq!(g.mark_chunks_processed(&[3, 4], 2, 11).unwrap(), 1);
-    }
+        assert_eq!(g.mark_chunks_processed(&[1, 2], 1, a).unwrap(), 2);
+        assert_eq!(
+            g.processed_chunk_ids().unwrap(),
+            [2].into_iter().collect(),
+            "chunk 1 still waits on B"
+        );
+        assert_eq!(g.mark_chunks_processed(&[1], 2, b).unwrap(), 1);
+        // A pair keeps the cycle that first marked it.
+        assert_eq!(g.mark_chunks_processed(&[2], 3, a).unwrap(), 0);
+        (a, b)
+    };
     let g = open_graph(&dir);
-    let ids = g.processed_chunk_ids().unwrap();
-    assert_eq!(ids, [1, 2, 3, 4].into_iter().collect());
-    assert_eq!(g.processed_by_cycle().unwrap(), vec![(1, 3), (2, 1)]);
+    assert_eq!(
+        g.processed_chunk_ids().unwrap(),
+        [1, 2].into_iter().collect()
+    );
+    // Chunk 2 was consolidated in cycle 1, chunk 1 when B read it in cycle 2.
+    assert_eq!(g.processed_by_cycle().unwrap(), vec![(1, 1), (2, 1)]);
+    let by_entity = g.processed_by_entity().unwrap();
+    assert_eq!(by_entity[&a], [1, 2].into_iter().collect());
+    assert_eq!(by_entity[&b], [1].into_iter().collect());
+    assert_eq!(g.processed_pair_count().unwrap(), 3);
+}
+
+/// A chunk no live entity is linked to has nothing in the graph that holds its
+/// content: a name-search read marks the pair but never consolidates the chunk.
+#[test]
+fn a_chunk_linked_to_no_entity_is_never_consolidated() {
+    let dir = TempDir::new().unwrap();
+    let mut g = open_graph(&dir);
+    let (a, _, _) = marks_fixture(&mut g);
+    g.mark_chunks_processed(&[4], 1, a).unwrap();
+    assert!(g.processed_chunk_ids().unwrap().is_empty());
+    assert_eq!(g.processed_pair_count().unwrap(), 1);
+}
+
+/// Merging is conservative: the canonical card has not read the alias's
+/// chunks, so they are no longer consolidated. Pruning is not: a deleted
+/// entity no longer holds a chunk back.
+#[test]
+fn merging_reopens_the_alias_chunks_and_pruning_releases_them() {
+    let dir = TempDir::new().unwrap();
+    let mut g = open_graph(&dir);
+    let (a, b, c) = marks_fixture(&mut g);
+    g.mark_chunks_processed(&[1, 2], 1, a).unwrap();
+    g.mark_chunks_processed(&[1], 1, b).unwrap();
+    assert_eq!(g.processed_count().unwrap(), 2);
+    g.merge_entity_into(a, c).unwrap();
+    assert!(
+        g.processed_chunk_ids().unwrap().is_empty(),
+        "chunks 1 and 2 now wait on C"
+    );
+    assert!(!g.processed_by_entity().unwrap().contains_key(&a));
+
+    let dir = TempDir::new().unwrap();
+    let mut g = open_graph(&dir);
+    let (a, b, _) = marks_fixture(&mut g);
+    g.mark_chunks_processed(&[1], 1, a).unwrap();
+    g.delete_entity(b).unwrap();
+    assert_eq!(g.processed_chunk_ids().unwrap(), [1].into_iter().collect());
 }
 
 #[test]
 fn clear_processed_resets_marks_and_is_safe_when_empty() {
     let dir = TempDir::new().unwrap();
-    let g = open_graph(&dir);
+    let mut g = open_graph(&dir);
+    let (a, _, c) = marks_fixture(&mut g);
     assert_eq!(g.clear_processed().unwrap(), 0);
-    g.mark_chunks_processed(&[7, 8], 1, 1).unwrap();
+    g.mark_chunks_processed(&[2], 1, a).unwrap();
+    g.mark_chunks_processed(&[3], 1, c).unwrap();
     assert_eq!(g.clear_processed().unwrap(), 2);
     assert!(g.processed_chunk_ids().unwrap().is_empty());
+    assert!(g.processed_by_entity().unwrap().is_empty());
 }
 
 /// `graph clear` (and a rebuild from cycle 0) must not inherit an earlier run's
@@ -3594,11 +3673,12 @@ fn clear_processed_resets_marks_and_is_safe_when_empty() {
 fn clear_graph_data_drops_marks_and_cycle_count() {
     let dir = TempDir::new().unwrap();
     let mut g = open_graph(&dir);
+    let (a, _, _) = marks_fixture(&mut g);
     assert_eq!(g.bump_dream_cycle_count().unwrap(), 1);
     assert_eq!(g.bump_dream_cycle_count().unwrap(), 2);
-    g.mark_chunks_processed(&[1], 2, 1).unwrap();
+    g.mark_chunks_processed(&[2], 2, a).unwrap();
     g.clear_graph_data().unwrap();
-    assert_eq!(g.processed_count().unwrap(), 0);
+    assert_eq!(g.processed_pair_count().unwrap(), 0);
     assert_eq!(g.dream_cycle_count(), 0);
 }
 
@@ -3630,9 +3710,11 @@ fn capture_probes_persist_and_clear_with_the_graph() {
 fn copied_graph_db_carries_processed_marks() {
     let src = TempDir::new().unwrap();
     {
-        let g = open_graph(&src);
+        let mut g = open_graph(&src);
+        let (a, _, c) = marks_fixture(&mut g);
         g.bump_dream_cycle_count().unwrap();
-        g.mark_chunks_processed(&[5, 6], 1, 2).unwrap();
+        g.mark_chunks_processed(&[2], 1, a).unwrap();
+        g.mark_chunks_processed(&[3], 1, c).unwrap();
     } // closing the last connection checkpoints the WAL into the .db file
     let dst = TempDir::new().unwrap();
     let name = format!("graph-{}.db", test_tid());
@@ -3640,7 +3722,7 @@ fn copied_graph_db_carries_processed_marks() {
     let g = open_graph(&dst);
     assert_eq!(
         g.processed_chunk_ids().unwrap(),
-        [5, 6].into_iter().collect()
+        [2, 3].into_iter().collect()
     );
     assert_eq!(g.dream_cycle_count(), 1);
 }

@@ -1091,6 +1091,7 @@ impl GraphStore {
              CREATE TABLE IF NOT EXISTS interactions (key BLOB NOT NULL PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS metadata (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS chunk_processed (chunk_id INTEGER NOT NULL PRIMARY KEY, cycle INTEGER NOT NULL, entity_id INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS chunk_entity_processed (chunk_id INTEGER NOT NULL, entity_id INTEGER NOT NULL, cycle INTEGER NOT NULL, PRIMARY KEY (chunk_id, entity_id)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS chunk_capture (chunk_id INTEGER NOT NULL PRIMARY KEY, probes TEXT NOT NULL, cycle INTEGER, answered INTEGER);",
         )?;
 
@@ -2474,6 +2475,7 @@ impl GraphStore {
                 node.description = alias_description;
             }
         }
+        self.drop_processed_marks(alias_id)?;
         // Transfer chunk refs in-memory so callers don't see stale state before rebuild_in_memory()
         let alias_mem_chunks = self.entity_to_chunks.remove(&alias_id).unwrap_or_default();
         for cid in &alias_mem_chunks {
@@ -4839,6 +4841,7 @@ impl GraphStore {
              DELETE FROM entity_timeline_v1;
              DELETE FROM interactions;
              DELETE FROM chunk_processed;
+             DELETE FROM chunk_entity_processed;
              DELETE FROM chunk_capture;
              DELETE FROM metadata WHERE key = 'dream_cycle_count';",
         )?;
@@ -4852,16 +4855,19 @@ impl GraphStore {
 
     // ── Consolidation marks (simulated forgetting) ───────────────────────────
     //
-    // A chunk is "processed" once a dream completion has consumed it as
-    // evidence and written something to the graph. The chunk itself is never
-    // deleted: `dream run --forget` hides processed chunks from later cycles,
-    // which simulates short-term memory being released once its facts are in
-    // the graph, while every run can still start again from the same ingest.
-    // The marks live in the graph DB, so restoring a graph snapshot restores
-    // the forgetting state with it, and clearing the graph clears them.
+    // A mark is per (chunk, entity): a dream completion for the entity read the
+    // chunk as evidence and wrote something to the graph. A chunk is
+    // consolidated only once every entity linked to it has such a mark, so
+    // reading a chunk for one entity no longer spends it for the others. The
+    // chunk itself is never deleted: `dream run --forget` withholds a chunk from
+    // an entity that has already consolidated it, and `--exclude-consolidated`
+    // withholds consolidated chunks from retrieval. The marks live in the graph
+    // DB, so restoring a graph snapshot restores the forgetting state with it,
+    // and clearing the graph clears them. (`chunk_processed`, one mark per
+    // chunk, is the earlier scheme; it is no longer written or read.)
 
-    /// Mark chunks processed by dream `cycle` on behalf of `entity_id`. The
-    /// first mark wins: a chunk keeps the cycle that first consolidated it.
+    /// Mark `chunk_ids` consolidated for `entity_id` by dream `cycle`. The first
+    /// mark of a pair wins. Returns the number of new pairs.
     pub fn mark_chunks_processed(
         &self,
         chunk_ids: &[i64],
@@ -4869,22 +4875,84 @@ impl GraphStore {
         entity_id: i64,
     ) -> Result<usize> {
         let mut stmt = self.conn.prepare_cached(
-            "INSERT OR IGNORE INTO chunk_processed (chunk_id, cycle, entity_id) VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO chunk_entity_processed (chunk_id, entity_id, cycle) VALUES (?1, ?2, ?3)",
         )?;
         let mut added = 0;
         for &cid in chunk_ids {
-            added += stmt.execute(params![cid, cycle, entity_id])?;
+            added += stmt.execute(params![cid, entity_id, cycle])?;
         }
         Ok(added)
     }
 
-    /// Every chunk marked processed so far.
+    /// Every (chunk, entity) mark, as entity -> chunks.
+    pub fn processed_by_entity(&self) -> Result<HashMap<i64, HashSet<i64>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT entity_id, chunk_id FROM chunk_entity_processed")?;
+        let mut out: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (eid, cid) = row?;
+            out.entry(eid).or_default().insert(cid);
+        }
+        Ok(out)
+    }
+
+    /// Number of (chunk, entity) marks.
+    pub fn processed_pair_count(&self) -> Result<usize> {
+        let n: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM chunk_entity_processed", [], |r| {
+                    r.get(0)
+                })?;
+        Ok(n as usize)
+    }
+
+    /// Consolidated chunks with the cycle that consolidated each: the latest
+    /// cycle among the marks of its linked entities. A chunk linked to no
+    /// live entity is never consolidated — nothing in the graph claims its content.
+    fn consolidated_chunks(&self) -> Result<HashMap<i64, u32>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT chunk_id, entity_id, cycle FROM chunk_entity_processed")?;
+        let mut marks: HashMap<i64, HashMap<i64, u32>> = HashMap::new();
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        })? {
+            let (cid, eid, cycle) = row?;
+            marks.entry(cid).or_default().insert(eid, cycle);
+        }
+        let mut out = HashMap::new();
+        for (cid, by_entity) in marks {
+            // Entities deleted since linking (pruned) no longer hold the chunk back.
+            let linked: Vec<i64> = self
+                .chunk_to_entities
+                .get(&cid)
+                .map(|eids| {
+                    eids.iter()
+                        .copied()
+                        .filter(|e| self.nodes.contains_key(e))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if linked.is_empty() {
+                continue;
+            }
+            let cycles: Option<Vec<u32>> =
+                linked.iter().map(|e| by_entity.get(e).copied()).collect();
+            if let Some(c) = cycles.and_then(|c| c.into_iter().max()) {
+                out.insert(cid, c);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every consolidated chunk.
     pub fn processed_chunk_ids(&self) -> Result<HashSet<i64>> {
-        let mut stmt = self.conn.prepare("SELECT chunk_id FROM chunk_processed")?;
-        let ids = stmt
-            .query_map([], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<HashSet<i64>>>()?;
-        Ok(ids)
+        Ok(self.consolidated_chunks()?.into_keys().collect())
     }
 
     /// A chunk's capture-check probes (`capture::Probe` list as JSON), if
@@ -4919,30 +4987,37 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Number of chunks marked processed.
+    /// Number of consolidated chunks.
     pub fn processed_count(&self) -> Result<usize> {
-        let n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM chunk_processed", [], |r| r.get(0))?;
-        Ok(n as usize)
+        Ok(self.consolidated_chunks()?.len())
     }
 
-    /// Processed-chunk counts per dream cycle, ascending by cycle.
+    /// Consolidated-chunk counts per dream cycle, ascending by cycle.
     pub fn processed_by_cycle(&self) -> Result<Vec<(u32, usize)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT cycle, COUNT(*) FROM chunk_processed GROUP BY cycle ORDER BY cycle")?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)? as usize))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        let mut by_cycle: std::collections::BTreeMap<u32, usize> = Default::default();
+        for cycle in self.consolidated_chunks()?.into_values() {
+            *by_cycle.entry(cycle).or_default() += 1;
+        }
+        Ok(by_cycle.into_iter().collect())
     }
 
-    /// Forget nothing: drop every processed mark.
+    /// Forget nothing: drop every mark. Returns the number of pairs dropped.
     pub fn clear_processed(&self) -> Result<usize> {
-        Ok(self.conn.execute("DELETE FROM chunk_processed", [])?)
+        self.conn.execute("DELETE FROM chunk_processed", [])?;
+        Ok(self
+            .conn
+            .execute("DELETE FROM chunk_entity_processed", [])?)
+    }
+
+    /// Drop an entity's marks. A merged-away alias's marks do not pass to the
+    /// canonical entity: its card has not read those chunks, so they stay
+    /// unconsolidated until it does.
+    fn drop_processed_marks(&self, entity_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM chunk_entity_processed WHERE entity_id = ?1",
+            params![entity_id],
+        )?;
+        Ok(())
     }
 
     /// Number of dream cycles that have written to this graph. Stamped onto

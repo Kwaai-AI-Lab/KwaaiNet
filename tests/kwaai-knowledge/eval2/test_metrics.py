@@ -60,6 +60,16 @@ def test_base_kb_maps_forgetting_clones_to_their_source() -> None:
     assert [base_kb(k) for k in ("D6_s10E", "Legal_e2B")] == ["D6_s10", "Legal"]  # unchanged
 
 
+def test_base_kb_maps_capture_checked_clones_to_their_slice_gold() -> None:
+    """Regression: the capture runs' clones carry a C (NIST_df10C, NIST_df10CF), which base_kb did
+    not strip, so the NIST capture run failed at score with "no verified gold for NIST_df10C"."""
+    from metrics import base_kb
+
+    assert [base_kb(k) for k in ("NIST_df10C", "NIST_df10CF", "Legal_df10CR2", "Legal_df100CE")] == [
+        "NIST_p10", "NIST_p10", "Legal_p10", "Legal"]
+    assert [base_kb(k) for k in ("NIST_df10", "NIST_df1R2")] == ["NIST_p10", "NIST_p1"]
+
+
 def test_dream_forget_analysis_end_to_end_on_synthetic_runs() -> None:
     """Synthetic R/F/R2 runs where recall rises with graph coverage and F equals R: H1 slopes are
     positive, the forget term sits at zero, and the plot renders a panel with the y = x ceiling."""

@@ -1775,8 +1775,8 @@ pub enum RagAction {
         #[arg(long, value_name = "FILE")]
         chunk_ids: Option<std::path::PathBuf>,
 
-        /// Also withhold the chunks the graph marks consolidated by dreaming (what
-        /// `dream run --forget` hides), leaving the unconsolidated ones. Modes "vector" and
+        /// Also withhold the chunks dreaming has consolidated — every entity linked
+        /// to the chunk has read it — leaving the unconsolidated ones. Modes "vector" and
         /// "graph+chunks" only.
         #[arg(long)]
         exclude_consolidated: bool,
@@ -1867,9 +1867,10 @@ pub enum DreamAction {
         #[arg(long)]
         relation_summary: bool,
 
-        /// Simulated forgetting: withhold chunks an earlier cycle already
-        /// consolidated into the graph (see `rag graph processed`). Chunks are
-        /// marked either way; this only decides whether the marks are honoured.
+        /// Simulated forgetting: withhold from each entity the chunks an earlier
+        /// cycle already consolidated for that entity (see `rag graph processed`).
+        /// A chunk read for one entity stays open to the others. Marks are
+        /// written either way; this only decides whether they are honoured.
         #[arg(long)]
         forget: bool,
 
@@ -2230,8 +2231,10 @@ pub enum GraphAction {
     },
 
     /// Chunks dream cycles have consolidated into the graph (simulated forgetting).
-    /// A chunk is marked once a completion that read it wrote to the graph; marks
-    /// live in the graph DB, so a restored graph snapshot carries its own.
+    /// A (chunk, entity) pair is marked once a completion for the entity read the
+    /// chunk and wrote to the graph; a chunk is consolidated once every entity
+    /// linked to it is marked. Marks live in the graph DB, so a restored graph
+    /// snapshot carries its own.
     Processed {
         /// Drop every mark, so the next `dream run --forget` can read everything again
         #[arg(long)]
