@@ -362,6 +362,27 @@ consolidation over the whole corpus.
    - Graphs dreamed under the old scheme carry `chunk_processed` rows, which
      are no longer read. Runs before this amendment are not comparable on
      marks and are kept under their own binary (`kwaainet-forget`).
+   - Result, NIST 10%, B = 40k (2026-10-29; driver `--pair-marks`, run in
+     `NIST_p10_b40000_pairs/`, binary `kwaainet-pairs`). Nothing is forgotten:
+     one chunk of 399 is consolidated by c16 in every arm.
+
+     | NIST 10%, arm F, c16 | graph only | graph + unforgotten | kept |
+     |---|---|---|---|
+     | per-chunk marks          | 0.19 | 0.29 |  29 / 399 |
+     | per-pair marks           | 0.31 | 0.86 | 398 / 399 |
+     | per-chunk, capture check | 0.27 | 0.82 | 392 / 399 |
+
+     - A chunk links a median of 12 live entities (max 36). By c16, F had read
+       a median 23% of a chunk's entities, R 8%. Only 26 chunks were within
+       three entities of consolidation.
+     - F no longer starves: 533 entities read and 1,395 pair marks, against
+       R's 326 and 717.
+     - Graph-only recall does not separate the arms (F 0.31, R 0.22, R2 0.28;
+       R and R2 differ by up to 0.25 at matched cycles).
+     - Read with amendment 7: two different tests of "the graph holds this
+       chunk" both say almost no chunk is safe to forget at B = 40k.
+     - Legal (stopped at c14) and Manhattan_v3 were stopped in favour of
+       amendment 9. D6 was paused at c01 when swap filled the disk.
 
    Next steps, not started:
 
@@ -370,7 +391,74 @@ consolidation over the whole corpus.
      the real coverage test. It costs about a second extraction pass per
      chunk, so it should be sampled first: on a few hundred chunks, how many
      claims a chunk holds and what share the graph holds after 16 cycles.
+     Amendment 9 is that sample.
    - **Separate the two exclusions.** Withholding a chunk from dreaming saves
      effort; withholding it from retrieval saves storage and is what loses
      recall. One mark decides both today. Give each its own test and arm, so
      that a chunk can stop being dreamed over long before it can be forgotten.
+
+9. **Fact audit: what the graph loses from a chunk, and why (Reza, 2026-10-29).**
+   - Why: amendments 7 and 8 both say the graph does not yet hold a chunk, but
+     neither says what it is missing. Two remedies are on the table, and they
+     answer different failures:
+     - **A better forgetting rule**, if the graph holds most of a chunk's facts
+       and the rule is merely too strict or too coarse.
+     - **Richer relations**, the predicate stored as a vector
+       (`PredicateAsVector-research.md`, PR #249), if the facts are relational
+       and are lost because a closed predicate list rejects or coerces them.
+     The audit measures which, before either is built. It is the "count facts,
+     not probes" step of amendment 8, run as a sample.
+   - Sample: 100 chunks from each of the NIST and Legal 10% slices (both
+     public), drawn uniformly with a fixed seed from chunks linked to at least
+     one entity. Graphs: the per-pair c16 snapshots of R and F
+     (`<KB>_p10_b40000_pairs/snapshots/{R,F}_c16.db`), and c00 as the
+     before-dreaming baseline. Legal's per-pair run stopped at c14; it is
+     finished first (about an hour), or its c08 snapshot is used and the
+     cycle noted.
+   - Steps, per chunk:
+     1. **Facts.** Split the chunk into atomic facts: one claim each, standing
+        alone, with its numbers and qualifiers. The nuggetizer's prompt
+        (`gold/nuggetize.py`), adapted from answers to chunks, on the peers
+        with llama3.1:8b. Cached per chunk, so every graph is judged on the
+        same facts.
+     2. **Coverage.** For each fact, the cards of the chunk's linked entities
+        in that graph, then the top 8 cards by graph-only retrieval on the
+        fact itself. A fact is **held** if a card states it. The judge is the
+        capture check's rule (every number present, at least half the content
+        words), not NLI, which over-accepts on cards
+        (`project_nli_graph_card_false_positives`). NLI is scored alongside,
+        for comparison only.
+     3. **Cause of each miss**, assigned from the graph, not by a model:
+        - **(a) Predicate lost.** The fact names two entities of the chunk,
+          and a relation between them was extracted with its predicate coerced
+          or rejected (`RelationRecord.original_predicate`, coercion residue).
+        - **(b) Not relational.** The fact has one entity or none: a
+          requirement, number, condition or definition.
+        - **(c) Not reached.** The fact's entities have no (chunk, entity)
+          mark: dreaming never read this chunk for them.
+        - **(d) Other.** Relational, reached, no lost predicate: the dream read
+          the chunk and wrote something else.
+   - Outputs, per KB and graph:
+     - Facts per chunk (distribution), and the share held.
+     - The share of chunks whose held share reaches 0.5, 0.8 and 1.0: how many
+       chunks a fact-based rule could forget at each threshold.
+     - Misses by cause, (a)–(d).
+     - A 30-fact hand check of steps 1 and 2 per KB: are the facts real and
+       atomic, and does the judge agree with a reader?
+   - How the result decides:
+     - **(a) dominant:** the vector-predicate experiment is motivated, and the
+       (a) facts are its test set. Its open objection, polarity, is checked on
+       those facts first.
+     - **(b) dominant:** richer relations will not help much. Cards need to
+       carry the chunk's non-relational claims (facts or passages), or such
+       chunks are never forgotten.
+     - **(c) dominant:** a budget problem. More cycles or a larger B, not a
+       new representation.
+     - **A usable threshold** (a share of chunks held at ≥ 0.8 with no recall
+       cost on the unforgotten view): the fact-based rule replaces the
+       per-pair rule as the forgetting test, and the forgetting stage is rerun
+       under it.
+   - Cost: no dreaming. About 200 extraction calls on the peers per KB, plus
+     local scoring. A few hours.
+   - Code: a new `eval2/pilot/fact_audit.py`, reading the snapshots directly.
+     No change to the Rust crates.
