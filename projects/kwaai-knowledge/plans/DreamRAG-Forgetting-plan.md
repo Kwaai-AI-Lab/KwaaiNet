@@ -405,45 +405,76 @@ consolidation over the whole corpus.
        and the rule is merely too strict or too coarse.
      - **Richer relations**, the predicate stored as a vector
        (`PredicateAsVector-research.md`, PR #249), if the facts are relational
-       and are lost because a closed predicate list rejects or coerces them.
+       and are lost because a closed predicate list cannot express them.
      The audit measures which, before either is built. It is the "count facts,
      not probes" step of amendment 8, run as a sample.
    - Sample: 100 chunks from each of the NIST and Legal 10% slices (both
-     public), drawn uniformly with a fixed seed from chunks linked to at least
-     one entity. Graphs: the per-pair c16 snapshots of R and F
-     (`<KB>_p10_b40000_pairs/snapshots/{R,F}_c16.db`), and c00 as the
-     before-dreaming baseline. Legal's per-pair run stopped at c14; it is
-     finished first (about an hour), or its c08 snapshot is used and the
-     cycle noted.
+     public), drawn uniformly with seed 0 from slice chunks linked to at least
+     one entity in c00. Graphs: c00 (before dreaming) and the per-pair c16
+     snapshots of R and F (`<KB>_p10_b40000_pairs/snapshots/`). Legal's
+     per-pair run was finished to c16 for this.
    - Steps, per chunk:
-     1. **Facts.** Split the chunk into atomic facts: one claim each, standing
-        alone, with its numbers and qualifiers. The nuggetizer's prompt
-        (`gold/nuggetize.py`), adapted from answers to chunks, on the peers
-        with llama3.1:8b. Cached per chunk, so every graph is judged on the
-        same facts.
-     2. **Coverage.** For each fact, the cards of the chunk's linked entities
-        in that graph, then the top 8 cards by graph-only retrieval on the
-        fact itself. A fact is **held** if a card states it. The judge is the
-        capture check's rule (every number present, at least half the content
-        words), not NLI, which over-accepts on cards
-        (`project_nli_graph_card_false_positives`). NLI is scored alongside,
-        for comparison only.
-     3. **Cause of each miss**, assigned from the graph, not by a model:
-        - **(a) Predicate lost.** The fact names two entities of the chunk,
-          and a relation between them was extracted with its predicate coerced
-          or rejected (`RelationRecord.original_predicate`, coercion residue).
-        - **(b) Not relational.** The fact has one entity or none: a
+     1. **Facts.** Split the chunk into at most 12 atomic facts: one claim
+        each, standing alone, with its numbers and qualifiers. Each fact also
+        carries its subject, its object (another named thing, or none), a
+        predicate phrase, and the ontology's declared predicate that expresses
+        it, or "none". Extracted once and cached, so every graph is judged on
+        the same facts.
+        - Extractor: Claude, through `claude.py`, which refuses any KB off the
+          public allowlist. Python cannot reach the peers (only the Rust CLI
+          resolves `p2p://`), and a local llama3.1:8b smoke run repeated one
+          sentence eleven times in a chunk and forced loose fits such as "may
+          identify" → `detects`.
+     2. **Coverage.** Candidate cards for a fact: the cards of the chunk's
+        linked entities in that graph, plus the fact's BM25 and embedding top
+        8 over every card (`graph_coverage.shortlist`, standing in for
+        graph-only retrieval). Three judges:
+        - **lexical** (primary): the capture check's rule, ported from
+          `capture::answer_matches` and tested on its cases. Every number of
+          the fact and half its content words appear in one card.
+        - **nli+lex**: NLI entailment ≥ 0.9 and content overlap ≥ 0.3 on the
+          same card, the best candidate in `calib/card_support`.
+        - **nli**: entailment ≥ THETA. It over-accepts on cards
+          (`project_nli_graph_card_false_positives`); for comparison only.
+     3. **Where it is held.** Two refinements of the primary judge, added
+        after the smoke run (3 NIST chunks) found dreaming copying chunk
+        sentences verbatim onto cards of entities they are not about: a
+        technique's description on a publication's card, Resource
+        Development's description on a control's.
+        - **on_named:** held by the card of an entity the fact names (subject
+          or object matched to a linked entity by name or alias). This is the
+          card graph-only retrieval would show for a question about it.
+        - **verbatim:** the holding card shares a run of 12 words with the
+          chunk.
+        In the smoke run, F_c16 held 96% of 23 facts lexically, 95% of those
+        verbatim, and only 17% on a named entity's card.
+     4. **Cause**, for each fact the primary judge misses and, separately, for
+        each fact not held on a named card, in this order:
+        - **(c) Not reached.** No entity the fact names (or, naming none, no
+          entity of the chunk) has a (chunk, entity) mark: dreaming never read
+          the chunk for it.
+        - **(a) Predicate gap.** Relational, and no declared predicate
+          expresses it. Planned as "a relation extracted with its predicate
+          coerced or rejected", read from `original_predicate` and the
+          coercion residue. That cannot be read: the ontology has no fallback
+          predicate, so the build dropped every unfitting relation without
+          trace, and no relation in the NIST graph carries
+          `original_predicate`. The extractor's verdict in step 1 is the
+          measure instead.
+        - **(b) Not relational.** The fact relates no two named things: a
           requirement, number, condition or definition.
-        - **(c) Not reached.** The fact's entities have no (chunk, entity)
-          mark: dreaming never read this chunk for them.
-        - **(d) Other.** Relational, reached, no lost predicate: the dream read
-          the chunk and wrote something else.
-   - Outputs, per KB and graph:
-     - Facts per chunk (distribution), and the share held.
-     - The share of chunks whose held share reaches 0.5, 0.8 and 1.0: how many
-       chunks a fact-based rule could forget at each threshold.
-     - Misses by cause, (a)–(d).
-     - A 30-fact hand check of steps 1 and 2 per KB: are the facts real and
+        - **(d) Other.** Relational, expressible, reached, and still not held.
+        The cross-tab of the three flags is reported too, so the order hides
+        nothing.
+   - Outputs, per KB and graph (`<run>/fact_audit/report.json`, per-fact
+     `verdicts_<graph>.jsonl`):
+     - Facts per chunk, the share of relational facts, and the share of those
+       no declared predicate expresses.
+     - The share held, per judge, and on a named card; the verbatim share.
+     - Chunks whose held share reaches 0.5, 0.8 and 1.0: how many chunks a
+       fact-based rule could forget at each threshold.
+     - Causes, for misses and for facts not on a named card.
+     - A 30-fact hand check (`check_<graph>.md`): is each fact real and
        atomic, and does the judge agree with a reader?
    - How the result decides:
      - **(a) dominant:** the vector-predicate experiment is motivated, and the
@@ -454,11 +485,14 @@ consolidation over the whole corpus.
        chunks are never forgotten.
      - **(c) dominant:** a budget problem. More cycles or a larger B, not a
        new representation.
-     - **A usable threshold** (a share of chunks held at ≥ 0.8 with no recall
-       cost on the unforgotten view): the fact-based rule replaces the
-       per-pair rule as the forgetting test, and the forgetting stage is rerun
-       under it.
-   - Cost: no dreaming. About 200 extraction calls on the peers per KB, plus
-     local scoring. A few hours.
-   - Code: a new `eval2/pilot/fact_audit.py`, reading the snapshots directly.
-     No change to the Rust crates.
+     - **Held, but not on a named card:** the facts are in the graph under
+       the wrong entities. Neither remedy addresses this; the dream's write
+       path (which card a completion writes to) does.
+     - **A usable threshold** (a share of chunks held at ≥ 0.8 on named cards,
+       with no recall cost on the unforgotten view): the fact-based rule
+       replaces the per-pair rule as the forgetting test, and the forgetting
+       stage is rerun under it.
+   - Cost: no dreaming. 100 Claude calls per KB, plus local embedding and NLI.
+   - Code: `eval2/pilot/fact_audit.py` (`facts`, `score`, `check`), reading
+     the snapshots directly; tests in `eval2/test_fact_audit.py`. No change to
+     the Rust crates.
