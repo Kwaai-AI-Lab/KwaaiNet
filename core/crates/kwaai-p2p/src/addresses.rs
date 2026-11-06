@@ -302,6 +302,17 @@ pub fn is_circuit(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
 }
 
+/// Whether a connection runs over a relay circuit — the one test for
+/// "relayed" that every behaviour and the service share.
+///
+/// `local_addr` is our end of an inbound connection and `None` for an
+/// outbound one. An outbound circuit names the relay in the address we
+/// dialled; an inbound one names it only in our local (circuit listener)
+/// address, because its send-back address is a bare `/p2p/<peer>`.
+pub fn is_relayed(local_addr: Option<&Multiaddr>, remote_addr: &Multiaddr) -> bool {
+    local_addr.is_some_and(is_circuit) || is_circuit(remote_addr)
+}
+
 /// Whether `addr` names its first hop by DNS name rather than IP.
 pub fn is_dns_hosted(addr: &Multiaddr) -> bool {
     matches!(
