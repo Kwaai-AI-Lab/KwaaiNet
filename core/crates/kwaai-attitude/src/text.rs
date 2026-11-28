@@ -288,6 +288,23 @@ pub fn axis_labels(
     n_ext: usize,
     n_terms: usize,
 ) -> (Vec<String>, Vec<String>) {
+    axis_labels_many(
+        chunks,
+        std::slice::from_ref(&values.to_vec()),
+        n_ext,
+        n_terms,
+    )
+    .pop()
+    .unwrap()
+}
+
+/// [`axis_labels`] for several axes over the same documents, fitting TF-IDF once.
+pub fn axis_labels_many(
+    chunks: &[String],
+    axes: &[Vec<f64>],
+    n_ext: usize,
+    n_terms: usize,
+) -> Vec<(Vec<String>, Vec<String>)> {
     let tf = Tfidf::fit(chunks, 3, false, alpha_term);
     let docs: Vec<Sparse> = chunks.iter().map(|c| tf.transform(c)).collect();
     let mut overall = vec![0.0; tf.terms.len()];
@@ -296,14 +313,6 @@ pub fn axis_labels(
             overall[*k] += w / docs.len() as f64;
         }
     }
-    let mut order: Vec<usize> = (0..values.len()).collect();
-    order.sort_by(|&a, &b| {
-        values[a]
-            .partial_cmp(&values[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
-    });
-    let n_ext = n_ext.min(order.len() / 2).max(1);
     let end = |idx: &[usize]| -> Vec<String> {
         let mut m = vec![0.0; tf.terms.len()];
         for &i in idx {
@@ -327,7 +336,19 @@ pub fn axis_labels(
             .map(|(k, _)| tf.terms[*k].clone())
             .collect()
     };
-    (end(&order[..n_ext]), end(&order[order.len() - n_ext..]))
+    axes.iter()
+        .map(|values| {
+            let mut order: Vec<usize> = (0..values.len()).collect();
+            order.sort_by(|&a, &b| {
+                values[a]
+                    .partial_cmp(&values[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
+            });
+            let n_ext = n_ext.min(order.len() / 2).max(1);
+            (end(&order[..n_ext]), end(&order[order.len() - n_ext..]))
+        })
+        .collect()
 }
 
 #[cfg(test)]

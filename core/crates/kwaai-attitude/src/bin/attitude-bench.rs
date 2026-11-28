@@ -2,8 +2,13 @@
 //!
 //! ```text
 //! attitude-bench unit --cache <dir> --kb <KB> --model <model> --arm raw|clean|filtered \
-//!                     --stage 1|10|100 [--private] --out <file.json>
+//!                     --stage 1|10|100 [--suite kwaai|beir] [--private] --out <file.json>
 //! ```
+//!
+//! Suites: `kwaai` (KwaaiNet knowledge bases, proxy relevance labels from word
+//! overlap) and `beir` (BEIR subsets with human relevance judgments; a
+//! per-stage view `<DS>__s<stage>pct.json` carries the questions and graded
+//! qrels, and nDCG@10 is reported alongside hit@10).
 //!
 //! Inputs are the research prototype's embedding cache (`--cache`, the PX
 //! `polar_nn/embeddings/.cache` directory) plus the JSON written by
@@ -23,13 +28,13 @@ use std::process::ExitCode;
 
 use faer::Mat;
 use kwaai_attitude::analysis::{
-    anisotropy, coverage_curve, default_ks, greedy_axes, hit_at_k, k_for_tail, off_pole_moment,
-    orthonormal_off_pole, participation_ratio, pca_axes, prefix_scores, prepare_candidates,
-    progressive_pruning, random_axes, InvariantError,
+    anisotropy, coverage_curve, default_ks, greedy_axes, hit_at_k, k_for_tail, ndcg_at_k,
+    off_pole_moment, orthonormal_off_pole, participation_ratio, pca_axes, prefix_scores,
+    prepare_candidates, progressive_pruning, random_axes, InvariantError,
 };
 use kwaai_attitude::linalg::{dot, mean_row, normalize_rows, row, Rng};
 use kwaai_attitude::npy::read_matrix;
-use kwaai_attitude::text::{axis_labels, proxy_labels};
+use kwaai_attitude::text::{axis_labels_many, proxy_labels};
 use kwaai_attitude::{general_background, AttitudeModel, Frame, Gazetteer};
 use serde_json::{json, Value};
 
@@ -42,6 +47,7 @@ struct Args {
     model: String,
     arm: String,
     stage: u32,
+    suite: String,
     private: bool,
     out: PathBuf,
 }
@@ -49,7 +55,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) != Some("unit") {
-        return Err("usage: attitude-bench unit --cache DIR --kb KB --model M --arm raw|clean|filtered --stage 1|10|100 [--private] --out FILE".into());
+        return Err("usage: attitude-bench unit --cache DIR --kb KB --model M --arm raw|clean|filtered --stage 1|10|100 [--suite kwaai|beir] [--private] --out FILE".into());
     }
     let get = |flag: &str| -> Result<String, String> {
         a.iter()
@@ -67,7 +73,15 @@ fn parse_args() -> Result<Args, String> {
     if ![1, 10, 100].contains(&stage) {
         return Err("--stage must be 1, 10 or 100".into());
     }
+    let suite = get("--suite").unwrap_or_else(|_| "kwaai".into());
+    if !["kwaai", "beir"].contains(&suite.as_str()) {
+        return Err("--suite must be kwaai or beir".into());
+    }
+    if suite == "beir" && arm != "clean" {
+        return Err("beir has one text version: use --arm clean".into());
+    }
     Ok(Args {
+        suite,
         cache: PathBuf::from(get("--cache")?),
         kb: get("--kb")?,
         model: get("--model")?,
@@ -153,10 +167,29 @@ fn top_list(items: Vec<(String, f64)>) -> Value {
 }
 
 fn run_unit(a: &Args) -> Result<Value, Fail> {
-    let kw = a.cache.join("kwaai");
-    let corpus = read_json(&kw.join(format!("{}.json", a.kb)))?;
-    let clean_all = strings(&read_json(&kw.join(format!("{}__clean_texts.json", a.kb)))?);
-    let raw_all = strings(&corpus["texts"]);
+    let kw = a.cache.join(&a.suite);
+    let beir = a.suite == "beir";
+    let tag = format!("s{}pct", a.stage);
+    // BEIR: a per-stage view holds the questions and qrels; texts live in the full corpus file
+    let corpus = if beir {
+        read_json(&kw.join(format!("{}__{tag}.json", a.kb)))?
+    } else {
+        read_json(&kw.join(format!("{}.json", a.kb)))?
+    };
+    let raw_all = if beir {
+        let f = corpus["texts_file"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        strings(&read_json(&kw.join(f))?["texts"])
+    } else {
+        strings(&corpus["texts"])
+    };
+    let clean_all = if beir {
+        raw_all.clone()
+    } else {
+        strings(&read_json(&kw.join(format!("{}__clean_texts.json", a.kb)))?)
+    };
     let as_indices = |v: Value| -> Vec<usize> {
         v.as_array().map_or(vec![], |v| {
             v.iter()
@@ -201,13 +234,12 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
         )));
     }
     let d = normalize_rows(d_raw.as_ref());
-    let q = normalize_rows(
-        input(
-            read_matrix(&kw.join(format!("{}__{}__questions.npy", a.kb, a.model))),
-            "question embeddings",
-        )?
-        .as_ref(),
-    );
+    let qfile = if beir {
+        format!("{}__{}__questions_{tag}.npy", a.kb, a.model)
+    } else {
+        format!("{}__{}__questions.npy", a.kb, a.model)
+    };
+    let q = normalize_rows(input(read_matrix(&kw.join(qfile)), "question embeddings")?.as_ref());
     let clean: Vec<String> = idx.iter().map(|&i| clean_all[i].clone()).collect();
     let texts: Vec<String> = if a.arm == "raw" {
         idx.iter().map(|&i| raw_all[i].clone()).collect()
@@ -268,26 +300,114 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
     )?;
     checks.push("exact pruning kept every true top-10".into());
 
-    // retrieval (proxy labels from clean text, same for both arms)
-    let labels = proxy_labels(&clean, &answers, 5);
-    let full = &q * d.transpose();
-    let p64 = |f: &Frame| {
-        hit_at_k(
-            prefix_scores(
-                f.rotate(q.as_ref()).as_ref(),
-                f.rotate(d.as_ref()).as_ref(),
-                64.min(n),
-            )
-            .as_ref(),
-            &labels,
-            10,
-        )
+    // retrieval: BEIR qrels (graded, mapped into the sample) or proxy labels from clean text
+    let graded: Option<Vec<Vec<(usize, f64)>>> = if beir {
+        let pos: std::collections::HashMap<usize, usize> =
+            idx.iter().enumerate().map(|(p, &i)| (i, p)).collect();
+        let rows = corpus["qrels"].as_array().cloned().unwrap_or_default();
+        if rows.len() != q.nrows() {
+            return Err(Fail::Input(format!(
+                "{}: {} qrels rows for {} question embeddings",
+                a.kb,
+                rows.len(),
+                q.nrows()
+            )));
+        }
+        let g: Vec<Vec<(usize, f64)>> = rows
+            .iter()
+            .map(|r| {
+                r.as_array().map_or(vec![], |r| {
+                    r.iter()
+                        .filter_map(|x| {
+                            let d = x[0].as_u64()? as usize;
+                            Some((*pos.get(&d)?, x[1].as_f64()?))
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        // below 100% the sample keeps a capped set of positives per query, so judged
+        // documents may be absent; every query must still have one in the sample
+        if let Some(i) = g.iter().position(Vec::is_empty) {
+            return Err(Fail::Input(format!(
+                "{}: question {i} has no judged document in the sample",
+                a.kb
+            )));
+        }
+        Some(g)
+    } else {
+        None
     };
-    let own = hit_at_k(
-        prefix_scores(q.as_ref(), d.as_ref(), 64.min(n)).as_ref(),
-        &labels,
-        10,
-    );
+    let labels: Vec<Vec<usize>> = match &graded {
+        Some(g) => g.iter().map(|r| r.iter().map(|x| x.0).collect()).collect(),
+        None => proxy_labels(&clean, &answers, 5),
+    };
+    // BEIR's evaluator ignores a document whose id equals the query's
+    // (`ignore_identical_ids`; ArguAna queries are themselves corpus documents)
+    let exclude: Vec<(usize, usize)> = if beir {
+        let pos: std::collections::HashMap<usize, usize> =
+            idx.iter().enumerate().map(|(p, &i)| (i, p)).collect();
+        corpus["exclude"].as_array().map_or(vec![], |rows| {
+            rows.iter()
+                .enumerate()
+                .flat_map(|(qi, r)| {
+                    r.as_array()
+                        .map_or(vec![], |r| r.iter().filter_map(|x| x.as_u64()).collect())
+                        .into_iter()
+                        .filter_map(|d| pos.get(&(d as usize)).map(|&p| (qi, p)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+    } else {
+        vec![]
+    };
+    let masked = |mut s: Mat<f64>| {
+        for &(qi, p) in &exclude {
+            s[(qi, p)] = f64::NEG_INFINITY;
+        }
+        s
+    };
+    // one score matrix per ranking, each scored by hit@10 and (BEIR) nDCG@10
+    let k64 = 64.min(n);
+    let rankings: Vec<(&str, Mat<f64>)> = vec![
+        ("full", masked(&q * d.transpose())),
+        (
+            "pca_frame",
+            masked(prefix_scores(
+                pca.rotate(q.as_ref()).as_ref(),
+                pca.rotate(d.as_ref()).as_ref(),
+                k64,
+            )),
+        ),
+        (
+            "own_order",
+            masked(prefix_scores(q.as_ref(), d.as_ref(), k64)),
+        ),
+        (
+            "random_frame",
+            masked(prefix_scores(
+                rnd.rotate(q.as_ref()).as_ref(),
+                rnd.rotate(d.as_ref()).as_ref(),
+                k64,
+            )),
+        ),
+    ];
+    let hit = |name: &str| {
+        let m = &rankings.iter().find(|r| r.0 == name).unwrap().1;
+        hit_at_k(m.as_ref(), &labels, 10)
+    };
+    let ndcg = graded.as_ref().map(|g| {
+        let v = |name: &str| {
+            let m = &rankings.iter().find(|r| r.0 == name).unwrap().1;
+            ndcg_at_k(m.as_ref(), g, 10)
+        };
+        json!({
+            "full": v("full"),
+            "prefix64": {"pca_frame": v("pca_frame"), "own_order": v("own_order"), "random_frame": v("random_frame")}
+        })
+    });
+    let full = &rankings[0].1;
 
     // coverage
     let (pole_v, m, total) = off_pole_moment(d.as_ref());
@@ -343,7 +463,12 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
     checks.push("coverage ≤ PCA and non-decreasing in K".into());
 
     // KwaaiNet per-KB ontology (entity types)
-    let types = strings(&read_json(&kw.join(format!("{}__onto_types.json", a.kb)))?);
+    let types_path = kw.join(format!("{}__onto_types.json", a.kb));
+    let types = if types_path.exists() {
+        strings(&read_json(&types_path)?)
+    } else {
+        vec![]
+    };
     let onto_path = kw.join(format!("{}__{}__onto.npy", a.kb, a.model));
     let mut kb_onto = Value::Null;
     let mut kb_gaz = None;
@@ -392,9 +517,13 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
         "participation_ratio": participation_ratio(d.as_ref()),
         "k_tail_0.5": k_tail,
         "pruning_reads_pole+pca": pr.read_fraction,
-        "hit@10_full": hit_at_k(full.as_ref(), &labels, 10),
-        "hit@10_prefix64": {"pca_frame": p64(&pca), "own_order": own, "random_frame": p64(&rnd)},
+        "hit@10_full": hit("full"),
+        "hit@10_prefix64": {"pca_frame": hit("pca_frame"), "own_order": hit("own_order"), "random_frame": hit("random_frame")},
+        "n_excluded_identical": exclude.len(),
         "coverage_ks": KS, "coverage": coverage, "kb_ontology": kb_onto,
+        "suite": a.suite, "label_source": if beir { "qrels" } else { "proxy" },
+        "ndcg@10": ndcg.unwrap_or(Value::Null),
+        "n_judged_in_sample": graded.as_ref().map_or(Value::Null, |g| json!(g.iter().map(Vec::len).sum::<usize>())),
     });
 
     if !a.private {
@@ -402,12 +531,12 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
         res["corpus_iptc"] = top_list(gaz[0].read(&corpus_pole, 4));
         res["corpus_openalex"] = top_list(gaz[1].read(&corpus_pole, 3));
         let yp = pole.rotate(d.as_ref());
-        let mer: Vec<Value> = (1..=5.min(n - 1))
-            .map(|j| {
-                let vals: Vec<f64> = (0..yp.nrows()).map(|i| yp[(i, j)]).collect();
-                let (neg, pos) = axis_labels(&texts, &vals, 40, 4);
-                json!([neg, pos])
-            })
+        let axes: Vec<Vec<f64>> = (1..=5.min(n - 1))
+            .map(|j| (0..yp.nrows()).map(|i| yp[(i, j)]).collect())
+            .collect();
+        let mer: Vec<Value> = axis_labels_many(&texts, &axes, 40, 4)
+            .into_iter()
+            .map(|(neg, pos)| json!([neg, pos]))
             .collect();
         res["meridians"] = json!(mer);
         let mut crng = Rng::new(7);

@@ -400,6 +400,46 @@ pub fn hit_at_k(scores: MatRef<'_, f64>, labels: &[Vec<usize>], k: usize) -> f64
     }
 }
 
+/// Mean nDCG@k with graded relevance and linear gain (as `trec_eval` /
+/// `pytrec_eval`'s `ndcg_cut`, which BEIR reports). `rels[i]` lists
+/// `(document column, grade > 0)` for query row `i`; queries with no judged
+/// document in the scored set are skipped. Ties keep column order.
+pub fn ndcg_at_k(scores: MatRef<'_, f64>, rels: &[Vec<(usize, f64)>], k: usize) -> f64 {
+    let mut vals = vec![];
+    for (i, rel) in rels.iter().enumerate() {
+        if rel.is_empty() {
+            continue;
+        }
+        let mut idx: Vec<usize> = (0..scores.ncols()).collect();
+        idx.sort_by(|&a, &b| {
+            scores[(i, b)]
+                .partial_cmp(&scores[(i, a)])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let grade = |j: usize| rel.iter().find(|(d, _)| *d == j).map_or(0.0, |(_, g)| *g);
+        let dcg: f64 = idx
+            .iter()
+            .take(k)
+            .enumerate()
+            .map(|(r, &j)| grade(j) / ((r + 2) as f64).log2())
+            .sum();
+        let mut ideal: Vec<f64> = rel.iter().map(|(_, g)| *g).collect();
+        ideal.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let idcg: f64 = ideal
+            .iter()
+            .take(k)
+            .enumerate()
+            .map(|(r, g)| g / ((r + 2) as f64).log2())
+            .sum();
+        vals.push(if idcg > 0.0 { dcg / idcg } else { 0.0 });
+    }
+    if vals.is_empty() {
+        f64::NAN
+    } else {
+        vals.iter().sum::<f64>() / vals.len() as f64
+    }
+}
+
 /// Area under the ROC curve (Mann-Whitney U with average ranks for ties).
 pub fn auc(scores: &[f64], labels: &[bool]) -> f64 {
     let mut idx: Vec<usize> = (0..scores.len()).collect();
