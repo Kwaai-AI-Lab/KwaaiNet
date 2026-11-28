@@ -15,13 +15,18 @@
 //! (`polar_nn/embeddings/`), moved here after native-library crashes and silent
 //! numeric corruption in the Python stack.
 //!
-//! Stage 1 (this version): angles, frames, attitude model, gazetteer.
+//! Stage 1: angles, frames, attitude model, gazetteer.
+//! Stage 2: corpus analysis (geometry, axis selection, coverage, exact pruning,
+//! retrieval metrics), TF-IDF labels, `.npy` input and the `attitude-bench` runner.
 
+pub mod analysis;
 pub mod angles;
 pub mod attitude;
 pub mod frames;
 pub mod gazetteer;
 pub mod linalg;
+pub mod npy;
+pub mod text;
 
 pub use attitude::{Attitude, AttitudeModel};
 pub use frames::{concept_direction, Frame, FrameError};
