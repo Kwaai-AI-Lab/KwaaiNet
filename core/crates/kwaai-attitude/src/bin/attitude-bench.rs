@@ -1,13 +1,17 @@
 //! `attitude-bench`: one validated analysis unit per invocation.
 //!
 //! ```text
-//! attitude-bench unit --cache <dir> --kb <KB> --model <model> --arm raw|clean \
+//! attitude-bench unit --cache <dir> --kb <KB> --model <model> --arm raw|clean|filtered \
 //!                     --stage 1|10|100 [--private] --out <file.json>
 //! ```
 //!
 //! Inputs are the research prototype's embedding cache (`--cache`, the PX
 //! `polar_nn/embeddings/.cache` directory) plus the JSON written by
 //! `python -m polar_nn.examples.export_for_rust`.
+//!
+//! Arms: `raw` (chunks as ingested), `clean` (markup and timestamps stripped),
+//! `filtered` (clean, minus chunks listed in `<KB>__junk.json`: mostly markup or
+//! extraction noise).
 //!
 //! Every unit is computed **twice** in-process and the two results must be
 //! byte-identical; invariants (frame orthogonality, coverage never above PCA,
@@ -45,7 +49,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) != Some("unit") {
-        return Err("usage: attitude-bench unit --cache DIR --kb KB --model M --arm raw|clean --stage 1|10|100 [--private] --out FILE".into());
+        return Err("usage: attitude-bench unit --cache DIR --kb KB --model M --arm raw|clean|filtered --stage 1|10|100 [--private] --out FILE".into());
     }
     let get = |flag: &str| -> Result<String, String> {
         a.iter()
@@ -54,8 +58,8 @@ fn parse_args() -> Result<Args, String> {
             .ok_or_else(|| format!("missing {flag}"))
     };
     let arm = get("--arm")?;
-    if arm != "raw" && arm != "clean" {
-        return Err("--arm must be raw or clean".into());
+    if !["raw", "clean", "filtered"].contains(&arm.as_str()) {
+        return Err("--arm must be raw, clean or filtered".into());
     }
     let stage: u32 = get("--stage")?
         .parse()
@@ -153,13 +157,33 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
     let corpus = read_json(&kw.join(format!("{}.json", a.kb)))?;
     let clean_all = strings(&read_json(&kw.join(format!("{}__clean_texts.json", a.kb)))?);
     let raw_all = strings(&corpus["texts"]);
-    let idx: Vec<usize> = read_json(&kw.join(format!("sample_{}_s{}pct.json", a.kb, a.stage)))?
-        .as_array()
-        .map_or(vec![], |v| {
+    let as_indices = |v: Value| -> Vec<usize> {
+        v.as_array().map_or(vec![], |v| {
             v.iter()
                 .filter_map(|x| x.as_u64().map(|u| u as usize))
                 .collect()
-        });
+        })
+    };
+    let mut idx = as_indices(read_json(
+        &kw.join(format!("sample_{}_s{}pct.json", a.kb, a.stage)),
+    )?);
+    let mut n_excluded = 0usize;
+    if a.arm == "filtered" {
+        let junk: std::collections::HashSet<usize> =
+            as_indices(read_json(&kw.join(format!("{}__junk.json", a.kb)))?)
+                .into_iter()
+                .collect();
+        let before = idx.len();
+        idx.retain(|i| !junk.contains(i));
+        n_excluded = before - idx.len();
+        if idx.len() < 50 {
+            return Err(Fail::Input(format!(
+                "{}: only {} chunks left after filtering",
+                a.kb,
+                idx.len()
+            )));
+        }
+    }
     let what = if a.arm == "raw" {
         "chunks"
     } else {
@@ -362,7 +386,7 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
 
     let mut res = json!({
         "kb": a.kb, "model": a.model, "arm": a.arm, "stage_pct": a.stage,
-        "n_chunks": d.nrows(), "n_questions": q.nrows(),
+        "n_chunks": d.nrows(), "n_questions": q.nrows(), "n_excluded_junk": n_excluded,
         "share_changed_by_cleaning": idx.iter().filter(|&&i| clean_all[i] != raw_all[i].split_whitespace().collect::<Vec<_>>().join(" ")).count() as f64 / idx.len() as f64,
         "anisotropy": anisotropy(d.as_ref()),
         "participation_ratio": participation_ratio(d.as_ref()),
