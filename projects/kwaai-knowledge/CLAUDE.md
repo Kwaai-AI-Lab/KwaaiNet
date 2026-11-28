@@ -17,6 +17,7 @@ It does **not** own storage encryption (kwaai-storage) or inference serving (kwa
 | Crate | Path | Description |
 |-------|------|-------------|
 | `kwaai-rag` | `core/crates/kwaai-rag/` | Full RAG pipeline |
+| `kwaai-attitude` | `core/crates/kwaai-attitude/` | Semantic attitude: angular frames, attitude cards, gazetteers (pure-Rust linear algebra) |
 
 CLI entry points in `core/crates/kwaai-cli/src/`:
 - `rag_cmd.rs` — all `kwaainet rag` subcommands (ingest, query, graph build/score/seed, rebuild, dream, eval)
