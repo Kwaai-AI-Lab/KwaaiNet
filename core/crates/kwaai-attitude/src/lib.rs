@@ -22,6 +22,8 @@
 pub mod analysis;
 pub mod angles;
 pub mod attitude;
+pub mod beir;
+pub mod compress;
 pub mod frames;
 pub mod gazetteer;
 pub mod linalg;

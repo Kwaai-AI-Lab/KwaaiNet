@@ -20,14 +20,12 @@
 //! runs twice in-process and the two results must be byte-identical.
 //! Exit codes: 0 ok, 2 bad input, 3 invariant or determinism failure.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use faer::Mat;
 use kwaai_attitude::analysis::{ndcg_ranked, prefix_scores, rerank, top_l};
-use kwaai_attitude::linalg::normalize_rows;
-use kwaai_attitude::npy::read_matrix;
+use kwaai_attitude::beir::{heldout_pool, load_unit, mask};
 use kwaai_attitude::Frame;
 use serde_json::{json, Value};
 
@@ -83,38 +81,6 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-fn read_json(p: &Path) -> Result<Value, Fail> {
-    let s = std::fs::read_to_string(p).map_err(|e| Fail::Input(format!("{}: {e}", p.display())))?;
-    serde_json::from_str(&s).map_err(|e| Fail::Input(format!("{}: {e}", p.display())))
-}
-
-fn indices(v: &Value) -> Vec<usize> {
-    v.as_array().map_or(vec![], |v| {
-        v.iter()
-            .filter_map(|x| x.as_u64().map(|u| u as usize))
-            .collect()
-    })
-}
-
-/// Unit-normalised rows `idx` of a cached embedding matrix; error on NaN (not encoded).
-fn embeddings(p: &Path, idx: &[usize]) -> Result<Mat<f64>, Fail> {
-    let all = read_matrix(p).map_err(|e| Fail::Input(format!("{}: {e}", p.display())))?;
-    if let Some(&i) = idx.iter().find(|&&i| i >= all.nrows()) {
-        return Err(Fail::Input(format!(
-            "{}: row {i} out of range",
-            p.display()
-        )));
-    }
-    let m = Mat::from_fn(idx.len(), all.ncols(), |i, j| all[(idx[i], j)]);
-    if (0..m.nrows()).any(|i| (0..m.ncols()).any(|j| m[(i, j)].is_nan())) {
-        return Err(Fail::Input(format!(
-            "{}: sampled rows not encoded",
-            p.display()
-        )));
-    }
-    Ok(normalize_rows(m.as_ref()))
-}
-
 /// The first `k` coordinates of `x` in frame `f` (rows of `f.r` are axes).
 fn lead(f: &Frame, x: &Mat<f64>, k: usize) -> Mat<f64> {
     let r = Mat::from_fn(k, f.r.ncols(), |i, j| f.r[(i, j)]);
@@ -123,94 +89,15 @@ fn lead(f: &Frame, x: &Mat<f64>, k: usize) -> Mat<f64> {
 
 fn run_unit(a: &Args) -> Result<Value, Fail> {
     let bd = a.cache.join("beir");
-    let tag = format!("s{}pct", a.stage);
-    let view = read_json(&bd.join(format!("{}__{tag}.json", a.kb)))?;
-    let idx = indices(&read_json(&bd.join(format!("sample_{}_{tag}.json", a.kb)))?);
-    let d = embeddings(
-        &bd.join(format!("{}__{}__chunks_clean.npy", a.kb, a.model)),
-        &idx,
-    )?;
-    let qp = bd.join(format!("{}__{}__questions_{tag}.npy", a.kb, a.model));
-    let q = normalize_rows(
-        read_matrix(&qp)
-            .map_err(|e| Fail::Input(format!("{}: {e}", qp.display())))?
-            .as_ref(),
-    );
+    let u = load_unit(&bd, &a.kb, &a.model, a.stage).map_err(Fail::Input)?;
+    let (d, q, rels, exclude) = (u.d, u.q, u.rels, u.exclude);
     let (nd, n) = (d.nrows(), d.ncols());
-    if q.ncols() != n {
-        return Err(Fail::Input(format!(
-            "query dim {} != doc dim {n}",
-            q.ncols()
-        )));
-    }
-
-    // graded qrels and BEIR's identical-id exclusions, mapped into sample positions
-    let pos: HashMap<usize, usize> = idx.iter().enumerate().map(|(p, &i)| (i, p)).collect();
-    let rows = view["qrels"].as_array().cloned().unwrap_or_default();
-    if rows.len() != q.nrows() {
-        return Err(Fail::Input(format!(
-            "{} qrels rows for {} queries",
-            rows.len(),
-            q.nrows()
-        )));
-    }
-    let rels: Vec<Vec<(usize, f64)>> = rows
-        .iter()
-        .map(|r| {
-            r.as_array().map_or(vec![], |r| {
-                r.iter()
-                    .filter_map(|x| Some((*pos.get(&(x[0].as_u64()? as usize))?, x[1].as_f64()?)))
-                    .collect()
-            })
-        })
-        .collect();
-    if let Some(i) = rels.iter().position(Vec::is_empty) {
-        return Err(Fail::Input(format!(
-            "query {i} has no judged document in the sample"
-        )));
-    }
-    let exclude: Vec<(usize, usize)> = view["exclude"].as_array().map_or(vec![], |rs| {
-        rs.iter()
-            .enumerate()
-            .flat_map(|(qi, r)| {
-                indices(r)
-                    .into_iter()
-                    .filter_map(|dd| pos.get(&dd).map(|&p| (qi, p)))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    });
-    let mask = |mut s: Mat<f64>| {
-        for &(qi, p) in &exclude {
-            s[(qi, p)] = f64::NEG_INFINITY;
-        }
-        s
-    };
+    let mask = |s: Mat<f64>| mask(s, &exclude);
     let mut checks: Vec<String> = vec![];
 
     // frames; the held-out PCA never sees this corpus
-    let mut pool_rows: Vec<Mat<f64>> = vec![];
-    for ds in &a.fit_from {
-        let all = indices(&read_json(&bd.join(format!("sample_{ds}_s100pct.json")))?);
-        let m = FIT_PER_CORPUS.min(all.len());
-        let pick: Vec<usize> = (0..m).map(|i| all[i * all.len() / m]).collect();
-        pool_rows.push(embeddings(
-            &bd.join(format!("{ds}__{}__chunks_clean.npy", a.model)),
-            &pick,
-        )?);
-    }
-    let n_fit: usize = pool_rows.iter().map(Mat::nrows).sum();
-    let mut pool = Mat::<f64>::zeros(n_fit, n);
-    let mut r0 = 0;
-    for m in &pool_rows {
-        for i in 0..m.nrows() {
-            for j in 0..n {
-                pool[(r0 + i, j)] = m[(i, j)];
-            }
-        }
-        r0 += m.nrows();
-    }
-    drop(pool_rows);
+    let pool = heldout_pool(&bd, &a.fit_from, &a.model, FIT_PER_CORPUS).map_err(Fail::Input)?;
+    let n_fit = pool.nrows();
     let frames: Vec<(&str, Frame)> = vec![
         ("pca_self", Frame::pca(d.as_ref())),
         ("pca_heldout", Frame::pca(pool.as_ref())),
