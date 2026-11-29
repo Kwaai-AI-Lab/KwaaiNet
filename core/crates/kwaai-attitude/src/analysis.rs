@@ -405,19 +405,34 @@ pub fn hit_at_k(scores: MatRef<'_, f64>, labels: &[Vec<usize>], k: usize) -> f64
 /// `(document column, grade > 0)` for query row `i`; queries with no judged
 /// document in the scored set are skipped. Ties keep column order.
 pub fn ndcg_at_k(scores: MatRef<'_, f64>, rels: &[Vec<(usize, f64)>], k: usize) -> f64 {
+    let ranked: Vec<Vec<usize>> = (0..rels.len())
+        .map(|i| {
+            if rels[i].is_empty() {
+                return vec![];
+            }
+            let mut idx: Vec<usize> = (0..scores.ncols()).collect();
+            idx.sort_by(|&a, &b| {
+                scores[(i, b)]
+                    .partial_cmp(&scores[(i, a)])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            idx.truncate(k);
+            idx
+        })
+        .collect();
+    ndcg_ranked(&ranked, rels, k)
+}
+
+/// Mean nDCG@k of ranked lists (best first), as [`ndcg_at_k`]: linear gain,
+/// queries with no judged document skipped, NaN if none remain.
+pub fn ndcg_ranked(ranked: &[Vec<usize>], rels: &[Vec<(usize, f64)>], k: usize) -> f64 {
     let mut vals = vec![];
-    for (i, rel) in rels.iter().enumerate() {
+    for (list, rel) in ranked.iter().zip(rels) {
         if rel.is_empty() {
             continue;
         }
-        let mut idx: Vec<usize> = (0..scores.ncols()).collect();
-        idx.sort_by(|&a, &b| {
-            scores[(i, b)]
-                .partial_cmp(&scores[(i, a)])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
         let grade = |j: usize| rel.iter().find(|(d, _)| *d == j).map_or(0.0, |(_, g)| *g);
-        let dcg: f64 = idx
+        let dcg: f64 = list
             .iter()
             .take(k)
             .enumerate()
@@ -438,6 +453,45 @@ pub fn ndcg_at_k(scores: MatRef<'_, f64>, rels: &[Vec<(usize, f64)>], k: usize) 
     } else {
         vals.iter().sum::<f64>() / vals.len() as f64
     }
+}
+
+/// For each query row, the `l` columns with the highest scores, best first.
+/// Ties go to the lower column, so the result is deterministic.
+pub fn top_l(scores: MatRef<'_, f64>, l: usize) -> Vec<Vec<usize>> {
+    let l = l.min(scores.ncols());
+    (0..scores.nrows())
+        .map(|i| {
+            let cmp =
+                |a: &usize, b: &usize| scores[(i, *b)].total_cmp(&scores[(i, *a)]).then(a.cmp(b));
+            let mut idx: Vec<usize> = (0..scores.ncols()).collect();
+            if l > 0 && l < idx.len() {
+                idx.select_nth_unstable_by(l - 1, cmp);
+                idx.truncate(l);
+            }
+            idx.sort_unstable_by(cmp);
+            idx
+        })
+        .collect()
+}
+
+/// Two-stage search: keep the first `l` of each shortlist (best first), re-rank
+/// them by `full` scores and return the best `k` of each (ties: lower column).
+pub fn rerank(
+    shortlists: &[Vec<usize>],
+    l: usize,
+    full: MatRef<'_, f64>,
+    k: usize,
+) -> Vec<Vec<usize>> {
+    shortlists
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut c: Vec<usize> = s.iter().take(l).copied().collect();
+            c.sort_unstable_by(|a, b| full[(i, *b)].total_cmp(&full[(i, *a)]).then(a.cmp(b)));
+            c.truncate(k);
+            c
+        })
+        .collect()
 }
 
 /// Area under the ROC curve (Mann-Whitney U with average ranks for ties).
