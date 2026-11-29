@@ -190,6 +190,9 @@ class Forget(Pilot):
         # graph.rs consolidated_chunks: every live linked entity has marked the chunk
         consolidated = sorted(row[cid] for cid, ls in linked_ids.items()
                               if ls and all(e in marks.get(cid, ()) for e in ls))
+        order = sorted(row, key=row.get)
+        mark_share = [(sum(e in marks.get(cid, ()) for e in linked_ids[cid]) / len(linked_ids[cid]))
+                      if linked_ids[cid] else 0.0 for cid in order]
         link_bytes = 8 * sum(len(v) for v in ent_chunk.values()) + 8 * sum(len(v) for v in chunk_ent.values())
         graph_text = ent_bytes + rel_text
         graph_bytes = ent_bytes + len(ents) * (4 * dim + 8) + rel_bytes + link_bytes
@@ -198,6 +201,7 @@ class Forget(Pilot):
         meta = {"entities": len(ents), "relations": n_rel, "marked_pairs": sum(len(v) for v in marks.values())}
         (bd / f"snap_{snap.stem}.json").write_text(json.dumps({
             "n_cards": len(ents), "evidence": evidence, "linked": linked, "consolidated": consolidated,
+            "mark_share": mark_share,
             "graph_bytes": graph_bytes, "graph_text_bytes": graph_text, "meta": meta}))
         return {**meta, "consolidated": len(consolidated), "graph_bytes": graph_bytes}
 
@@ -218,11 +222,12 @@ class Forget(Pilot):
                     "graph_bytes": r["graph_bytes"], "stm_bytes": r["stm_bytes"], "codec_bytes": r["codec_bytes"],
                     "points": r["points"]} for r in rows]
         (self.work / "forget_summary.json").write_text(json.dumps(summary, indent=1))
-        print(f"{'snap':<5}{'arm':<12}{'bits':>6}{'nDCG':>8}{'drop':>8}{'mem':>8}{'memTxt':>8}")
+        print(f"{'snap':<5}{'arm':<32}{'bits':>6}{'nDCG':>8}{'drop':>8}{'memSTM':>8}{'mem':>8}{'memTxt':>8}")
         for r in rows:
             for pt in r["points"]:
-                print(f"{r['snapshot']:<5}{pt['arm']:<12}{pt['bits']:>6.0f}{pt['ndcg@10']:>8.3f}"
-                      f"{pt['recall_drop']:>8.3f}{pt['memory_ratio']:>8.3f}{pt['memory_text_ratio']:>8.3f}")
+                print(f"{r['snapshot']:<5}{pt['arm']:<32}{pt['bits']:>6.0f}{pt['ndcg@10']:>8.3f}"
+                      f"{pt['recall_drop']:>8.3f}{pt['memory_stm_ratio']:>8.3f}{pt['memory_ratio']:>8.3f}"
+                      f"{pt['memory_text_ratio']:>8.3f}")
 
 
 def main(argv):

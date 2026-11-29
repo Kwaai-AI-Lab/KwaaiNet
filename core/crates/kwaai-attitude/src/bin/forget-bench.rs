@@ -19,16 +19,21 @@
 //!   (card vectors, evidence chunks in stored order, linked chunks), the
 //!   consolidated chunks, and the graph's size in bytes.
 //!
-//! Arms (every one sees the same graph):
-//! * `R` — nothing forgotten (the reference: recall drop 0, memory 1).
-//! * `F-binary` — consolidated chunks are withheld (DreamRAG's `--forget` rule).
-//! * `F-random` — the same number of chunks withheld, chosen at random (control).
-//! * `F-graded` — consolidated chunks lose their text and keep their vector as a
-//!   water-filled code of `b` bits in the corpus PCA frame ([`Coder`]).
-//! * `F-angular` — as `F-graded`, but each consolidated chunk's bits follow its
-//!   residual: the share of its direction outside the span of the cards of the
-//!   entities that consolidated it. A chunk the graph already explains gets few
-//!   bits. Mean bits per chunk equal `b`.
+//! Which chunks are forgotten (policy × size): `consolidated` orders chunks by
+//! DreamRAG's marks (the strict consolidated set first, then the share of a chunk's
+//! linked entities that have read it); `residual` orders them by how well their
+//! own cards explain them (the share of the chunk's direction outside the span of
+//! its linked cards, lowest first); `random` is a control. Sizes are the strict
+//! set and fixed fractions of the corpus.
+//!
+//! How they are forgotten (arms; every one sees the same graph):
+//! * `R` — nothing forgotten (the reference: recall drop 0).
+//! * `F-binary` — the chunks are withheld (DreamRAG's `--forget` rule).
+//! * `F-graded` — the chunks lose their text and keep their vector as a
+//!   water-filled code of `b` bits in the corpus PCA frame ([`Coder`]), scored by
+//!   cosine with the reconstruction.
+//! * `F-angular` — as `F-graded`, but each chunk's bits follow its residual, so a
+//!   chunk its cards already explain gets few bits. Mean bits per chunk equal `b`.
 //!
 //! Retrieval: chunk items (full or decoded vectors) and card items (entity
 //! vectors) are ranked together by cosine with the query. A chunk item returns
@@ -55,7 +60,8 @@ use kwaai_attitude::npy::read_matrix;
 use kwaai_attitude::Frame;
 use serde_json::{json, Value};
 
-const BITS: [usize; 6] = [32, 64, 96, 192, 384, 768];
+const BITS: [usize; 3] = [32, 96, 384];
+const FRACTIONS: [f64; 5] = [0.1, 0.25, 0.5, 0.75, 0.9];
 const MAX_BITS: u32 = 16;
 const K: usize = 10;
 
@@ -115,6 +121,7 @@ struct Input {
     evidence: Vec<Vec<usize>>,
     linked: Vec<Vec<usize>>,
     consolidated: Vec<usize>,
+    share: Vec<f64>,
     graph_bytes: usize,
     graph_text_bytes: usize,
     snap_meta: Value,
@@ -148,6 +155,9 @@ fn load(a: &Args) -> Result<Input, String> {
     let evidence = lists(&s["evidence"]);
     let linked = lists(&s["linked"]);
     let consolidated = usizes(&s["consolidated"]);
+    let share: Vec<f64> = s["mark_share"]
+        .as_array()
+        .map_or(vec![], |a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect());
     let (nd, nq) = (d.nrows(), q.nrows());
     if chunk_doc.len() != nd || text_bytes.len() != nd {
         return Err(format!("bench.json describes {} chunks, chunks.npy has {nd}", chunk_doc.len()));
@@ -155,7 +165,7 @@ fn load(a: &Args) -> Result<Input, String> {
     if rels.len() != nq || exclude.len() != nq {
         return Err(format!("{} qrels rows for {nq} queries", rels.len()));
     }
-    if cards.nrows() != n_cards || evidence.len() != n_cards || linked.len() != nd {
+    if cards.nrows() != n_cards || evidence.len() != n_cards || linked.len() != nd || share.len() != nd {
         return Err("snapshot card/evidence/link counts disagree".into());
     }
     if q.ncols() != d.ncols() || (n_cards > 0 && cards.ncols() != d.ncols()) {
@@ -178,6 +188,7 @@ fn load(a: &Args) -> Result<Input, String> {
         evidence,
         linked,
         consolidated,
+        share,
         graph_bytes: s["graph_bytes"].as_u64().unwrap_or(0) as usize,
         graph_text_bytes: s["graph_text_bytes"].as_u64().unwrap_or(0) as usize,
         snap_meta: s["meta"].clone(),
@@ -260,12 +271,12 @@ fn memory(inp: &Input, keep: &[Keep], code_bytes: &[usize]) -> (usize, usize) {
     (all, text)
 }
 
-/// Residual share of each consolidated chunk outside the span of its linked cards.
+/// Residual share of each chunk outside the span of its linked cards (1 for a
+/// chunk no card claims).
 fn residuals(inp: &Input) -> Vec<f64> {
     let n = inp.d.ncols();
-    inp.consolidated
-        .iter()
-        .map(|&c| {
+    (0..inp.d.nrows())
+        .map(|c| {
             let x: Vec<f64> = (0..n).map(|j| inp.d[(c, j)]).collect();
             let mut basis: Vec<Vec<f64>> = vec![];
             for &e in &inp.linked[c] {
@@ -345,30 +356,13 @@ fn run(a: &Args) -> Result<Value, String> {
             "recall_drop": 1.0 - ndcg / r_ndcg,
             "memory_bytes": mem.0, "memory_ratio": mem.0 as f64 / base_all as f64,
             "memory_text_bytes": mem.1, "memory_text_ratio": mem.1 as f64 / base_text as f64,
+            "memory_stm_ratio": mem.0.saturating_sub(inp.graph_bytes) as f64 / base_all as f64,
         }));
     };
     push("R", 32.0 * n as f64, r_ndcg, memory(&inp, &full, &no_code));
     push("R-no-graph", 32.0 * n as f64, r_ndcg, (base_all, base_text));
 
-    // binary forgetting of the consolidated chunks, and a random control of equal size
-    let mut binary = full.clone();
-    for &c in cons {
-        binary[c] = Keep::Gone;
-    }
-    push("F-binary", 0.0, score(&inp, &binary), memory(&inp, &binary, &no_code));
-    let mut rng = Rng::new(31);
-    let mut order: Vec<usize> = (0..nd).collect();
-    for i in (1..nd).rev() {
-        let j = ((rng.uniform() * (i + 1) as f64) as usize).min(i);
-        order.swap(i, j);
-    }
-    let mut random = full.clone();
-    for &c in &order[..cons.len()] {
-        random[c] = Keep::Gone;
-    }
-    push("F-random", 0.0, score(&inp, &random), memory(&inp, &random, &no_code));
-
-    // graded: consolidated chunks kept as water-filled codes
+    // graded codes: a chunk's vector as a water-filled code of `bits_c` bits in the frame
     let code = |bits_c: usize, cache: &mut std::collections::HashMap<usize, Coder>, c: usize| {
         let coder = cache.entry(bits_c).or_insert_with(|| Coder {
             bits: waterfill(&var, bits_c, MAX_BITS),
@@ -376,6 +370,9 @@ fn run(a: &Args) -> Result<Value, String> {
             sd: sd.clone(),
         });
         let row: Vec<f64> = (0..n).map(|j| coder.code(j, yd[(c, j)])).collect();
+        // Scored by cosine with the reconstruction, as compress-bench does. (The
+        // unnormalised inner product, the conditional-mean estimate of q·x, ranked
+        // worse at every budget tried on SciFact 1%: it buries coarse codes.)
         let back = frame.unrotate(Mat::from_fn(1, n, |_, j| row[j]).as_ref());
         let nr = (0..n).map(|j| back[(0, j)].powi(2)).sum::<f64>().sqrt().max(1e-12);
         let v: Vec<f64> = (0..n).map(|j| back[(0, j)] / nr).collect();
@@ -385,29 +382,74 @@ fn run(a: &Args) -> Result<Value, String> {
     let mut cache = std::collections::HashMap::new();
     let mut axes_used = 0usize;
     let mut checks: Vec<String> = vec![];
-    for &b in &BITS {
-        for arm in ["F-graded", "F-angular"] {
-            let per: Vec<usize> = if arm == "F-graded" {
-                vec![b; cons.len()]
-            } else {
-                apportion(&resid, b * cons.len(), n * MAX_BITS as usize)
-            };
-            if per.iter().sum::<usize>() != b * cons.len() && !cons.is_empty() {
-                return Err(format!("{arm} spent {} of {} bits", per.iter().sum::<usize>(), b * cons.len()));
+
+    // Which chunks to forget. `consolidated`: DreamRAG's marks (the strict set, then
+    // the most-marked first, ties to the lower residual); `residual`: the chunks
+    // their cards explain best first; `random`: a control.
+    let mut rng = Rng::new(31);
+    let mut random_order: Vec<usize> = (0..nd).collect();
+    for i in (1..nd).rev() {
+        let j = ((rng.uniform() * (i + 1) as f64) as usize).min(i);
+        random_order.swap(i, j);
+    }
+    let mut cons_order: Vec<usize> = (0..nd).collect();
+    let strict: std::collections::HashSet<usize> = cons.iter().copied().collect();
+    cons_order.sort_by(|&i, &j| {
+        strict
+            .contains(&j)
+            .cmp(&strict.contains(&i))
+            .then(inp.share[j].total_cmp(&inp.share[i]))
+            .then(resid[i].total_cmp(&resid[j]))
+            .then(i.cmp(&j))
+    });
+    let mut resid_order: Vec<usize> = (0..nd).collect();
+    resid_order.sort_by(|&i, &j| resid[i].total_cmp(&resid[j]).then(i.cmp(&j)));
+    let mut sizes: Vec<(String, usize)> = FRACTIONS
+        .iter()
+        .map(|f| (format!("{f}"), ((f * nd as f64).round() as usize).clamp(1, nd)))
+        .collect();
+    if !cons.is_empty() {
+        sizes.insert(0, ("strict".into(), cons.len()));
+    }
+    for (policy, order) in [
+        ("consolidated", &cons_order),
+        ("residual", &resid_order),
+        ("random", &random_order),
+    ] {
+        for (label, m) in &sizes {
+            let sel = &order[..*m];
+            let tag = |arm: &str| format!("{arm}|{policy}|{label}");
+            let mut binary = full.clone();
+            for &c in sel {
+                binary[c] = Keep::Gone;
             }
-            let mut keep = full.clone();
-            let mut cb = vec![0usize; nd];
-            for (i, &c) in cons.iter().enumerate() {
-                if per[i] == 0 {
-                    keep[c] = Keep::Gone;
-                    continue;
+            push(&tag("F-binary"), 0.0, score(&inp, &binary), memory(&inp, &binary, &no_code));
+            for &b in &BITS {
+                for arm in ["F-graded", "F-angular"] {
+                    let per: Vec<usize> = if arm == "F-graded" {
+                        vec![b; m.to_owned()]
+                    } else {
+                        let w: Vec<f64> = sel.iter().map(|&c| resid[c]).collect();
+                        apportion(&w, b * m, n * MAX_BITS as usize)
+                    };
+                    if per.iter().sum::<usize>() != b * m {
+                        return Err(format!("{arm} spent {} of {} bits", per.iter().sum::<usize>(), b * m));
+                    }
+                    let mut keep = full.clone();
+                    let mut cb = vec![0usize; nd];
+                    for (i, &c) in sel.iter().enumerate() {
+                        if per[i] == 0 {
+                            keep[c] = Keep::Gone;
+                            continue;
+                        }
+                        let (v, k) = code(per[i], &mut cache, c);
+                        axes_used = axes_used.max(k);
+                        keep[c] = Keep::Coded(v);
+                        cb[c] = per[i].div_ceil(8);
+                    }
+                    push(&tag(arm), b as f64, score(&inp, &keep), memory(&inp, &keep, &cb));
                 }
-                let (v, k) = code(per[i], &mut cache, c);
-                axes_used = axes_used.max(k);
-                keep[c] = Keep::Coded(v);
-                cb[c] = per[i].div_ceil(8);
             }
-            push(arm, b as f64, score(&inp, &keep), memory(&inp, &keep, &cb));
         }
     }
     checks.push("graded and angular arms spend exactly their bit budgets".into());
@@ -426,6 +468,7 @@ fn run(a: &Args) -> Result<Value, String> {
         "n_chunks": nd, "n_queries": inp.q.nrows(), "n_cards": inp.cards.nrows(), "dim": n,
         "consolidated": cons.len(),
         "consolidated_share": cons.len() as f64 / nd as f64,
+        "mark_share_mean": inp.share.iter().sum::<f64>() / nd as f64,
         "graph_bytes": inp.graph_bytes, "graph_text_bytes": inp.graph_text_bytes,
         "stm_bytes": base_all, "stm_text_bytes": base_text,
         "codec_bytes": 4 * (axes_used * n + 2 * n),
