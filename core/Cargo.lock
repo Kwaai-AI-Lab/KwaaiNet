@@ -3334,6 +3334,7 @@ dependencies = [
  "chrono",
  "hnsw_rs",
  "http-body-util",
+ "kwaai-attitude",
  "rusqlite",
  "serde",
  "serde_json",

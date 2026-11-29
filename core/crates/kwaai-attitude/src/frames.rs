@@ -15,7 +15,7 @@
 use faer::{Mat, MatRef};
 
 use crate::linalg::{
-    complement_basis, covariance_in_basis, dot, eigh_desc, mean_row, norm, row, Rng,
+    complement_basis, covariance_in_basis, dot, eigh_desc, mean_row, norm, normalize_rows, row, Rng,
 };
 
 /// An orthogonal frame; `r` is `n x n` with one axis per row.
@@ -109,6 +109,28 @@ impl Frame {
             axis_names: vec![],
             retained: vec![],
         }
+    }
+
+    /// [`Frame::pca`] of `f32` rows, as a vector store holds them; each row is
+    /// unit-normalised first (zero rows are skipped).
+    pub fn pca_from_rows(rows: &[&[f32]]) -> Frame {
+        let n = rows.first().map_or(0, |r| r.len());
+        let live: Vec<&[f32]> = rows
+            .iter()
+            .copied()
+            .filter(|r| r.len() == n && r.iter().any(|&x| x != 0.0))
+            .collect();
+        let x = Mat::from_fn(live.len(), n, |i, j| live[i][j] as f64);
+        Frame::pca(normalize_rows(x.as_ref()).as_ref())
+    }
+
+    /// The leading `k` axes as a row-major `k x n` `f32` matrix.
+    pub fn leading_axes_f32(&self, k: usize) -> Vec<f32> {
+        let k = k.min(self.r.nrows());
+        (0..k)
+            .flat_map(|i| (0..self.r.ncols()).map(move |j| (i, j)))
+            .map(|(i, j)| self.r[(i, j)] as f32)
+            .collect()
     }
 
     /// Pole (corpus mean direction) first, then PCA of the remainder.

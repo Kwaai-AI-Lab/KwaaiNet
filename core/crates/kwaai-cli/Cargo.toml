@@ -146,6 +146,9 @@ llama-cpp = ["llama-cpp-2"]
 # mlx: serve blocks with MLX on Apple Silicon. Needs Xcode's Metal Toolchain to build.
 mlx = ["kwaai-inference/mlx"]
 storage = ["kwaai-storage", "uuid"]
+# Research: two-stage prefix search in the vector store, turned on at run time
+# with KWAAI_TWO_STAGE=<k>,<shortlist> (e.g. 64,200). Off by default.
+two-stage = ["storage", "kwaai-storage/two-stage"]
 # Listen on and dial IPv6. On by default; off makes the `ipv6` config key read
 # as `false` whatever it says.
 ipv6 = ["kwaai-p2p/ipv6", "kwaai-p2p-daemon/ipv6"]
