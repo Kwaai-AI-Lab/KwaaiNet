@@ -32,7 +32,8 @@ pub struct ShardConfig {
     pub hidden_dim: usize,
     pub num_heads: usize,
     pub num_kv_heads: usize,
-    /// `hidden_dim / num_heads`
+    /// Width of one attention head. `config.json`'s `head_dim` when it has one,
+    /// else `hidden_dim / num_heads` — see [`config_head_dim`].
     pub head_dim: usize,
     pub intermediate_dim: usize,
     pub vocab_size: usize,
@@ -42,7 +43,31 @@ pub struct ShardConfig {
     pub dtype: DType,
 }
 
+/// Width of one attention head, from a HuggingFace `config.json`.
+///
+/// Llama configs leave `head_dim` out, and it is `hidden_size /
+/// num_attention_heads`. Mistral Nemo and Mistral Small 3 state it: 128, with
+/// `hidden_size` 5120 and 32 heads, so the quotient (160) is wrong and `q_proj`
+/// is `[4096, 5120]`, not square. An absent or null `head_dim` falls back to
+/// the quotient.
+pub fn config_head_dim(config_json: &str, hidden: usize, heads: usize) -> InferenceResult<usize> {
+    #[derive(serde::Deserialize)]
+    struct HeadDim {
+        #[serde(default)]
+        head_dim: Option<usize>,
+    }
+    let parsed: HeadDim = serde_json::from_str(config_json)
+        .map_err(|e| InferenceError::ModelLoadError(format!("Cannot parse config.json: {e}")))?;
+    Ok(parsed.head_dim.unwrap_or(hidden / heads))
+}
+
 impl ShardConfig {
+    /// Width of the concatenated query heads: `q_proj`'s output and `o_proj`'s
+    /// input. Equal to `hidden_dim` only when `head_dim` is the quotient.
+    pub fn q_dim(&self) -> usize {
+        self.num_heads * self.head_dim
+    }
+
     /// Number of query heads per KV head (GQA repeat factor).
     pub fn n_rep(&self) -> usize {
         self.num_heads / self.num_kv_heads
@@ -193,6 +218,7 @@ impl ShardBlock {
     /// `model.layers.{global_idx}`.
     pub(crate) fn load(vb: VarBuilder, cfg: &ShardConfig) -> InferenceResult<Self> {
         let h = cfg.hidden_dim;
+        let q_dim = cfg.q_dim();
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let inter = cfg.intermediate_dim;
         let eps = cfg.rms_norm_eps;
@@ -202,13 +228,13 @@ impl ShardBlock {
         let post_attn_layernorm = candle_nn::rms_norm(h, eps, vb.pp("post_attention_layernorm"))
             .map_err(|e| InferenceError::ModelLoadError(format!("post_attn_layernorm: {e}")))?;
 
-        let q_proj = candle_nn::linear_no_bias(h, h, vb.pp("self_attn.q_proj"))
+        let q_proj = candle_nn::linear_no_bias(h, q_dim, vb.pp("self_attn.q_proj"))
             .map_err(|e| InferenceError::ModelLoadError(format!("q_proj: {e}")))?;
         let k_proj = candle_nn::linear_no_bias(h, kv_dim, vb.pp("self_attn.k_proj"))
             .map_err(|e| InferenceError::ModelLoadError(format!("k_proj: {e}")))?;
         let v_proj = candle_nn::linear_no_bias(h, kv_dim, vb.pp("self_attn.v_proj"))
             .map_err(|e| InferenceError::ModelLoadError(format!("v_proj: {e}")))?;
-        let o_proj = candle_nn::linear_no_bias(h, h, vb.pp("self_attn.o_proj"))
+        let o_proj = candle_nn::linear_no_bias(q_dim, h, vb.pp("self_attn.o_proj"))
             .map_err(|e| InferenceError::ModelLoadError(format!("o_proj: {e}")))?;
 
         let gate_proj = candle_nn::linear_no_bias(h, inter, vb.pp("mlp.gate_proj"))
@@ -260,7 +286,7 @@ impl ShardBlock {
             .map_err(InferenceError::from)?;
 
         // Project to Q, K, V
-        let q = self.q_proj.forward(&normed).map_err(InferenceError::from)?; // [b, s, h]
+        let q = self.q_proj.forward(&normed).map_err(InferenceError::from)?; // [b, s, q_dim]
         let k = self.k_proj.forward(&normed).map_err(InferenceError::from)?; // [b, s, kv_dim]
         let v = self.v_proj.forward(&normed).map_err(InferenceError::from)?;
 
@@ -351,12 +377,11 @@ impl ShardBlock {
             attn_w.matmul(&v_full).map_err(InferenceError::from)?
         };
 
-        // Merge heads: [b, s, h]
-        let h = self.cfg.hidden_dim;
+        // Merge heads: [b, s, q_dim]; o_proj maps back to hidden_dim
         let attn_out = attn_out
             .transpose(1, 2)
             .map_err(InferenceError::from)?
-            .reshape((b, s, h))
+            .reshape((b, s, n_h * hd))
             .map_err(InferenceError::from)?;
         let attn_out = self
             .o_proj
@@ -409,6 +434,8 @@ impl ShardBlock {
 struct Session {
     /// One `Option<(k_cache, v_cache)>` per block in the shard.
     kv: Vec<Option<(Tensor, Tensor)>>,
+    /// The position after the last step taken.
+    next_pos: usize,
     last_access: Instant,
 }
 
@@ -416,9 +443,40 @@ impl Session {
     fn new(num_blocks: usize) -> Self {
         Self {
             kv: vec![None; num_blocks],
+            next_pos: 0,
             last_access: Instant::now(),
         }
     }
+
+    fn advance(&mut self, seq_pos: usize, seq_len: usize) -> InferenceResult<()> {
+        advance_kv(&mut self.next_pos, seq_pos, seq_len)
+    }
+}
+
+/// In the refusal of a step the session's KV already holds. A client that
+/// sees it knows this server ran the step, e.g. a resend after a lost reply.
+pub const STEP_ALREADY_IN_KV: &str = "is already in this session's KV";
+
+/// Take a step of `seq_len` tokens at `seq_pos`, refusing one the cache
+/// already holds (its KV would be appended twice) and, once the session holds
+/// anything, one past its end (every later real step would then be refused).
+pub(crate) fn advance_kv(
+    next_pos: &mut usize,
+    seq_pos: usize,
+    seq_len: usize,
+) -> InferenceResult<()> {
+    if seq_pos < *next_pos {
+        return Err(InferenceError::InferenceFailed(format!(
+            "step at position {seq_pos} {STEP_ALREADY_IN_KV} (next is {next_pos})"
+        )));
+    }
+    if *next_pos > 0 && seq_pos > *next_pos {
+        return Err(InferenceError::InferenceFailed(format!(
+            "step at position {seq_pos} is past the end of this session's KV (next is {next_pos})"
+        )));
+    }
+    *next_pos = seq_pos + seq_len;
+    Ok(())
 }
 
 // ── TransformerShard ──────────────────────────────────────────────────────────
@@ -461,7 +519,7 @@ impl TransformerShard {
         let config_str = std::fs::read_to_string(config_path).map_err(|e| {
             InferenceError::ModelLoadError(format!("Cannot read {}: {e}", config_path.display()))
         })?;
-        let hf_config: LlamaConfig = serde_json::from_str(&config_str).map_err(|e| {
+        let hf_config: LlamaConfig = crate::hf_config_from_json(&config_str).map_err(|e| {
             InferenceError::ModelLoadError(format!("Cannot parse config.json: {e}"))
         })?;
 
@@ -476,7 +534,7 @@ impl TransformerShard {
         let hidden_dim = hf_config.hidden_size;
         let num_heads = hf_config.num_attention_heads;
         let num_kv_heads = hf_config.num_key_value_heads();
-        let head_dim = hidden_dim / num_heads;
+        let head_dim = config_head_dim(&config_str, hidden_dim, num_heads)?;
         let intermediate_dim = hf_config.intermediate_size;
         let vocab_size = hf_config.vocab_size;
         let rope_theta = hf_config.rope_theta as f64;
@@ -628,10 +686,15 @@ impl TransformerShard {
             .entry(session_id)
             .or_insert_with(|| Session::new(self.blocks.len()));
         session.last_access = Instant::now();
+        session.advance(seq_pos, x.dim(1)?)?;
 
         for (local_idx, block) in self.blocks.iter().enumerate() {
             x = block.forward(&x, seq_pos, &mut session.kv[local_idx], &self.rope)?;
         }
+
+        // Release the session map before logging: the per-forward debug line
+        // below would otherwise serialise every concurrent session behind it.
+        drop(sessions);
 
         let total = run_start.elapsed();
         if total.as_millis() > 500 {
@@ -642,6 +705,19 @@ impl TransformerShard {
                 total.as_secs_f64() * 1000.0 / self.blocks.len() as f64
             );
         }
+
+        // One line per forward, keyed by the `session_id`/`seq_pos` the
+        // coordinator also reports, so a hop can be matched across both logs.
+        // Debug because it fires on every token; the [PERF] line above is the
+        // always-on slow-path signal. Logged after the work to carry duration.
+        debug!(
+            session_id,
+            seq_pos,
+            start_block = self.start_block,
+            end_block = self.end_block,
+            duration_ms = total.as_secs_f64() * 1000.0,
+            "forward"
+        );
 
         Ok(x)
     }
@@ -792,6 +868,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_step_the_kv_already_holds_is_refused() {
+        let mut s = Session::new(1);
+        s.advance(0, 5).unwrap();
+        s.advance(5, 1).unwrap();
+        let replay = s.advance(5, 1).unwrap_err().to_string();
+        assert!(
+            replay.contains(STEP_ALREADY_IN_KV),
+            "a replayed decode step: {replay}"
+        );
+        assert!(s.advance(0, 7).is_err(), "a replayed prefill");
+        s.advance(6, 1).unwrap();
+        // A gap in a new session is not a double-apply: a server that lost
+        // the session keeps serving it, as it always has.
+        Session::new(1).advance(9, 1).unwrap();
+    }
+
+    /// A step past the end of a session that holds KV would push its next
+    /// position ahead, so every later real step would be refused.
+    #[test]
+    fn a_step_past_the_end_of_the_kv_is_refused() {
+        let mut s = Session::new(1);
+        s.advance(0, 5).unwrap();
+        assert!(s.advance(1_000_000, 1).is_err(), "far past the end");
+        assert!(s.advance(6, 1).is_err(), "one past the end");
+        s.advance(5, 1).unwrap();
+    }
+
+    #[test]
     fn rope_cache_shape() {
         let cfg = ShardConfig {
             num_total_blocks: 8,
@@ -927,5 +1031,164 @@ mod tests {
             v1.iter().zip(v2.iter()).any(|(a, b)| (a - b).abs() > 1e-4),
             "RoPE caches with different theta should differ"
         );
+    }
+
+    #[test]
+    fn hf_config_flattens_gemma_nested_text_config() {
+        // Gemma-2/3/4: everything lives under text_config. This is what made
+        // the hivv.org-gemma4 shard fail with "missing field hidden_size".
+        let gemma = r#"{
+            "architectures": ["Gemma4ForCausalLM"],
+            "model_type": "gemma4",
+            "text_config": {
+                "hidden_size": 1152,
+                "num_hidden_layers": 26,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
+                "intermediate_size": 6144,
+                "vocab_size": 262144,
+                "rope_theta": 10000.0,
+                "rms_norm_eps": 1e-06,
+                "head_dim": 256,
+                "max_position_embeddings": 8192,
+                "bos_token_id": 2,
+                "eos_token_id": 1
+            }
+        }"#;
+        let cfg = crate::hf_config_from_json(gemma).expect("nested text_config parses");
+        assert_eq!(cfg.hidden_size, 1152);
+        assert_eq!(cfg.num_hidden_layers, 26);
+        assert_eq!(cfg.num_attention_heads, 4);
+        assert_eq!(cfg.max_position_embeddings, 8192);
+
+        // Gemma-style rope_parameters.theta must reach candle's rope_theta
+        // (the default 10000 is wrong for Gemma's 1000000).
+        let rope = r#"{"text_config": {"hidden_size": 1152, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "intermediate_size": 6144, "vocab_size": 262144,
+            "rms_norm_eps": 1e-06, "max_position_embeddings": 8192,
+            "rope_parameters": {"theta": 1000000.0, "factor": 1.0}}}"#;
+        let cfg3 = crate::hf_config_from_json(rope).expect("rope_parameters map");
+        assert_eq!(cfg3.rope_theta, 1000000.0);
+
+        // Flat Llama-style configs keep working unchanged.
+        let llama = r#"{"hidden_size":4096,"num_hidden_layers":32,"num_attention_heads":32,
+                        "num_key_value_heads":8,"intermediate_size":11008,"vocab_size":32000,
+                        "rms_norm_eps":1e-5,"max_position_embeddings":4096}"#;
+        let cfg2 = crate::hf_config_from_json(llama).expect("flat config parses");
+        assert_eq!(cfg2.hidden_size, 4096);
+        assert_eq!(cfg2.num_hidden_layers, 32);
+    }
+
+    #[test]
+    fn config_head_dim_reads_an_explicit_value_and_falls_back_to_the_quotient() {
+        // Mistral Nemo / Mistral Small 3: 5120 / 32 = 160, but heads are 128 wide.
+        let nemo = r#"{"hidden_size": 5120, "num_attention_heads": 32, "head_dim": 128}"#;
+        assert_eq!(config_head_dim(nemo, 5120, 32).unwrap(), 128);
+        // Llama: no head_dim key.
+        let llama = r#"{"hidden_size": 4096, "num_attention_heads": 32}"#;
+        assert_eq!(config_head_dim(llama, 4096, 32).unwrap(), 128);
+        // Some exports write it as null.
+        let null = r#"{"hidden_size": 4096, "num_attention_heads": 32, "head_dim": null}"#;
+        assert_eq!(config_head_dim(null, 4096, 32).unwrap(), 128);
+    }
+
+    /// A block whose heads are narrower than `hidden_dim / num_heads` loads and
+    /// runs. Before `config_head_dim`, `q_proj` and `o_proj` were built square
+    /// (`hidden_dim` x `hidden_dim`), so loading Mistral Nemo's `[4096, 5120]`
+    /// `q_proj` failed on shape.
+    ///
+    /// Not built with `flash-attn`: that path needs CUDA and f16, and this
+    /// test runs on CPU in f32 (#291).
+    #[cfg(not(feature = "flash-attn"))]
+    #[test]
+    fn block_with_explicit_head_dim_loads_and_runs() {
+        let device = Device::Cpu;
+        let (cfg, block) = test_block(&device);
+        let h = cfg.hidden_dim;
+        let rope = RopeCache::new(&cfg, &device).unwrap();
+        let x = Tensor::randn(0f32, 1.0, (1, 3, h), &device).unwrap();
+        let mut kv_cache = None;
+        let y = block.forward(&x, 0, &mut kv_cache, &rope).unwrap();
+        assert_eq!(y.dims(), &[1, 3, h]);
+        // Decode one more token against the cache.
+        let x1 = Tensor::randn(0f32, 1.0, (1, 1, h), &device).unwrap();
+        let y1 = block.forward(&x1, 3, &mut kv_cache, &rope).unwrap();
+        assert_eq!(y1.dims(), &[1, 1, h]);
+    }
+
+    /// #301: a prompt sent as chunks gives the same output as one step. The
+    /// second chunk is several tokens at `seq_pos` 2 against a cache of 5, so
+    /// it needs the mask's `seq_pos` offset.
+    #[cfg(not(feature = "flash-attn"))]
+    #[test]
+    fn chunked_prefill_matches_one_step() {
+        let device = Device::Cpu;
+        let (cfg, block) = test_block(&device);
+        let rope = RopeCache::new(&cfg, &device).unwrap();
+        let x = Tensor::randn(0f32, 1.0, (1, 5, cfg.hidden_dim), &device).unwrap();
+
+        let mut kv = None;
+        let whole = block.forward(&x, 0, &mut kv, &rope).unwrap();
+        let mut kv = None;
+        let a = block
+            .forward(&x.narrow(1, 0, 2).unwrap(), 0, &mut kv, &rope)
+            .unwrap();
+        let b = block
+            .forward(&x.narrow(1, 2, 3).unwrap(), 2, &mut kv, &rope)
+            .unwrap();
+        let chunked = Tensor::cat(&[&a, &b], 1).unwrap();
+
+        let diff = (whole - chunked)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(diff < 1e-4, "chunked prefill differs by {diff}");
+    }
+
+    /// One block with hidden 40, 4 heads of 8 (not 10), 2 KV heads: q_dim 32,
+    /// kv_dim 16.
+    #[cfg(not(feature = "flash-attn"))]
+    fn test_block(device: &Device) -> (ShardConfig, ShardBlock) {
+        let device = device.clone();
+        let cfg = ShardConfig {
+            num_total_blocks: 1,
+            hidden_dim: 40,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 8,
+            intermediate_dim: 64,
+            vocab_size: 16,
+            rope_theta: 10000.0,
+            max_seq_len: 16,
+            rms_norm_eps: 1e-5,
+            dtype: DType::F32,
+        };
+        let (h, q, kv, inter) = (40, 32, 16, 64);
+        let w =
+            |rows: usize, cols: usize| Tensor::randn(0f32, 0.02, (rows, cols), &device).unwrap();
+        let mut t = std::collections::HashMap::new();
+        t.insert(
+            "input_layernorm.weight".to_string(),
+            Tensor::ones(h, DType::F32, &device).unwrap(),
+        );
+        t.insert(
+            "post_attention_layernorm.weight".to_string(),
+            Tensor::ones(h, DType::F32, &device).unwrap(),
+        );
+        t.insert("self_attn.q_proj.weight".to_string(), w(q, h));
+        t.insert("self_attn.k_proj.weight".to_string(), w(kv, h));
+        t.insert("self_attn.v_proj.weight".to_string(), w(kv, h));
+        t.insert("self_attn.o_proj.weight".to_string(), w(h, q));
+        t.insert("mlp.gate_proj.weight".to_string(), w(inter, h));
+        t.insert("mlp.up_proj.weight".to_string(), w(inter, h));
+        t.insert("mlp.down_proj.weight".to_string(), w(h, inter));
+        let vb = VarBuilder::from_tensors(t, DType::F32, &device);
+
+        let block = ShardBlock::load(vb, &cfg).expect("block with head_dim 8 must load");
+        (cfg, block)
     }
 }

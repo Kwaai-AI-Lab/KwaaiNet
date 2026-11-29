@@ -458,10 +458,58 @@ impl std::str::FromStr for ShardBackend {
 pub struct ShardConfig {
     #[serde(default)]
     pub backend: ShardBackend,
+    #[serde(default, skip_serializing_if = "forward_chain_is_default")]
+    pub forward_chain: ForwardChainConfig,
+    /// Most tokens a run generates unless it names a length. Read per run,
+    /// so a change applies to the next one. Read it through [`Self::max_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Serve synthetic blocks instead of a model (bed routing tests).
+    #[cfg(feature = "synthetic")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic: Option<crate::synthetic::SyntheticConfig>,
+}
+
+/// A run's length when neither the run nor `shard.max_tokens` names one.
+pub const DEFAULT_MAX_TOKENS: usize = 200;
+
+impl ShardConfig {
+    /// `shard.max_tokens`, or [`DEFAULT_MAX_TOKENS`] when unset or 0.
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+            .filter(|&n| n > 0)
+            .map_or(DEFAULT_MAX_TOKENS, |n| n as usize)
+    }
 }
 
 fn shard_config_is_default(s: &ShardConfig) -> bool {
     *s == ShardConfig::default()
+}
+
+/// Forward-chain routing: a token step travels server to server and only the
+/// last returns to the originator, instead of every hop returning to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForwardChainConfig {
+    /// Forward onward when another node's run asks. Off refuses, and that
+    /// run falls back to star.
+    pub serve: bool,
+    /// Start forward chains for this node's own runs (`shard run --route`
+    /// overrides). Off until the fleet has proved them.
+    pub originate: bool,
+}
+
+impl Default for ForwardChainConfig {
+    fn default() -> Self {
+        Self {
+            serve: true,
+            originate: false,
+        }
+    }
+}
+
+fn forward_chain_is_default(f: &ForwardChainConfig) -> bool {
+    *f == ForwardChainConfig::default()
 }
 
 // ---------------------------------------------------------------------------
@@ -722,6 +770,7 @@ impl RagConfig {
     }
 
     /// Return the data dir scoped to a KB name (used by rag init for non-default KBs).
+    /// The name is joined as a path, so callers check it with [`validate_kb_name`].
     pub fn default_data_dir_for(name: &str) -> std::path::PathBuf {
         if name == "default" {
             kwaainet_dir().join("rag")
@@ -729,6 +778,32 @@ impl RagConfig {
             kwaainet_dir().join("rag").join(name)
         }
     }
+}
+
+/// Longest KB name [`validate_kb_name`] accepts.
+const KB_NAME_MAX_LEN: usize = 64;
+
+/// Refuse a KB name that is not a plain directory name.
+///
+/// A new KB's data dir is `~/.kwaainet/rag/<name>`, so `../x` would land
+/// outside it and `/tmp/x` would replace it outright (`Path::join` discards
+/// the base for an absolute path). `all` is refused because `rag query --kb
+/// all` means every KB.
+pub fn validate_kb_name(name: &str) -> Result<()> {
+    let plain = !name.is_empty()
+        && name.len() <= KB_NAME_MAX_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !plain {
+        anyhow::bail!(
+            "invalid KB name {name:?}: use 1-{KB_NAME_MAX_LEN} letters, digits, '_' or '-'"
+        );
+    }
+    if name == "all" {
+        anyhow::bail!("invalid KB name \"all\": it means every KB in `rag query --kb all`");
+    }
+    Ok(())
 }
 
 impl Default for RagConfig {
@@ -802,6 +877,13 @@ fn default_port() -> u16 {
 }
 fn default_true() -> bool {
     true
+}
+
+/// Every read of config.yaml parses through here. It drops a leading UTF-8
+/// BOM: PowerShell 5.1 and Notepad write one, and serde_yaml reports it as
+/// "more than one document".
+fn from_yaml<T: serde::de::DeserializeOwned>(text: &str) -> serde_yaml::Result<T> {
+    serde_yaml::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
 }
 
 /// Returns true when the running binary is a pre-v1.0 build (major version == 0).
@@ -1092,9 +1174,12 @@ impl KwaaiNetConfig {
     /// Whether a block shard is mid-load: `shard serve` is alive but has not
     /// written its ready sentinel. Both this and "up, serving nothing" announce
     /// JOINING, and only the node can tell them apart — so it says which, and
-    /// the map stops implying progress that may never come.
+    /// the map stops implying progress that may never come. A Mac's shard
+    /// process serves a whole model and never writes the block sentinel.
     pub fn announce_shard_loading() -> bool {
-        !ShardManager::shard_is_ready() && ShardManager::new().is_running()
+        !ShardManager::shard_is_ready()
+            && !ShardManager::whole_model_is_ready()
+            && ShardManager::new().is_running()
     }
 
     /// Re-read config.yaml before a save so writes by other processes are kept;
@@ -1118,7 +1203,7 @@ impl KwaaiNetConfig {
             log_level: Option<String>,
         }
         let text = std::fs::read_to_string(config_file()).ok()?;
-        serde_yaml::from_str::<LogLevelOnly>(&text).ok()?.log_level
+        from_yaml::<LogLevelOnly>(&text).ok()?.log_level
     }
 
     /// Load config from `~/.kwaainet/config.yaml`, creating it with defaults if absent.
@@ -1129,8 +1214,8 @@ impl KwaaiNetConfig {
         if cfg_file.exists() {
             let text = std::fs::read_to_string(&cfg_file)
                 .with_context(|| format!("reading {}", cfg_file.display()))?;
-            let mut cfg: KwaaiNetConfig = serde_yaml::from_str(&text)
-                .with_context(|| format!("parsing {}", cfg_file.display()))?;
+            let mut cfg: KwaaiNetConfig =
+                from_yaml(&text).with_context(|| format!("parsing {}", cfg_file.display()))?;
             // Map-derived fields are only valid for the model that was active when
             // the map was consulted. If the configured model is an explicit HF path,
             // clear them so node.rs derives the correct values from the model name.
@@ -1230,6 +1315,16 @@ impl KwaaiNetConfig {
     /// snapshot is available locally. Falls back to a name-based heuristic
     /// (32 / 40 / 80) when the model has not been downloaded yet.
     pub fn model_total_blocks(&self) -> i32 {
+        // The same shape `serve_config` serves, block or no block.
+        #[cfg(feature = "synthetic")]
+        if crate::synthetic::is_synthetic_model(&self.model) {
+            return self
+                .shard
+                .synthetic
+                .clone()
+                .unwrap_or_default()
+                .total_blocks as i32;
+        }
         if let Ok(model_dir) = crate::hf::resolve_snapshot(&self.model) {
             let config_path = model_dir.join("config.json");
             if let Ok(s) = std::fs::read_to_string(&config_path) {
@@ -1292,6 +1387,18 @@ impl KwaaiNetConfig {
                 self.grpc_port = Some(value.parse().context("grpc_port must be a port number")?)
             }
             "shard.backend" => self.shard.backend = value.parse()?,
+            "shard.forward_chain.serve" => self.shard.forward_chain.serve = parse_bool(value)?,
+            "shard.forward_chain.originate" => {
+                self.shard.forward_chain.originate = parse_bool(value)?
+            }
+            "shard.max_tokens" => {
+                let n: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .context("shard.max_tokens must be a whole number of at least 1")?;
+                self.shard.max_tokens = Some(n)
+            }
             "use_gpu" => self.use_gpu = parse_bool(value)?,
             "log_level" => {
                 self.log_level = parse_log_level(value)
@@ -1588,6 +1695,32 @@ mod tests {
             blocks,
             ..KwaaiNetConfig::default()
         }
+    }
+
+    #[cfg(feature = "synthetic")]
+    #[test]
+    fn a_synthetic_model_counts_blocks_like_its_server() {
+        use crate::synthetic::{serve_config, MODEL_PREFIX};
+        // No `shard.synthetic` block: `--synthetic` serves the defaults, so the
+        // name heuristic (70b → 80) must not apply.
+        let mut c = cfg(0, 8, &format!("{MODEL_PREFIX}llama-70b"));
+        let served = serve_config(true, &c).unwrap().unwrap();
+        assert_eq!(c.model_total_blocks(), served.total_blocks as i32);
+        c.shard.synthetic = Some(crate::synthetic::SyntheticConfig {
+            total_blocks: 12,
+            ..Default::default()
+        });
+        assert_eq!(c.model_total_blocks(), 12);
+    }
+
+    /// PowerShell 5.1 `Set-Content -Encoding utf8` writes a BOM; unstripped, any
+    /// multi-line config fails as "more than one document".
+    #[test]
+    fn config_with_utf8_bom_parses() {
+        let text = "\u{feff}port: 8080\r\nblocks: 4\r\n";
+        assert!(serde_yaml::from_str::<KwaaiNetConfig>(text).is_err());
+        let cfg: KwaaiNetConfig = from_yaml(text).expect("the loader strips the BOM");
+        assert_eq!((cfg.port, cfg.blocks), (8080, 4));
     }
 
     #[test]
@@ -2086,6 +2219,27 @@ mod shard_backend_and_grpc_port_keys {
     }
 
     #[test]
+    fn shard_max_tokens_defaults_sets_and_round_trips() {
+        let mut cfg = KwaaiNetConfig::default();
+        assert_eq!(cfg.shard.max_tokens(), DEFAULT_MAX_TOKENS);
+        let y = serde_yaml::to_string(&cfg).expect("serialise");
+        assert!(!y.contains("max_tokens"), "unset stays out of the file");
+
+        cfg.set_key("shard.max_tokens", "512")
+            .expect("512 is valid");
+        let y = serde_yaml::to_string(&cfg).expect("serialise");
+        let back: KwaaiNetConfig = serde_yaml::from_str(&y).expect("reload");
+        assert_eq!(back.shard.max_tokens(), 512);
+
+        for bad in ["0", "-1", "x"] {
+            assert!(cfg.set_key("shard.max_tokens", bad).is_err(), "{bad}");
+        }
+        // A hand-written 0 reads as the default rather than an empty answer.
+        let zero: KwaaiNetConfig = serde_yaml::from_str("shard:\n  max_tokens: 0\n").unwrap();
+        assert_eq!(zero.shard.max_tokens(), DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
     fn backend_accepts_only_the_three_names() {
         assert_eq!(
             "candle".parse::<ShardBackend>().unwrap(),
@@ -2173,5 +2327,30 @@ mod dnsaddr_bootstrap {
         let mut peers: Vec<String> = Vec::new();
         assert!(!migrate_default_peers(&mut peers));
         assert!(peers.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod kb_name_tests {
+    use super::validate_kb_name;
+
+    #[test]
+    fn plain_names_are_accepted() {
+        for name in ["default", "D6", "Manhattan_v3_df1R2", "my-kb", "a"] {
+            assert!(validate_kb_name(name).is_ok(), "{name}");
+        }
+    }
+
+    /// Each of these would put the KB's data dir somewhere other than
+    /// `~/.kwaainet/rag/<name>`, or collide with `--kb all`.
+    #[test]
+    fn names_that_are_not_a_plain_directory_are_refused() {
+        let long = "x".repeat(65);
+        for name in [
+            "", "..", "../x", "../../x", "/tmp/x", "a/b", r"a\b", "C:x", "a.b", " a", "kb\0",
+            "all", &long,
+        ] {
+            assert!(validate_kb_name(name).is_err(), "{name:?}");
+        }
     }
 }

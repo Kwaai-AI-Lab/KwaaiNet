@@ -11,12 +11,14 @@ mod circuit_breaker;
 mod cli;
 mod config;
 mod daemon;
+mod dht_records;
 mod display;
 #[cfg(feature = "rag")]
 mod eval_dump;
 mod grpc_server;
 mod health;
 mod hf;
+mod hive;
 mod identity;
 mod inference_mux;
 mod llama_local;
@@ -39,6 +41,8 @@ mod rag_cmd;
 mod rebalancer;
 mod reputation;
 mod reputation_cmd;
+mod routing;
+mod run_cmd;
 mod service;
 mod shard_api;
 mod shard_cmd;
@@ -47,6 +51,8 @@ mod storage;
 #[cfg(feature = "storage")]
 mod storage_rpc;
 mod supervisor;
+#[cfg(feature = "synthetic")]
+mod synthetic;
 mod throughput;
 mod uninstall;
 mod updater;
@@ -64,7 +70,10 @@ use display::*;
 use kwaai_inference::{EngineConfig, InferenceEngine, InferenceProvider, ModelFormat};
 
 /// Add the binary's directory to the library search path so bundled CUDA
-/// runtime libraries (.so/.dll) are found by cudarc's dynamic loading.
+/// runtime libraries (.so/.dll) are found by what loads after start-up: child
+/// processes and anything dlopen'd. On Linux it cannot help the libraries this
+/// binary links, which the loader resolves before `main`; the CUDA build finds
+/// those through its RPATH `$ORIGIN` (#240).
 fn setup_cuda_library_path() {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -329,14 +338,10 @@ async fn main() -> Result<()> {
 
             let mgr = DaemonManager::new();
 
-            if mgr.is_running() && !args.concurrent {
-                print_warning("A KwaaiNet node is already running. Use --concurrent to allow multiple instances.");
+            // The early, friendly refusal; `run_node`'s instance lock is the guarantee.
+            if mgr.is_running() {
+                print_warning("A KwaaiNet node is already running on this KWAAINET_HOME.");
                 print_info("Stop the existing node with: kwaainet stop");
-                std::process::exit(1);
-            }
-
-            if !mgr.try_acquire_lock()? {
-                print_error("Another instance is starting. Try again shortly.");
                 std::process::exit(1);
             }
 
@@ -1633,6 +1638,21 @@ async fn main() -> Result<()> {
         // -------------------------------------------------------------------
         Command::Reputation(args) => {
             reputation_cmd::run(args).await?;
+        }
+
+        // -------------------------------------------------------------------
+        // cross-hive doorbell (open-hives/0.1)
+        // -------------------------------------------------------------------
+        Command::Ask(args) => {
+            hive::ask_cmd(args).await?;
+        }
+
+        Command::Manifest(args) => {
+            hive::manifest_cmd(args).await?;
+        }
+
+        Command::Run(args) => {
+            run_cmd::run(args).await?;
         }
 
         // -------------------------------------------------------------------

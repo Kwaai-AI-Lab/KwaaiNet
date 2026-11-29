@@ -40,6 +40,8 @@ tokio-util = { version = "0.7", features = ["compat"] }
 
 # HTTP (IP detection, health check, update check)
 reqwest = { workspace = true }
+# OS trust store, for the updater's clients only: loading it takes 100-300 ms.
+rustls-native-certs = "0.8"
 
 # Logging
 tracing = { workspace = true }
@@ -71,7 +73,10 @@ tokio-stream = { version = "0.1", features = ["net"] }
 # Not yet in workspace.dependencies
 sha1 = "0.10"
 hex = "0.4"
+getrandom = "0.2"
 rmpv = "1.0"
+# Marker-level msgpack scanning; already in the tree via rmpv / rmp-serde.
+rmp = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 half = { workspace = true }
 unicode-width = "0.1"
@@ -93,6 +98,8 @@ kwaai-trust = { workspace = true }
 kwaai-storage = { workspace = true, optional = true }
 kwaai-rag = { workspace = true, optional = true, features = ["pdf"] }
 uuid = { workspace = true, optional = true }
+# Where `rag_ingest` spools an uploaded document for the parsers, which read files.
+tempfile = { version = "3", optional = true }
 
 # Trust graph dependencies
 dirs = { workspace = true }
@@ -124,6 +131,9 @@ tokio = { workspace = true, features = ["test-util"] }
 # `placement`'s keyspace test asserts that placement is *not* computed in
 # libp2p-kad's SHA256 space. Test-only: nothing in the binary hashes with it.
 sha2 = "0.10"
+# Dial the gRPC Unix socket in the auth tests; both already in the lockfile.
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.4", features = ["util"] }
 
 [features]
 default = ["storage", "rag", "ipv6"]
@@ -136,15 +146,21 @@ llama-cpp = ["llama-cpp-2"]
 # mlx: serve blocks with MLX on Apple Silicon. Needs Xcode's Metal Toolchain to build.
 mlx = ["kwaai-inference/mlx"]
 storage = ["kwaai-storage", "uuid"]
+# Research: two-stage prefix search in the vector store, turned on at run time
+# with KWAAI_TWO_STAGE=<k>,<shortlist> (e.g. 64,200). Off by default.
+two-stage = ["storage", "kwaai-storage/two-stage"]
 # Listen on and dial IPv6. On by default; off makes the `ipv6` config key read
 # as `false` whatever it says.
 ipv6 = ["kwaai-p2p/ipv6", "kwaai-p2p-daemon/ipv6"]
-rag = ["kwaai-rag", "uuid"]
+rag = ["kwaai-rag", "uuid", "dep:tempfile"]
 # Bootstrap-grade build: also serve the legacy /ipfs/kad/1.0.0 so peers that
 # predate /kwaai/kad/1.0.0 are not cut off during the migration. Needs the
 # patched libp2p-kad, which `[patch.crates-io]` cannot carry into a published
 # package — hence a feature, off by default, never enabled by a manifest.
 #   cargo build --release -p kwaainet --features kad-multi-protocol
 kad-multi-protocol = ["kwaai-p2p/kad-multi-protocol"]
+# Synthetic shards: weightless block servers whose payloads every hop and the
+# originator validate. For routing tests on the bed; never in a release build.
+synthetic = []
 
 

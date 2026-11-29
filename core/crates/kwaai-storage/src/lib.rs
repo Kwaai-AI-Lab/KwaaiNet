@@ -14,6 +14,8 @@
 pub mod api;
 pub mod db;
 pub mod tenant;
+#[cfg(feature = "two-stage")]
+pub mod two_stage;
 pub mod vectors;
 
 pub use api::{build_app, run_storage_api, run_storage_api_on};

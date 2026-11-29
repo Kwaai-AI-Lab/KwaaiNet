@@ -1,0 +1,14 @@
+[package]
+name = "kwaai-attitude"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Semantic attitude: angular coordinates, frames, attitude cards and gazetteers for unit embeddings (pure-Rust linear algebra)"
+
+[dependencies]
+faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = "1.5"

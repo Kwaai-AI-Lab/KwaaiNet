@@ -10,6 +10,7 @@
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::State,
+    http::StatusCode,
     response::{
         sse::{Event, Sse},
         IntoResponse, Json, Response,
@@ -17,7 +18,6 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use candle_core::Device;
 use futures::stream::{self, StreamExt as _};
 use kwaai_p2p::NetworkConfig;
 use kwaai_p2p_daemon::P2PClient;
@@ -26,14 +26,13 @@ use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::Mutex;
 
-use crate::block_rpc::{f16_bytes_to_tensor, token_ids_to_bytes, InferenceRequest, PayloadType};
+use crate::block_rpc::{token_ids_to_bytes, InferenceRequest, PayloadType, SamplingParams};
 use crate::cli::ShardApiArgs;
 use crate::config::KwaaiNetConfig;
 use crate::display::*;
 use crate::hf;
 use crate::shard_cmd::{
-    daemon_socket, discover_chain, forward_through_chain, load_circuit_by_id,
-    refresh_circuit_addrs, sample_token, BlockServerEntry,
+    daemon_socket, discover_chain, load_circuit_by_id, refresh_circuit_addrs, BlockServerEntry,
 };
 
 // ── llama.cpp fast path (macOS Metal acceleration) ──────────────────────────
@@ -63,7 +62,10 @@ struct AppState {
     default_temp: f32,
     eos_id: u32,
     bos_id: Option<u32>,
+    /// Prompt tokens per prefill step (#301).
+    prefill_chunk: usize,
     our_peer_id: PeerId,
+    route: crate::routing::RouteMode,
     /// When set, use llama.cpp GPU inference instead of P2P chain.
     /// Only populated when: llama-cpp feature + all blocks local + GGUF available.
     #[cfg(feature = "llama-cpp")]
@@ -210,15 +212,14 @@ async fn run_inference(
     temperature: f32,
     top_k: usize,
     top_p: f32,
-    tx: tokio::sync::mpsc::Sender<String>,
+    tx: tokio::sync::mpsc::Sender<Piece>,
 ) {
-    use candle_core::IndexOp as _;
     use kwaai_inference::tokenizer::Tokenizer as _;
 
     let mut token_ids: Vec<u32> = match state.tokenizer.encode(&prompt) {
         Ok(ids) => ids,
         Err(e) => {
-            let _ = tx.send(format!("[tokenizer error: {e}]")).await;
+            let _ = tx.send(Piece::Error(format!("tokenizer error: {e}"))).await;
             return;
         }
     };
@@ -226,19 +227,18 @@ async fn run_inference(
         token_ids.insert(0, bos);
     }
 
-    let session_id: u64 = {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(42)
+    let sampling = SamplingParams {
+        temperature,
+        top_k: top_k as u32,
+        top_p,
     };
-
-    let mut generated = 0usize;
-    let mut seq_pos = 0usize;
-    let mut current_ids = token_ids;
-    let device = Device::Cpu;
-
+    let mut generated_ids: Vec<u32> = Vec::new();
+    let mut cur = crate::shard_cmd::PrefillCursor::new(
+        token_ids,
+        crate::shard_cmd::rand_session_id(),
+        state.prefill_chunk,
+    );
+    let mut router = crate::routing::Router::open(state.route, &state.our_peer_id).await;
     let mut client_guard = state.client.lock().await;
     let mut failed_peers: std::collections::HashSet<libp2p::PeerId> =
         std::collections::HashSet::new();
@@ -255,35 +255,55 @@ async fn run_inference(
     ) {
         Ok(p) => p,
         Err(e) => {
-            let _ = tx.send(format!("[chain error: {e}]")).await;
+            let _ = tx.send(Piece::Error(format!("chain error: {e}"))).await;
             return;
         }
     };
 
+    // This HTTP path has no progress consumer — the OpenAI-compatible API
+    // streams text only — so the sink stays `None` and the token context
+    // exists just to satisfy the shared signature.
+    let run_started = std::time::Instant::now();
+
     loop {
-        let (shape, data) = token_ids_to_bytes(&current_ids);
+        // While prefilling, a step is one chunk of the prompt (#301); a token
+        // is sampled only once the whole prompt is in every hop's KV.
+        let step = cur.step();
+        let token_ctx = crate::shard_cmd::TokenContext::new(
+            generated_ids.len(),
+            cur.prefilling(),
+            run_started,
+            cur.session_id,
+            cur.seq_pos as u32,
+        );
+        let (shape, data) = token_ids_to_bytes(&step);
         let request = InferenceRequest {
-            session_id,
-            seq_pos: seq_pos as u32,
+            session_id: cur.session_id,
+            seq_pos: cur.seq_pos as u32,
             payload_type: PayloadType::TokenIds,
             shape,
             data,
+            // Sent on every chunk, including prefill chunks whose token is
+            // discarded: a 4-byte reply beats [1, n, vocab] logits.
+            sample: Some(sampling),
         };
 
-        let logits_bytes = match forward_through_chain(
-            &mut client_guard,
-            &pinned_path,
-            state.total_blocks,
-            session_id,
-            seq_pos as u32,
-            request,
-            Some(&state.our_peer_id),
-            &mut failed_peers,
-            &unreached,
-            None,
-            None,
-        )
-        .await
+        let logits_bytes = match router
+            .forward(
+                &mut client_guard,
+                &pinned_path,
+                state.total_blocks,
+                cur.session_id,
+                cur.seq_pos as u32,
+                request,
+                Some(&state.our_peer_id),
+                &mut failed_peers,
+                &unreached,
+                None,
+                None,
+                token_ctx,
+            )
+            .await
         {
             Ok(r) => r,
             Err(e) => {
@@ -302,96 +322,46 @@ async fn run_inference(
                 ) {
                     Ok(new_path) => {
                         pinned_path = new_path;
-                        // Retry once with rebuilt path
-                        let (s2, d2) = token_ids_to_bytes(&current_ids);
-                        let retry = InferenceRequest {
-                            session_id,
-                            seq_pos: seq_pos as u32,
-                            payload_type: PayloadType::TokenIds,
-                            shape: s2,
-                            data: d2,
-                        };
-                        match forward_through_chain(
-                            &mut client_guard,
-                            &pinned_path,
-                            state.total_blocks,
-                            session_id,
-                            seq_pos as u32,
-                            retry,
-                            Some(&state.our_peer_id),
-                            &mut failed_peers,
-                            &unreached,
-                            None,
-                            None,
-                        )
-                        .await
-                        {
-                            Ok(r) => r,
-                            Err(e2) => {
-                                let _ = tx
-                                    .send(format!("[inference error after retry: {e2}]"))
-                                    .await;
-                                break;
-                            }
+                        // Re-prefill everything so far in a fresh session.
+                        if let Err(e2) = cur.restart(&generated_ids) {
+                            let _ = tx
+                                .send(Piece::Error(format!("inference error: {e}; {e2}")))
+                                .await;
+                            break;
                         }
+                        continue;
                     }
                     Err(_) => {
-                        let _ = tx.send(format!("[inference error: {e}]")).await;
+                        let _ = tx.send(Piece::Error(format!("inference error: {e}"))).await;
                         break;
                     }
                 }
             }
         };
+        if !cur.advance(step.len()) {
+            continue; // more of the prompt to prefill
+        }
 
-        let logits_shape = &logits_bytes.shape;
-        let logits_tensor = match f16_bytes_to_tensor(&logits_bytes.data, logits_shape, &device) {
-            Ok(t) => t,
+        let next_id = match crate::block_rpc::next_token(&logits_bytes, sampling) {
+            Ok(id) => id,
             Err(e) => {
-                let _ = tx.send(format!("[tensor error: {e}]")).await;
-                break;
-            }
-        };
-
-        let last_logits = if logits_shape.len() == 3 && logits_shape[1] > 1 {
-            let seq_len = logits_shape[1] as usize;
-            match logits_tensor.i((0, seq_len - 1, ..)) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = tx.send(format!("[slice error: {e}]")).await;
-                    break;
-                }
-            }
-        } else {
-            match logits_tensor.flatten_all() {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = tx.send(format!("[flatten error: {e}]")).await;
-                    break;
-                }
-            }
-        };
-
-        let next_id = match sample_token(&last_logits, temperature, top_k, top_p) {
-            Ok(id) => id as u32,
-            Err(e) => {
-                let _ = tx.send(format!("[sample error: {e}]")).await;
+                let _ = tx.send(Piece::Error(format!("sample error: {e}"))).await;
                 break;
             }
         };
 
         if let Ok(piece) = state.tokenizer.decode(&[next_id]) {
-            if tx.send(piece).await.is_err() {
+            if tx.send(Piece::Text(piece)).await.is_err() {
                 break; // client disconnected
             }
         }
 
-        generated += 1;
-        seq_pos += current_ids.len();
+        generated_ids.push(next_id);
 
-        if next_id == state.eos_id || generated >= max_tokens {
+        if next_id == state.eos_id || generated_ids.len() >= max_tokens {
             break;
         }
-        current_ids = vec![next_id];
+        cur.push(next_id);
     }
     // tx dropped here → channel closes → SSE stream ends
 }
@@ -406,8 +376,9 @@ async fn run_inference_local(
     temperature: f32,
     top_k: usize,
     top_p: f32,
-    tx: tokio::sync::mpsc::Sender<String>,
+    tx: tokio::sync::mpsc::Sender<Piece>,
 ) {
+    let err_tx = tx.clone();
     let result = tokio::task::spawn_blocking(move || {
         crate::llama_local::run_inference_streaming(
             &holder.backend,
@@ -417,16 +388,18 @@ async fn run_inference_local(
             temperature,
             top_k,
             top_p,
-            |piece| tx.blocking_send(piece).is_ok(),
+            |piece| tx.blocking_send(Piece::Text(piece)).is_ok(),
         )
     })
     .await;
 
-    match result {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => tracing::error!("llama.cpp inference error: {e}"),
-        Err(e) => tracing::error!("llama.cpp inference panicked: {e}"),
-    }
+    let failure = match result {
+        Ok(Ok(_)) => return,
+        Ok(Err(e)) => format!("llama.cpp inference error: {e}"),
+        Err(e) => format!("llama.cpp inference panicked: {e}"),
+    };
+    tracing::error!("{failure}");
+    let _ = err_tx.send(Piece::Error(failure)).await;
 }
 
 /// Spawn the appropriate inference backend for a request.
@@ -437,7 +410,7 @@ fn spawn_inference(
     temperature: f32,
     top_k: usize,
     top_p: f32,
-    tx: tokio::sync::mpsc::Sender<String>,
+    tx: tokio::sync::mpsc::Sender<Piece>,
 ) {
     #[cfg(feature = "llama-cpp")]
     if let Some(ref holder) = state.llama_model {
@@ -478,7 +451,7 @@ async fn chat_completions(
     let top_k = req.top_k.unwrap_or(0) as usize;
     let top_p = req.top_p.unwrap_or(1.0);
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(512);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Piece>(512);
     spawn_inference(state, prompt, max_tokens, temperature, top_k, top_p, tx);
 
     if req.stream {
@@ -499,7 +472,7 @@ async fn completions(
     let top_k = req.top_k.unwrap_or(0) as usize;
     let top_p = req.top_p.unwrap_or(1.0);
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(512);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Piece>(512);
     spawn_inference(state, prompt, max_tokens, temperature, top_k, top_p, tx);
 
     if req.stream {
@@ -509,17 +482,59 @@ async fn completions(
     }
 }
 
+// ── Generated output ──────────────────────────────────────────────────────────
+
+/// What the inference task sends the response builder: generated text, or the
+/// failure that ended generation. Failures used to be sent as text, so a client
+/// got HTTP 200 with `[inference error: …]` as the model's answer (#297).
+#[derive(Debug)]
+enum Piece {
+    Text(String),
+    Error(String),
+}
+
+/// OpenAI's error shape, so clients surface the message as an error.
+fn error_body(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "error": { "message": message, "type": "server_error", "code": "inference_failed" }
+    })
+}
+
+/// A non-streaming request that failed: 503, whatever was generated before the
+/// failure is dropped — a truncated answer must not read as a complete one.
+fn error_response(message: &str) -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(error_body(message))).into_response()
+}
+
+/// Gather a non-streaming request's output, or the failure that ended it.
+async fn collect_text(rx: &mut tokio::sync::mpsc::Receiver<Piece>) -> Result<String, String> {
+    let mut text = String::new();
+    while let Some(piece) = rx.recv().await {
+        match piece {
+            Piece::Text(t) => text.push_str(&t),
+            Piece::Error(e) => return Err(e),
+        }
+    }
+    Ok(text)
+}
+
+/// A streamed failure: the status line has already gone out as 200, so the
+/// error travels as its own event, in OpenAI's shape, before `[DONE]`.
+fn error_event(message: &str) -> Event {
+    Event::default().data(error_body(message).to_string())
+}
+
 // ── SSE helpers ───────────────────────────────────────────────────────────────
 
 /// State threaded through `stream::unfold` for SSE.
 struct SseCtx {
-    rx: tokio::sync::mpsc::Receiver<String>,
+    rx: tokio::sync::mpsc::Receiver<Piece>,
     id: String,
     model_id: String,
     created: u64,
 }
 
-fn make_chat_sse(rx: tokio::sync::mpsc::Receiver<String>, model_id: String) -> Response {
+fn make_chat_sse(rx: tokio::sync::mpsc::Receiver<Piece>, model_id: String) -> Response {
     let ctx = SseCtx {
         rx,
         id: make_id("chatcmpl"),
@@ -529,6 +544,10 @@ fn make_chat_sse(rx: tokio::sync::mpsc::Receiver<String>, model_id: String) -> R
 
     let token_stream = stream::unfold(ctx, |mut ctx| async move {
         ctx.rx.recv().await.map(|piece| {
+            let piece = match piece {
+                Piece::Text(t) => t,
+                Piece::Error(e) => return (Ok(error_event(&e)), ctx),
+            };
             let chunk = ChatChunk {
                 id: ctx.id.clone(),
                 object: "chat.completion.chunk",
@@ -554,7 +573,7 @@ fn make_chat_sse(rx: tokio::sync::mpsc::Receiver<String>, model_id: String) -> R
     Sse::new(token_stream.chain(done)).into_response()
 }
 
-fn make_completion_sse(rx: tokio::sync::mpsc::Receiver<String>, model_id: String) -> Response {
+fn make_completion_sse(rx: tokio::sync::mpsc::Receiver<Piece>, model_id: String) -> Response {
     let ctx = SseCtx {
         rx,
         id: make_id("cmpl"),
@@ -564,6 +583,10 @@ fn make_completion_sse(rx: tokio::sync::mpsc::Receiver<String>, model_id: String
 
     let token_stream = stream::unfold(ctx, |mut ctx| async move {
         ctx.rx.recv().await.map(|piece| {
+            let piece = match piece {
+                Piece::Text(t) => t,
+                Piece::Error(e) => return (Ok(error_event(&e)), ctx),
+            };
             let data = serde_json::json!({
                 "id":      ctx.id,
                 "object":  "text_completion",
@@ -582,11 +605,11 @@ fn make_completion_sse(rx: tokio::sync::mpsc::Receiver<String>, model_id: String
     Sse::new(token_stream.chain(done)).into_response()
 }
 
-async fn collect_chat(mut rx: tokio::sync::mpsc::Receiver<String>, model_id: String) -> Response {
-    let mut text = String::new();
-    while let Some(piece) = rx.recv().await {
-        text.push_str(&piece);
-    }
+async fn collect_chat(mut rx: tokio::sync::mpsc::Receiver<Piece>, model_id: String) -> Response {
+    let text = match collect_text(&mut rx).await {
+        Ok(t) => t,
+        Err(e) => return error_response(&e),
+    };
     let n = estimate_tokens(&text);
     Json(ChatCompletionResponse {
         id: make_id("chatcmpl"),
@@ -611,13 +634,13 @@ async fn collect_chat(mut rx: tokio::sync::mpsc::Receiver<String>, model_id: Str
 }
 
 async fn collect_completion(
-    mut rx: tokio::sync::mpsc::Receiver<String>,
+    mut rx: tokio::sync::mpsc::Receiver<Piece>,
     model_id: String,
 ) -> Response {
-    let mut text = String::new();
-    while let Some(piece) = rx.recv().await {
-        text.push_str(&piece);
-    }
+    let text = match collect_text(&mut rx).await {
+        Ok(t) => t,
+        Err(e) => return error_response(&e),
+    };
     let n = estimate_tokens(&text);
     Json(CompletionResponse {
         id: make_id("cmpl"),
@@ -938,7 +961,9 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         default_temp: args.temperature,
         eos_id,
         bos_id,
+        prefill_chunk: crate::shard_cmd::prefill_chunk_tokens_for_model(&model_dir),
         our_peer_id,
+        route: crate::routing::RouteMode::resolve(None, &cfg),
         #[cfg(feature = "llama-cpp")]
         llama_model,
     });
@@ -984,4 +1009,79 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     crate::api::serve_all(listeners, app).await?;
     let _ = std::fs::remove_file(crate::shard_cmd::shard_api_port_file());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn body_text(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn channel_with(pieces: Vec<Piece>) -> tokio::sync::mpsc::Receiver<Piece> {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        for p in pieces {
+            tx.try_send(p).unwrap();
+        }
+        rx
+    }
+
+    /// #297: a failed request must not come back as a 200 whose "answer" is the
+    /// error text — OpenAI clients would show it as the model's reply.
+    #[tokio::test]
+    async fn a_failed_chat_is_a_503_with_an_openai_error_body() {
+        let rx = channel_with(vec![
+            Piece::Text("partial ".into()),
+            Piece::Error("inference error: All 1 candidate(s) for block 8 failed".into()),
+        ]);
+        let resp = collect_chat(rx, "m".into()).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            "inference error: All 1 candidate(s) for block 8 failed"
+        );
+        assert!(body.get("choices").is_none(), "no partial answer: {body}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_completion_is_a_503_too() {
+        let rx = channel_with(vec![Piece::Error("chain error: no path".into())]);
+        let resp = collect_completion(rx, "m".into()).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body_text(resp).await.contains("chain error: no path"));
+    }
+
+    #[tokio::test]
+    async fn a_successful_chat_is_unchanged() {
+        let rx = channel_with(vec![Piece::Text("Hello".into()), Piece::Text("!".into())]);
+        let resp = collect_chat(rx, "m".into()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "Hello!");
+    }
+
+    /// A stream has already sent 200, so the failure arrives as an error event
+    /// rather than as more content.
+    #[tokio::test]
+    async fn a_failed_stream_sends_an_error_event_not_content() {
+        let rx = channel_with(vec![
+            Piece::Text("Hi".into()),
+            Piece::Error("inference error: boom".into()),
+        ]);
+        let text = body_text(make_chat_sse(rx, "m".into())).await;
+        let events: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .collect();
+        assert_eq!(events.len(), 3, "content, error, [DONE]: {text}");
+        assert!(events[0].contains("\"content\":\"Hi\""), "{}", events[0]);
+        let err: serde_json::Value = serde_json::from_str(events[1]).unwrap();
+        assert_eq!(err["error"]["message"], "inference error: boom");
+        assert_eq!(events[2], "[DONE]");
+    }
 }

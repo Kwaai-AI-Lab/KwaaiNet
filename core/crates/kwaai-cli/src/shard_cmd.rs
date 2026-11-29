@@ -32,17 +32,19 @@ use tokio::sync::RwLock;
 
 use crate::announce::decode_server_info_ext;
 use crate::block_rpc::{
-    call_block_forward, f16_bytes_to_tensor, make_block_rpc_handler, token_ids_to_bytes,
-    InferenceRequest, LoadedShard, PayloadType, ShardCell,
+    f16_bytes_to_tensor, make_block_rpc_handler, token_ids_to_bytes, InferenceRequest, LoadedShard,
+    PayloadType, ShardCell,
 };
 use crate::cli::{
     CircuitAction, CircuitCloseArgs, CircuitCreateArgs, ShardAction, ShardArgs, ShardChainArgs,
     ShardDownloadArgs, ShardRunArgs, ShardServeArgs,
 };
-use crate::config::KwaaiNetConfig;
+use crate::config::{KwaaiNetConfig, DEFAULT_MAX_TOKENS};
 use crate::display::*;
 use crate::hf;
-use crate::reputation::{now_secs, PeerObservation, ReputationStore};
+use crate::reputation::ReputationStore;
+pub use crate::routing::{ChainPositionError, HopTiming};
+use crate::routing::{RouteMode, Router};
 
 // ── Entrypoint ────────────────────────────────────────────────────────────────
 
@@ -52,6 +54,18 @@ enum ShardServeExit {
     UserStop,
     /// Rebalancer signalled that blocks should move — re-run serve with `--auto`.
     Rebalance,
+}
+
+/// The node closed the connection our handlers were registered on, so it no
+/// longer routes anything to this process — yet it would go on announcing our
+/// blocks, and the process would look healthy, until someone restarted it.
+/// Exiting non-zero hands that to the supervisor, which restarts the shard
+/// with its handlers registered again (#296).
+fn handlers_lost() -> anyhow::Error {
+    anyhow::anyhow!(
+        "the node closed this shard's handler connection, so it no longer receives \
+         requests — exiting so the supervisor restarts it"
+    )
 }
 
 pub async fn run(args: ShardArgs) -> Result<()> {
@@ -305,10 +319,19 @@ async fn serve_whole_model_via_ollama(cfg: &KwaaiNetConfig) -> Result<ShardServe
     print_info("This node does not advertise a block range — by design on macOS.");
     print_separator();
 
-    crate::supervisor::stop_requested().await;
+    tokio::select! {
+        _ = crate::supervisor::stop_requested() => {}
+        _ = client.persistent_closed() => return Err(handlers_lost()),
+    }
     println!();
     print_info("Stopping whole-model server…");
     Ok(ShardServeExit::UserStop)
+}
+
+/// Whether the operator asked for a block range. Config `blocks` always has a
+/// default, so only the flags and an operator-pinned `start_block` count.
+fn range_is_pinned(start_block: Option<u32>, blocks: Option<u32>, cfg: &KwaaiNetConfig) -> bool {
+    start_block.is_some() || blocks.is_some() || cfg.start_block_user_pinned()
 }
 
 async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
@@ -346,7 +369,18 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
     // A flag applies to this run; the daemon's child gets `shard.backend`.
     let backend = args.backend(&cfg);
     let mlx = backend == crate::config::ShardBackend::Mlx;
-    if cfg!(target_os = "macos") && backend == crate::config::ShardBackend::Auto {
+    #[cfg(feature = "synthetic")]
+    let synthetic = crate::synthetic::serve_config(args.synthetic, &cfg)?;
+    #[cfg(not(feature = "synthetic"))]
+    let synthetic: Option<std::convert::Infallible> = None;
+    if cfg!(target_os = "macos")
+        && backend == crate::config::ShardBackend::Auto
+        && synthetic.is_none()
+    {
+        if range_is_pinned(args.start_block, args.blocks, &cfg) {
+            print_warning("A block range is set, but this node serves the whole model — it is ignored (#117).");
+            print_info("To serve that range: --mlx (Apple Silicon) or --force-blocks");
+        }
         return serve_whole_model_via_ollama(&cfg).await;
     }
     if mlx && !cfg!(feature = "mlx") {
@@ -505,6 +539,19 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
         .add_unary_handler(crate::block_rpc::INFERENCE_PROTO, handler, false)
         .await
         .context("Failed to register inference handler with p2pd")?;
+    // Not fatal: without it, chain originators fall back to star.
+    if cfg.shard.forward_chain.serve {
+        if let Err(e) = crate::routing::forward_chain::serve::register_chain_handler(
+            &client,
+            &daemon_addr,
+            shard_cell.clone(),
+            device.clone(),
+        )
+        .await
+        {
+            print_warning(&format!("Forward chain not served: {e:#}"));
+        }
+    }
 
     // Capacity Lease admission gate for this shard-server process — see the
     // matching construction in node.rs's run_node() for the full rationale
@@ -610,116 +657,98 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
         Err(e) => tracing::warn!("Could not start local bypass server: {e}"),
     }
 
-    // ── Phase 2+3: download (if needed) + load in background task ─────────────
-    let cell_bg = shard_cell.clone();
-    let model_id_bg = cfg.model.clone();
-    let model_path_bg = args.model_path.clone();
-    let hf_token_bg = args.hf_token.clone();
-    let device_bg = device.clone();
-    let mlx_bg = mlx;
-    let total_blocks_bg = cfg.model_total_blocks() as usize;
+    if let Some(sc) = synthetic {
+        start_synthetic_shard(&mut client, &shard_cell, start_block, end_block, sc).await?;
+    } else {
+        // ── Phase 2+3: download (if needed) + load in background task ─────────────
+        let cell_bg = shard_cell.clone();
+        let model_id_bg = cfg.model.clone();
+        let model_path_bg = args.model_path.clone();
+        let hf_token_bg = args.hf_token.clone();
+        let device_bg = device.clone();
+        let mlx_bg = mlx;
+        let total_blocks_bg = cfg.model_total_blocks() as usize;
 
-    tokio::spawn(async move {
-        let result: anyhow::Result<()> = async {
-            // Resolve model directory: CLI override > cached snapshot > download.
-            let model_dir: PathBuf = if let Some(p) = model_path_bg {
-                p
-            } else {
-                let is_first = start_block == 0;
-                let is_last = end_block >= total_blocks_bg;
-                let cached = hf::resolve_snapshot(&model_id_bg).ok().filter(|d| {
-                    hf::blocks_are_cached(d, start_block, end_block, is_first, is_last)
-                });
-                match cached {
-                    Some(d) => d,
-                    None => {
-                        print_info(&format!(
-                            "Downloading model files for blocks [{}, {})…",
-                            start_block, end_block
-                        ));
-                        hf::download_for_blocks(
-                            &model_id_bg,
-                            start_block,
-                            end_block,
-                            is_first,
-                            is_last,
-                            hf_token_bg.as_deref(),
-                        )
-                        .await
-                        .context("selective download for blocks")?
+        tokio::spawn(async move {
+            let result: anyhow::Result<()> = async {
+                // Resolve model directory: CLI override > cached snapshot > download.
+                let model_dir: PathBuf = if let Some(p) = model_path_bg {
+                    p
+                } else {
+                    let is_first = start_block == 0;
+                    let is_last = end_block >= total_blocks_bg;
+                    let cached = hf::resolve_snapshot(&model_id_bg).ok().filter(|d| {
+                        hf::blocks_are_cached(d, start_block, end_block, is_first, is_last)
+                    });
+                    match cached {
+                        Some(d) => d,
+                        None => {
+                            print_info(&format!(
+                                "Downloading model files for blocks [{}, {})…",
+                                start_block, end_block
+                            ));
+                            hf::download_for_blocks(
+                                &model_id_bg,
+                                start_block,
+                                end_block,
+                                is_first,
+                                is_last,
+                                hf_token_bg.as_deref(),
+                            )
+                            .await
+                            .context("selective download for blocks")?
+                        }
                     }
-                }
-            };
+                };
 
-            let config_path = model_dir.join("config.json");
-            let safetensors: Vec<PathBuf> = collect_safetensors(&model_dir)?;
-            if safetensors.is_empty() {
-                anyhow::bail!(
-                    "No .safetensors files found in {}. \
+                let config_path = model_dir.join("config.json");
+                let safetensors: Vec<PathBuf> = collect_safetensors(&model_dir)?;
+                if safetensors.is_empty() {
+                    anyhow::bail!(
+                        "No .safetensors files found in {}. \
                      Pass --model-path to a HuggingFace snapshot directory.",
-                    model_dir.display()
-                );
-            }
-            let paths: Vec<&Path> = safetensors.iter().map(|p| p.as_path()).collect();
-
-            print_info(&format!(
-                "Loading shard ({} file(s), blocks [{}, {}))…",
-                safetensors.len(),
-                start_block,
-                end_block
-            ));
-            let shard = Arc::new(
-                load_serving_shard(
-                    &paths,
-                    &config_path,
-                    &device_bg,
-                    start_block,
-                    end_block,
-                    mlx_bg,
-                )
-                .context("Failed to load transformer shard")?,
-            );
-
-            print_success(&format!(
-                "Shard ready  ({} blocks, is_first={}, is_last={})",
-                end_block - start_block,
-                shard.is_first(),
-                shard.is_last()
-            ));
-
-            // Make the shard available to the RPC handler.
-            *cell_bg.write().await = Some(shard.clone());
-
-            // Signal daemon that inference is live — daemon will re-announce
-            // with real block coverage instead of [0, 0).
-            //
-            // A supervised child wrote its PID file at start; a standalone
-            // `kwaainet shard serve` needs one too, or `shard_is_ready()`
-            // (ready sentinel AND live process) keeps the node at JOINING.
-            crate::daemon::ShardManager::new().write_pid(std::process::id());
-            let ready_file = crate::daemon::ShardManager::ready_file();
-            let _ = std::fs::write(&ready_file, "");
-            crate::daemon::DaemonManager::new().signal_reannounce();
-
-            // Background GC task: evict idle sessions every 30 s.
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(30));
-                loop {
-                    interval.tick().await;
-                    shard.gc_sessions();
+                        model_dir.display()
+                    );
                 }
-            });
+                let paths: Vec<&Path> = safetensors.iter().map(|p| p.as_path()).collect();
 
-            Ok(())
-        }
-        .await;
+                print_info(&format!(
+                    "Loading shard ({} file(s), blocks [{}, {}))…",
+                    safetensors.len(),
+                    start_block,
+                    end_block
+                ));
+                let shard = Arc::new(
+                    load_serving_shard(
+                        &paths,
+                        &config_path,
+                        &device_bg,
+                        start_block,
+                        end_block,
+                        mlx_bg,
+                    )
+                    .context("Failed to load transformer shard")?,
+                );
 
-        if let Err(e) = result {
-            print_error(&format!("Background model load failed: {e:#}"));
-            print_info("Node will continue serving — requests will return 'warming up'.");
-            print_info("Fix the error above and restart `kwaainet shard serve`.");
-        }
-    });
+                print_success(&format!(
+                    "Shard ready  ({} blocks, is_first={}, is_last={})",
+                    end_block - start_block,
+                    shard.is_first(),
+                    shard.is_last()
+                ));
+
+                publish_shard(&cell_bg, shard).await;
+                Ok(())
+            }
+            .await;
+
+            if let Err(e) = result {
+                print_error(&format!("Background model load failed: {e:#}"));
+                print_info("Node will continue serving — requests will return 'warming up'.");
+                print_info("Fix the error above and restart `kwaainet shard serve`.");
+            }
+        });
+    }
 
     // ── Rebalancer task ───────────────────────────────────────────────────────
     // Spawn a background task that periodically checks DHT coverage and signals
@@ -859,13 +888,19 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
             Box::pin(futures::future::pending::<()>())
         };
 
-    // ── Wait: stop request (Ctrl-C, SIGTERM, parent gone) or rebalance ───────
+    // ── Wait: stop request (Ctrl-C, SIGTERM, parent gone), rebalance, or the
+    //    node dropping our handlers ──────────────────────────────────────────
     let exit = tokio::select! {
         _ = crate::supervisor::stop_requested() => {
             ShardServeExit::UserStop
         }
         _ = rebalance_fut => {
             ShardServeExit::Rebalance
+        }
+        _ = client.persistent_closed() => {
+            let _ = std::fs::remove_file(local_server_port_file());
+            let _ = std::fs::remove_file(crate::daemon::ShardManager::ready_file());
+            return Err(handlers_lost());
         }
     };
 
@@ -880,6 +915,164 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
 }
 
 // ── run --local (in-process, no networking) ───────────────────────────────────
+
+/// Who spoke a [`Turn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        }
+    }
+}
+
+impl std::str::FromStr for Role {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "system" => Ok(Role::System),
+            "user" => Ok(Role::User),
+            "assistant" => Ok(Role::Assistant),
+            other => Err(format!(
+                "unknown role {other:?} (expected system, user or assistant)"
+            )),
+        }
+    }
+}
+
+/// One turn of a conversation passed to [`format_chat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub role: Role,
+    pub content: String,
+}
+
+impl Turn {
+    pub fn user(content: impl Into<String>) -> Self {
+        Turn {
+            role: Role::User,
+            content: content.into(),
+        }
+    }
+}
+
+/// Parse `(role, content)` pairs into a conversation [`format_chat`] can
+/// render: an optional system turn, then user and assistant turns
+/// alternating from user to user — the strictest template's rule (Mistral).
+pub fn parse_conversation<'a>(
+    turns: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<Vec<Turn>, String> {
+    let turns = turns
+        .into_iter()
+        .enumerate()
+        .map(|(i, (role, content))| {
+            let role: Role = role.parse().map_err(|e| format!("turn {i}: {e}"))?;
+            if role == Role::System && i > 0 {
+                return Err(format!("turn {i}: a system turn may only come first"));
+            }
+            Ok(Turn {
+                role,
+                content: content.to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = usize::from(turns.first().is_some_and(|t| t.role == Role::System));
+    for (i, t) in turns.iter().enumerate().skip(first) {
+        let want = if (i - first) % 2 == 0 {
+            Role::User
+        } else {
+            Role::Assistant
+        };
+        if t.role != want {
+            return Err(format!(
+                "turn {i}: expected {}; user and assistant turns must alternate",
+                want.as_str()
+            ));
+        }
+    }
+    match turns.last() {
+        None => Err("the conversation has no turns".into()),
+        Some(t) if t.role != Role::User => Err("the last turn must be the user's".into()),
+        Some(_) => Ok(turns),
+    }
+}
+
+/// Render a conversation in the model's chat template, detected from the
+/// special tokens its tokenizer defines, ending where the assistant answers.
+///
+/// `has_token` reports whether the tokenizer has a given special token. The
+/// BOS token is not added here; callers prepend it after encoding.
+///
+/// - Llama 3: `<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>`
+/// - ChatML (Qwen and others): `<|im_start|>{role}\n{content}<|im_end|>\n`
+/// - Mistral (`[INST]` and `[/INST]` tokens; Nemo, Small 3 and later):
+///   `[INST]{user}[/INST]{assistant}</s>`, with no spaces. The system turn
+///   goes in `[SYSTEM_PROMPT]` where the tokenizer has it, else ahead of the
+///   last user turn, as their templates place it. A lone user prompt that
+///   already starts with `[INST]` is sent unchanged, so callers that wrap it
+///   by hand are not wrapped twice.
+/// - Anything else: the contents, separated by blank lines — best effort, as
+///   a base model has no turns to mark.
+pub(crate) fn format_chat(has_token: impl Fn(&str) -> bool, turns: &[Turn]) -> String {
+    let mut s = String::new();
+    if has_token("<|start_header_id|>") {
+        for t in turns {
+            let role = t.role.as_str();
+            s += &format!(
+                "<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>",
+                t.content
+            );
+        }
+        s += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+    } else if has_token("<|im_start|>") {
+        for t in turns {
+            s += &format!("<|im_start|>{}\n{}<|im_end|>\n", t.role.as_str(), t.content);
+        }
+        s += "<|im_start|>assistant\n";
+    } else if has_token("[INST]") && has_token("[/INST]") {
+        if let [t] = turns {
+            if t.role == Role::User && t.content.trim_start().starts_with("[INST]") {
+                return t.content.clone();
+            }
+        }
+        let sys_tokens = has_token("[SYSTEM_PROMPT]");
+        let system = turns.iter().find(|t| t.role == Role::System);
+        let last_user = turns.iter().rposition(|t| t.role == Role::User);
+        for (i, t) in turns.iter().enumerate() {
+            match t.role {
+                Role::System if sys_tokens => {
+                    s += &format!("[SYSTEM_PROMPT]{}[/SYSTEM_PROMPT]", t.content)
+                }
+                Role::System => {}
+                Role::User => match system {
+                    Some(sys) if !sys_tokens && Some(i) == last_user => {
+                        s += &format!("[INST]{}\n\n{}[/INST]", sys.content, t.content)
+                    }
+                    _ => s += &format!("[INST]{}[/INST]", t.content),
+                },
+                Role::Assistant => s += &format!("{}</s>", t.content),
+            }
+        }
+    } else {
+        let contents: Vec<&str> = turns.iter().map(|t| t.content.as_str()).collect();
+        s = contents.join("\n\n");
+    }
+    s
+}
+
+/// [`format_chat`] for a single user message.
+pub(crate) fn format_user_turn(has_token: impl Fn(&str) -> bool, prompt: &str) -> String {
+    format_chat(has_token, &[Turn::user(prompt)])
+}
 
 /// Load the model in-process and run inference without any P2P or TCP overhead.
 /// Used by `shard run --local` for single-machine testing.
@@ -908,19 +1101,7 @@ async fn cmd_shard_run_local(args: ShardRunArgs) -> Result<()> {
         .context("Failed to load tokenizer")?;
 
     // Apply chat template
-    let formatted_prompt = if tokenizer.token_to_id("<|start_header_id|>").is_some() {
-        format!(
-            "<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
-            args.prompt
-        )
-    } else if tokenizer.token_to_id("<|im_start|>").is_some() {
-        format!(
-            "<|im_start|>user\n{}\n<|im_end|>\n<|im_start|>assistant\n",
-            args.prompt
-        )
-    } else {
-        args.prompt.clone()
-    };
+    let formatted_prompt = format_user_turn(|t| tokenizer.token_to_id(t).is_some(), &args.prompt);
 
     let mut token_ids: Vec<u32> = tokenizer
         .encode(&formatted_prompt)
@@ -950,7 +1131,7 @@ async fn cmd_shard_run_local(args: ShardRunArgs) -> Result<()> {
             token_ids,
             eos_id,
             args.session_id.unwrap_or_else(rand_session_id),
-            args.max_tokens,
+            args.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             args.temperature,
             args.top_k,
             args.top_p,
@@ -1016,7 +1197,7 @@ async fn cmd_shard_run_local(args: ShardRunArgs) -> Result<()> {
     println!();
 
     let session_id: u64 = args.session_id.unwrap_or_else(rand_session_id);
-    let max_tokens = args.max_tokens;
+    let max_tokens = args.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     let temperature = args.temperature;
     let top_k = args.top_k;
     let top_p = args.top_p;
@@ -1168,7 +1349,10 @@ async fn cmd_shard_run_via_ollama(args: &ShardRunArgs, raw_url: &str) -> Result<
     if args.top_k > 0 {
         opts.insert("top_k".into(), (args.top_k as i64).into());
     }
-    opts.insert("num_predict".into(), (args.max_tokens as i64).into());
+    opts.insert(
+        "num_predict".into(),
+        (args.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS) as i64).into(),
+    );
     body["options"] = serde_json::Value::Object(opts);
 
     let wall_start = std::time::Instant::now();
@@ -1219,7 +1403,11 @@ async fn cmd_shard_run_via_ollama(args: &ShardRunArgs, raw_url: &str) -> Result<
 
 // ── run ───────────────────────────────────────────────────────────────────────
 
-pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
+pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
+    // An explicit --max-tokens wins; otherwise the node's shard.max_tokens.
+    if args.max_tokens.is_none() {
+        args.max_tokens = Some(KwaaiNetConfig::load_or_create()?.shard.max_tokens());
+    }
     // --local: bypass all networking, load model in-process and infer directly.
     if args.local {
         return cmd_shard_run_local(args).await;
@@ -1233,6 +1421,15 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
     let cfg = KwaaiNetConfig::load_or_create()?;
 
     let model_ref = args.model.as_deref().unwrap_or(&cfg.model);
+    #[cfg(feature = "synthetic")]
+    let synthetic = args.synthetic;
+    #[cfg(feature = "synthetic")]
+    if synthetic != crate::synthetic::is_synthetic_model(model_ref) {
+        bail!(
+            "--synthetic and a model starting with {} go together (model: {model_ref})",
+            crate::synthetic::MODEL_PREFIX
+        );
+    }
     // If a model was passed on the CLI that differs from config, build a temporary
     // config with that model name so effective_dht_prefix() derives the right key.
     let dht_prefix = if args.model.is_some() && args.model.as_deref() != Some(&cfg.model) {
@@ -1398,52 +1595,42 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
     }
     println!();
 
-    // Load tokenizer from the model directory for prompt encoding
-    let model_dir = if let Some(p) = &args.model_path {
-        p.clone()
-    } else {
-        hf::resolve_snapshot(model_ref)?
-    };
-    let tokenizer_path = model_dir.join("tokenizer.json");
-    let tokenizer = kwaai_inference::tokenizer::BpeTokenizer::from_file(&tokenizer_path)
-        .context("Failed to load tokenizer")?;
-
     use kwaai_inference::tokenizer::Tokenizer as _;
-
-    // Apply chat template based on tokenizer vocab, then tokenize.
-    // Instruct models require special header tokens around the user turn.
-    let formatted_prompt = if tokenizer.token_to_id("<|start_header_id|>").is_some() {
-        // Llama-3 instruct format
-        format!(
-            "<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
-            args.prompt
-        )
-    } else if tokenizer.token_to_id("<|im_start|>").is_some() {
-        // ChatML format (Mistral-Instruct, Qwen, etc.)
-        format!(
-            "<|im_start|>user\n{}\n<|im_end|>\n<|im_start|>assistant\n",
-            args.prompt
-        )
-    } else {
-        // Base models / Llama-2: raw prompt
-        args.prompt.clone()
+    // Synthetic runs have no tokenizer: prompt bytes are the token ids, and
+    // nothing ends generation but --max-tokens.
+    #[cfg(feature = "synthetic")]
+    let synthetic_hidden =
+        synthetic.then(|| cfg.shard.synthetic.clone().unwrap_or_default().hidden_dim as usize);
+    #[cfg(not(feature = "synthetic"))]
+    let synthetic_hidden: Option<usize> = None;
+    let (tokenizer, prefill_chunk) = match synthetic_hidden {
+        Some(hidden) => (None, prefill_chunk_tokens(hidden)),
+        None => {
+            let model_dir = match &args.model_path {
+                Some(p) => p.clone(),
+                None => hf::resolve_snapshot(model_ref)?,
+            };
+            (
+                Some(load_run_tokenizer(&model_dir)?),
+                prefill_chunk_tokens_for_model(&model_dir),
+            )
+        }
     };
-
-    let mut token_ids: Vec<u32> = tokenizer
-        .encode(&formatted_prompt)
-        .context("Failed to encode prompt")?;
-
-    // Prepend BOS token if available
-    if let Some(bos) = tokenizer.bos_token_id() {
-        token_ids.insert(0, bos);
+    let (token_ids, eos_id) = match &tokenizer {
+        Some(t) => encode_prompt(t, &args.prompt)?,
+        None => (args.prompt.bytes().map(u32::from).collect(), u32::MAX),
+    };
+    if token_ids.is_empty() {
+        bail!("empty prompt");
     }
-
-    let eos_id = tokenizer.eos_token_id().unwrap_or(2);
     let session_id: u64 = args.session_id.unwrap_or_else(rand_session_id);
-    let max_tokens = args.max_tokens;
-    let temperature = args.temperature;
-    let top_k = args.top_k;
-    let top_p = args.top_p;
+    let mut router = Router::open(RouteMode::resolve(args.route, &cfg), &our_peer_id).await;
+    let max_tokens = args.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    let sampling = crate::block_rpc::SamplingParams {
+        temperature: args.temperature,
+        top_k: args.top_k as u32,
+        top_p: args.top_p,
+    };
 
     println!("  Input tokens: {}", token_ids.len());
     println!("  Session ID:   {}", session_id);
@@ -1461,8 +1648,7 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
 
     // ── Inference loop ────────────────────────────────────────────────────────
     let mut generated_ids: Vec<u32> = Vec::new();
-    let mut seq_pos: usize = 0;
-    let mut current_ids = token_ids.clone();
+    let mut cur = PrefillCursor::new(token_ids.clone(), session_id, prefill_chunk);
     let mut failed_peers: std::collections::HashSet<PeerId> = std::collections::HashSet::new();
 
     // Pin the peer path for this session — same peers handle the same blocks
@@ -1483,7 +1669,17 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
     println!();
 
     let show_stats = args.stats;
+    #[cfg(feature = "synthetic")]
+    let mut synthetic_kv_resets = 0usize;
+    #[cfg(feature = "synthetic")]
+    let mut synthetic_steps = 0usize;
+    // A session's prompt is whatever its seq_pos 0 step sent.
+    #[cfg(feature = "synthetic")]
+    let mut synthetic_prompt_len = 0u32;
     let mut token_times_ms: Vec<f64> = Vec::new();
+    // Decode steps that re-prefilled after a failed hop: kept out of decode stats.
+    let mut reprefill_ms: Vec<f64> = Vec::new();
+    let mut session_replaced = false;
     // Per-token hop breakdowns: outer index = token, inner = hops for that token.
     let mut all_hop_timings: Vec<Vec<HopTiming>> = Vec::new();
     let generation_start = std::time::Instant::now();
@@ -1494,35 +1690,54 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
     );
     let mut gen_bar = crate::progress::GenBar::new(max_tokens);
 
-    loop {
-        let token_start = std::time::Instant::now();
+    // The sink accumulates the same per-hop timings the `--stats` table has
+    // always used; nothing else consumes progress on the CLI path. It is
+    // drained once per token, so a chunked prefill counts as one.
+    let hop_sink = HopTimingSink::new();
+    let sink_ref: Option<&dyn ProgressSink> = show_stats.then_some(&hop_sink as &dyn ProgressSink);
+    let mut token_start = std::time::Instant::now();
+    let mut reprefilled = false;
 
-        // Build first request
-        let (shape, data) = token_ids_to_bytes(&current_ids);
+    loop {
+        // While prefilling, a step is one chunk of the prompt (#301); a token
+        // is sampled only once the whole prompt is in every hop's KV.
+        let step = cur.step();
+        let (shape, data) = token_ids_to_bytes(&step);
         let request = InferenceRequest {
-            session_id,
-            seq_pos: seq_pos as u32,
+            session_id: cur.session_id,
+            seq_pos: cur.seq_pos as u32,
             payload_type: PayloadType::TokenIds,
             shape,
             data,
+            // Sent on every chunk, including prefill chunks whose token is
+            // discarded: a 4-byte reply beats [1, n, vocab] logits.
+            sample: Some(sampling),
         };
 
-        // Forward through the pinned path
-        let mut token_hops: Vec<HopTiming> = Vec::new();
-        let logits_bytes = match forward_through_chain(
-            &mut client,
-            &pinned_path,
-            total_blocks,
-            session_id,
-            seq_pos as u32,
-            request,
-            Some(&our_peer_id),
-            &mut failed_peers,
-            &unreached,
-            show_stats.then_some(&mut token_hops),
-            reputation.clone(),
-        )
-        .await
+        // Forward through the pinned path.
+        let token_ctx = TokenContext::new(
+            generated_ids.len(),
+            cur.prefilling(),
+            generation_start,
+            cur.session_id,
+            cur.seq_pos as u32,
+        );
+        let logits_bytes = match router
+            .forward(
+                &mut client,
+                &pinned_path,
+                total_blocks,
+                cur.session_id,
+                cur.seq_pos as u32,
+                request,
+                Some(&our_peer_id),
+                &mut failed_peers,
+                &unreached,
+                sink_ref,
+                reputation.clone(),
+                token_ctx,
+            )
+            .await
         {
             Ok(r) => r,
             Err(e) => {
@@ -1532,46 +1747,81 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
                     println!();
                 }
                 print_warning(&format!(
-                    "{e:#} — rebuilding path (KV-cache lost, output may degrade)"
+                    "{e:#} — rebuilding path and re-prefilling {} token(s) in a new session",
+                    token_ids.len() + generated_ids.len()
                 ));
                 unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
                 pinned_path =
                     build_pinned_path_ranked(&chain, total_blocks, &failed_peers, &unreached)?;
-                token_hops.clear();
-                // Retry this token with the new path
-                let (shape2, data2) = token_ids_to_bytes(&current_ids);
-                let retry_req = InferenceRequest {
-                    session_id,
-                    seq_pos: seq_pos as u32,
-                    payload_type: PayloadType::TokenIds,
-                    shape: shape2,
-                    data: data2,
-                };
-                let result = forward_through_chain(
-                    &mut client,
-                    &pinned_path,
-                    total_blocks,
-                    session_id,
-                    seq_pos as u32,
-                    retry_req,
-                    Some(&our_peer_id),
-                    &mut failed_peers,
-                    &unreached,
-                    show_stats.then_some(&mut token_hops),
-                    reputation.clone(),
-                )
-                .await?;
+                // Discard the partial hops from the attempt that failed, so the
+                // stats table reports only the path that actually produced the
+                // token — matching the pre-sink `token_hops.clear()`.
+                let _ = hop_sink.take();
+                cur.restart(&generated_ids)
+                    .map_err(|r| anyhow::anyhow!("{e:#}; {r}"))?;
+                reprefilled = !generated_ids.is_empty();
+                if args.session_id.is_some() && !session_replaced {
+                    print_warning(&format!("--session-id replaced by {}", cur.session_id));
+                    session_replaced = true;
+                } else {
+                    print_info(&format!("Session ID:   {}", cur.session_id));
+                }
                 // Re-indent so the resumed token stream starts cleanly.
                 if !generated_ids.is_empty() {
                     use std::io::Write as _;
                     print!("  ");
                     std::io::stdout().flush().ok();
                 }
-                result
+                continue;
             }
         };
-        if show_stats && !token_hops.is_empty() {
-            all_hop_timings.push(token_hops);
+        // Every step is verified, prefill chunks included.
+        #[cfg(feature = "synthetic")]
+        let verified = if synthetic {
+            let seq_pos = cur.seq_pos as u32;
+            let path: Vec<(Vec<u8>, u32, u32)> = pinned_path
+                .iter()
+                .map(|e| {
+                    (
+                        e.peer_id.to_bytes(),
+                        e.start_block as u32,
+                        e.end_block as u32,
+                    )
+                })
+                .collect();
+            if seq_pos == 0 {
+                synthetic_prompt_len = step.len() as u32;
+            }
+            let v = crate::synthetic::verify_final(
+                &logits_bytes.shape,
+                &logits_bytes.data,
+                &crate::synthetic::Expected {
+                    session_id: cur.session_id,
+                    seq_pos,
+                    token_ids: &step,
+                    prompt_len: synthetic_prompt_len,
+                    total_blocks: total_blocks as u32,
+                    path: &path,
+                },
+            )
+            .with_context(|| format!("synthetic verification failed at seq_pos {seq_pos}"))?;
+            synthetic_steps += 1;
+            synthetic_kv_resets += v.kv_resets;
+            Some(v.next_token)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "synthetic"))]
+        let verified: Option<u32> = None;
+        if !cur.advance(step.len()) {
+            continue; // more of the prompt to prefill
+        }
+
+        if show_stats && !reprefilled {
+            let token_hops = hop_sink.take();
+            if !token_hops.is_empty() {
+                all_hop_timings.push(token_hops);
+            }
         }
 
         // Stop prefill spinner and print "Assistant:" header after the first forward pass.
@@ -1590,37 +1840,31 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
             std::io::stdout().flush().ok();
         }
 
-        // logits_bytes.data is f16 bytes of shape [1, 1, vocab_size] or [1, seq_len, vocab_size]
-        // We need only the last position
-        let logits_shape = &logits_bytes.shape;
-        let device = candle_core::Device::Cpu;
-        let logits_tensor = f16_bytes_to_tensor(&logits_bytes.data, logits_shape, &device)
-            .context("decode logits tensor")?;
-
-        // Take last token position: [1, seq_len, vocab_size] → [vocab_size]
-        let last_logits = if logits_shape.len() == 3 && logits_shape[1] > 1 {
-            use candle_core::IndexOp as _;
-            let seq_len = logits_shape[1] as usize;
-            logits_tensor.i((0, seq_len - 1, ..))?
-        } else {
-            // Shape [1, 1, vocab_size] or [vocab_size]
-            logits_tensor.flatten_all()?
+        let next_id = match verified {
+            Some(t) => t,
+            // The last node sampled it, or (an older node) returned logits we sample here.
+            None => crate::block_rpc::next_token(&logits_bytes, sampling)?,
         };
 
-        let next_id = sample_token(&last_logits, temperature, top_k, top_p)? as u32;
-
         // Decode and print incrementally
-        if let Ok(piece) = tokenizer.decode(&[next_id]) {
+        let piece = match &tokenizer {
+            Some(t) => t.decode(&[next_id]).ok(),
+            None => Some(format!("#{next_id} ")),
+        };
+        if let Some(piece) = piece {
             print!("{}", piece);
             use std::io::Write as _;
             std::io::stdout().flush().ok();
         }
 
         let token_ms = token_start.elapsed().as_secs_f64() * 1000.0;
-        token_times_ms.push(token_ms);
+        if reprefilled {
+            reprefill_ms.push(token_ms);
+        } else {
+            token_times_ms.push(token_ms);
+        }
 
         generated_ids.push(next_id);
-        seq_pos += current_ids.len(); // advance by tokens sent this step
 
         if generated_ids.len() > 1 {
             gen_bar.tick(generated_ids.len(), token_ms);
@@ -1632,7 +1876,9 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
         }
 
         // Next decode step: send just the new token
-        current_ids = vec![next_id];
+        cur.push(next_id);
+        token_start = std::time::Instant::now();
+        reprefilled = false;
     }
 
     let total_secs = generation_start.elapsed().as_secs_f64();
@@ -1682,9 +1928,24 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
                 decode_avg_ms, decode_min, decode_max
             );
         }
+        if !reprefill_ms.is_empty() {
+            println!(
+                "  Re-prefills:   {:>8}  ({:.0}ms, not in decode avg)",
+                reprefill_ms.len(),
+                reprefill_ms.iter().sum::<f64>()
+            );
+        }
         println!("  Total:         {:>8.1}s", total_secs);
         println!("  Throughput:    {:>8.1} tok/s", tps);
         println!("  Hops:          {:>8}", pinned_path.len());
+        println!("  Route:         {}", router.summary());
+        #[cfg(feature = "synthetic")]
+        if synthetic {
+            println!(
+                "  Synthetic:     {:>8} steps verified, {} KV reset(s)",
+                synthetic_steps, synthetic_kv_resets
+            );
+        }
 
         // Per-hop breakdown: average elapsed across all decode tokens (skip prefill at index 0).
         if !all_hop_timings.is_empty() {
@@ -1721,6 +1982,32 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
     Ok(())
 }
 
+fn load_run_tokenizer(model_dir: &Path) -> Result<kwaai_inference::tokenizer::BpeTokenizer> {
+    kwaai_inference::tokenizer::BpeTokenizer::from_file(&model_dir.join("tokenizer.json"))
+        .context("Failed to load tokenizer")
+}
+
+/// Apply the chat template the vocab implies, tokenize, and prepend BOS.
+/// Returns the ids and the EOS id.
+fn encode_prompt(
+    tokenizer: &kwaai_inference::tokenizer::BpeTokenizer,
+    prompt: &str,
+) -> Result<(Vec<u32>, u32)> {
+    use kwaai_inference::tokenizer::Tokenizer as _;
+
+    let formatted_prompt = format_user_turn(|t| tokenizer.token_to_id(t).is_some(), prompt);
+
+    let mut token_ids: Vec<u32> = tokenizer
+        .encode(&formatted_prompt)
+        .context("Failed to encode prompt")?;
+
+    // Prepend BOS token if available
+    if let Some(bos) = tokenizer.bos_token_id() {
+        token_ids.insert(0, bos);
+    }
+    Ok((token_ids, tokenizer.eos_token_id().unwrap_or(2)))
+}
+
 // ── streaming API ─────────────────────────────────────────────────────────────
 //
 // `run_streaming` is the non-printing twin of [`cmd_shard_run`]. It drives the
@@ -1740,8 +2027,9 @@ pub async fn cmd_shard_run(args: ShardRunArgs) -> Result<()> {
 
 /// Options for [`run_streaming`].
 pub struct ShardRunOptions {
-    /// User prompt to format and run inference against.
-    pub prompt: String,
+    /// Conversation to render and answer, ending on a user turn — see
+    /// [`parse_conversation`].
+    pub turns: Vec<Turn>,
     /// HF model id override. `None` means use `config.model`.
     pub model: Option<String>,
     /// Generation cap. `None` means the same default as `cmd_shard_run`
@@ -1749,6 +2037,12 @@ pub struct ShardRunOptions {
     pub max_tokens: Option<usize>,
     /// Pre-formed circuit id to use instead of fresh DHT discovery.
     pub circuit_id: Option<String>,
+    /// Emit [`ShardRunEvent::Progress`] describing peer/block routing as it
+    /// happens. Off by default: a chain of N hops over T tokens produces
+    /// O(N*T) events, which is real formatting work — and they share the
+    /// run's channel with tokens, so producing them unasked adds
+    /// backpressure to the path the caller is actually waiting on.
+    pub events: bool,
 }
 
 /// Events emitted by [`run_streaming`]. Every successful generation ends with
@@ -1757,10 +2051,405 @@ pub enum ShardRunEvent {
     /// A decoded text piece for the next generated token. Multiple `Token`s
     /// arrive before the terminator.
     Token(String),
+    /// Structured progress describing what the run is doing — chain
+    /// discovery, the pinned route, per-block peer dispatch. Only produced
+    /// when [`ShardRunOptions::events`] is set; a consumer that does not
+    /// care can ignore this arm without any change in behaviour.
+    Progress(Box<InferenceProgress>),
     /// Generation finished cleanly (EOS hit or `max_tokens` reached).
     Done,
     /// Unrecoverable error mid-generation. No further events follow.
     Error(anyhow::Error),
+}
+
+// ── Progress telemetry ────────────────────────────────────────────────────────
+
+/// What stage of a distributed run an [`InferenceProgress`] describes.
+///
+/// Mirrors `kwaai.v1.InferencePhase`; see that enum for which fields each
+/// phase populates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressPhase {
+    Resolved,
+    DiscoveryStart,
+    DiscoveryResult,
+    CircuitLoaded,
+    ChainPinned,
+    PeerDialStart,
+    PeerDial,
+    HopStart,
+    HopOk,
+    HopFailed,
+    PathRebuild,
+    TokenSampled,
+    Complete,
+}
+
+/// Why a hop failed, which decides whether the peer stays eligible for the
+/// rest of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopFailureKind {
+    /// Peer has no inference handler registered. Blacklisted for the run.
+    NoHandler,
+    /// Stream reset / early eof / connection closed, or a resent step the
+    /// peer already ran. Not blacklisted — the peer stays eligible for the rebuilt path.
+    Transient,
+    /// Exceeded the per-hop deadline. Blacklisted for the run.
+    Timeout,
+    /// Anything else. Blacklisted for the run.
+    Other,
+}
+
+/// One hop of a pinned route, for [`ProgressPhase::ChainPinned`].
+#[derive(Debug, Clone)]
+pub struct ProgressHop {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub block_start: usize,
+    pub block_end: usize,
+    pub is_self: bool,
+    pub trust_score: Option<f64>,
+    pub throughput: f64,
+}
+
+/// A single point-in-time record of what a distributed run is doing.
+///
+/// Mirrors `kwaai.v1.InferenceEvent` but stays free of generated proto types,
+/// so `shard_cmd` remains usable from the CLI without the rpc crate;
+/// `grpc_server` owns the mapping to the wire type.
+#[derive(Debug, Clone)]
+pub struct InferenceProgress {
+    pub elapsed_ms: u64,
+    pub phase: ProgressPhase,
+    pub message: String,
+    pub peer_id: Option<String>,
+    pub peer_name: Option<String>,
+    pub is_self: bool,
+    pub block_start: Option<usize>,
+    pub block_end: Option<usize>,
+    pub total_blocks: Option<usize>,
+    pub covered_blocks: Option<usize>,
+    pub duration_ms: Option<f64>,
+    pub token_index: Option<usize>,
+    pub is_prefill: bool,
+    pub candidate_index: Option<usize>,
+    pub attempt: Option<usize>,
+    pub ok: bool,
+    /// The run's session id, as a string — see the proto field for why.
+    pub session_id: Option<String>,
+    /// Global sequence position of this call's first token. Not the token
+    /// index: prefill advances it by the whole prompt length.
+    pub seq_pos: Option<u32>,
+    pub failure: Option<HopFailureKind>,
+    pub model: Option<String>,
+    pub dht_prefix: Option<String>,
+    pub peer_count: Option<usize>,
+    pub circuit_id: Option<String>,
+    pub hops: Vec<ProgressHop>,
+    /// COMPLETE only: progress events lost to a full channel before it.
+    pub dropped_events: Option<u64>,
+}
+
+impl InferenceProgress {
+    /// Empty event of `phase`, stamped relative to the run's start.
+    ///
+    /// The remaining fields are filled in by the builder methods below —
+    /// with ~20 of them, naming only the ones a phase actually uses keeps
+    /// the call sites readable.
+    pub fn new(started: std::time::Instant, phase: ProgressPhase) -> Self {
+        Self {
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            phase,
+            message: String::new(),
+            session_id: None,
+            seq_pos: None,
+            peer_id: None,
+            peer_name: None,
+            is_self: false,
+            block_start: None,
+            block_end: None,
+            total_blocks: None,
+            covered_blocks: None,
+            duration_ms: None,
+            token_index: None,
+            is_prefill: false,
+            candidate_index: None,
+            attempt: None,
+            ok: false,
+            failure: None,
+            model: None,
+            dht_prefix: None,
+            peer_count: None,
+            circuit_id: None,
+            hops: Vec::new(),
+            dropped_events: None,
+        }
+    }
+
+    pub fn msg(mut self, m: impl Into<String>) -> Self {
+        self.message = m.into();
+        self
+    }
+
+    /// Identify the peer this event concerns, from a discovered chain entry.
+    pub fn peer(mut self, entry: &BlockServerEntry, is_self: bool) -> Self {
+        self.peer_id = Some(entry.peer_id.to_base58());
+        self.peer_name = Some(entry.public_name.clone());
+        self.is_self = is_self;
+        self
+    }
+
+    pub fn blocks(mut self, start: usize, end: usize) -> Self {
+        self.block_start = Some(start);
+        self.block_end = Some(end);
+        self
+    }
+
+    pub fn total_blocks(mut self, n: usize) -> Self {
+        self.total_blocks = Some(n);
+        self
+    }
+
+    pub fn covered(mut self, n: usize) -> Self {
+        self.covered_blocks = Some(n);
+        self
+    }
+
+    pub fn ms(mut self, d: f64) -> Self {
+        self.duration_ms = Some(d);
+        self
+    }
+
+    pub fn token(mut self, ctx: TokenContext) -> Self {
+        self.token_index = Some(ctx.index);
+        self.is_prefill = ctx.is_prefill;
+        // Carried on the same builder call as the token identity, so every
+        // existing hop emit site gains the correlation ids without each
+        // having to remember to attach them.
+        self.session_id = Some(ctx.session_id.to_string());
+        self.seq_pos = Some(ctx.seq_pos);
+        self
+    }
+
+    pub fn token_index(mut self, idx: usize, is_prefill: bool) -> Self {
+        self.token_index = Some(idx);
+        self.is_prefill = is_prefill;
+        self
+    }
+
+    pub fn candidate(mut self, idx: usize) -> Self {
+        self.candidate_index = Some(idx);
+        self
+    }
+
+    pub fn attempt(mut self, n: usize) -> Self {
+        self.attempt = Some(n);
+        self
+    }
+
+    pub fn ok(mut self, ok: bool) -> Self {
+        self.ok = ok;
+        self
+    }
+
+    pub fn failure(mut self, kind: HopFailureKind) -> Self {
+        self.failure = Some(kind);
+        self
+    }
+
+    pub fn model(mut self, model: impl Into<String>, dht_prefix: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self.dht_prefix = Some(dht_prefix.into());
+        self
+    }
+
+    pub fn dht_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.dht_prefix = Some(prefix.into());
+        self
+    }
+
+    pub fn peer_count(mut self, n: usize) -> Self {
+        self.peer_count = Some(n);
+        self
+    }
+
+    pub fn circuit(mut self, id: impl Into<String>) -> Self {
+        self.circuit_id = Some(id.into());
+        self
+    }
+
+    pub fn hops(mut self, hops: Vec<ProgressHop>) -> Self {
+        self.hops = hops;
+        self
+    }
+}
+
+/// Which generated token a forward pass belongs to. Telemetry only.
+///
+/// Threaded rather than derived from `seq_pos`, because that is a *sequence*
+/// position, not a token ordinal — the two diverge after prefill, which
+/// covers the whole prompt as token 0, in one pass per chunk (#301). Each
+/// chunk's passes carry its own `seq_pos`.
+#[derive(Debug, Clone, Copy)]
+pub struct TokenContext {
+    pub index: usize,
+    pub is_prefill: bool,
+    /// Run start, so every event carries a consistent `elapsed_ms`.
+    pub started: std::time::Instant,
+    /// The run's session id — the same value sent in every
+    /// `InferenceRequest` and used by each server as its KV-cache key, so
+    /// a hop reported here can be found in that server's own log. A prompt
+    /// restarted after a failed prefill moves to a new one.
+    pub session_id: u64,
+    /// Global sequence position of this call's first token, as sent on the
+    /// wire. Distinct from `index` for the reason given above.
+    pub seq_pos: u32,
+}
+
+impl TokenContext {
+    pub fn new(
+        index: usize,
+        is_prefill: bool,
+        started: std::time::Instant,
+        session_id: u64,
+        seq_pos: u32,
+    ) -> Self {
+        Self {
+            index,
+            is_prefill,
+            started,
+            session_id,
+            seq_pos,
+        }
+    }
+}
+
+/// Where [`forward_through_chain`] reports what it is doing.
+///
+/// Two consumers want different shapes: the CLI wants a `Vec<HopTiming>` it
+/// can aggregate into a stats table afterwards, the daemon wants each event
+/// pushed to a gRPC client as it happens. One sink with two implementations
+/// keeps a single instrumentation point, so a new hop-level fact does not
+/// have to be threaded twice and drift.
+///
+/// `emit` is sync and takes `&self` deliberately. `forward_through_chain`
+/// holds `&mut P2PClient` and a borrow of the candidate across the hop loop;
+/// an async or `&mut` sink would force reborrows through every timeout and
+/// select boundary. Interior mutability sidesteps that entirely — and both
+/// implementations are non-blocking, so the hot loop never awaits the sink.
+pub trait ProgressSink: Send + Sync {
+    fn emit(&self, ev: InferenceProgress);
+}
+
+/// Construct and emit an event only when a sink is attached.
+///
+/// Takes a closure so the event — which allocates strings — is never built
+/// when `sink` is `None`. That is what makes `events: false` genuinely free
+/// rather than merely unused.
+#[inline]
+pub fn emit_progress(sink: Option<&dyn ProgressSink>, ev: impl FnOnce() -> InferenceProgress) {
+    if let Some(s) = sink {
+        s.emit(ev());
+    }
+}
+
+/// CLI sink: keeps successful hops as [`HopTiming`] for the `--stats` table
+/// and drops everything else, so `cmd_shard_run`'s output is unchanged.
+///
+/// Uses a `Mutex` rather than a `RefCell` because [`ProgressSink`] is
+/// `Send + Sync`: a `!Sync` sink would make `forward_through_chain`'s future
+/// `!Send` and fail at the `tokio::spawn` in [`run_streaming`], with an
+/// error pointing nowhere near the cause.
+#[derive(Default)]
+pub struct HopTimingSink {
+    timings: std::sync::Mutex<Vec<HopTiming>>,
+}
+
+impl HopTimingSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drain the accumulated timings, leaving the sink empty and reusable.
+    pub fn take(&self) -> Vec<HopTiming> {
+        match self.timings.lock() {
+            Ok(mut g) => std::mem::take(&mut *g),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+impl ProgressSink for HopTimingSink {
+    fn emit(&self, ev: InferenceProgress) {
+        if ev.phase != ProgressPhase::HopOk {
+            return;
+        }
+        // Rebuild exactly the tuple the pre-sink code pushed.
+        if let (Some(name), Some(start), Some(end), Some(ms)) =
+            (ev.peer_name, ev.block_start, ev.block_end, ev.duration_ms)
+        {
+            if let Ok(mut g) = self.timings.lock() {
+                g.push((name, start, end, ms));
+            }
+        }
+    }
+}
+
+/// Daemon sink: forwards progress onto the run's [`ShardRunEvent`] channel.
+///
+/// Uses `try_send`, so a slow or stalled consumer can never backpressure the
+/// inference loop — telemetry is advisory, and dropping an event is strictly
+/// better than delaying a token. Drops are counted, reported on COMPLETE and
+/// logged when the sink is dropped, so a gap is never silent.
+pub struct ChannelProgressSink {
+    tx: tokio::sync::mpsc::Sender<ShardRunEvent>,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl ChannelProgressSink {
+    pub fn new(tx: tokio::sync::mpsc::Sender<ShardRunEvent>) -> Self {
+        Self {
+            tx,
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// How many events were dropped because the channel was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Send an event that must not be lost, waiting for channel room.
+    /// For once-per-run events only; per-hop events go through `emit`.
+    pub async fn send_awaited(&self, ev: InferenceProgress) {
+        let _ = self.tx.send(ShardRunEvent::Progress(Box::new(ev))).await;
+    }
+}
+
+impl Drop for ChannelProgressSink {
+    // Covers the error path too, which never reaches COMPLETE.
+    fn drop(&mut self) {
+        let dropped = *self.dropped.get_mut();
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "inference progress events dropped — client view is incomplete"
+            );
+        }
+    }
+}
+
+impl ProgressSink for ChannelProgressSink {
+    fn emit(&self, ev: InferenceProgress) {
+        if self
+            .tx
+            .try_send(ShardRunEvent::Progress(Box::new(ev)))
+            .is_err()
+        {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// Drive distributed inference end-to-end and yield [`ShardRunEvent`]s as
@@ -1786,7 +2475,13 @@ pub fn run_streaming(opts: ShardRunOptions) -> impl futures::Stream<Item = Shard
     // through an mpsc channel. This avoids the awkwardness of `?`-across-
     // `yield` inside `async_stream::stream!` and means the worker can use
     // ordinary Result propagation. The stream! body just forwards.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<ShardRunEvent>(64);
+    //
+    // Sized for progress events rather than tokens: when `opts.events` is set
+    // a single token contributes two events per hop, so a multi-hop chain
+    // bursts well past what a token-only channel needed. Progress is sent
+    // with `try_send` and dropped when full, so a tight bound would silently
+    // thin out the very telemetry the caller asked for.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ShardRunEvent>(256);
 
     tokio::spawn(async move {
         let result = run_streaming_inner(opts, tx.clone()).await;
@@ -1826,12 +2521,27 @@ async fn run_streaming_inner(
     };
     let total_blocks = cfg.model_total_blocks() as usize;
 
-    // Default max_tokens matches the CLI's clap default (see ShardRunArgs).
-    let max_tokens = opts.max_tokens.unwrap_or(200);
+    // Run clock. Every progress event is stamped relative to this, so a
+    // client can lay out a timeline without trusting clock skew between us.
+    let run_started = std::time::Instant::now();
+    let progress = opts.events.then(|| ChannelProgressSink::new(tx.clone()));
+    let sink: Option<&dyn ProgressSink> = progress.as_ref().map(|s| s as &dyn ProgressSink);
+
+    emit_progress(sink, || {
+        InferenceProgress::new(run_started, ProgressPhase::Resolved)
+            .model(&model_ref, &dht_prefix)
+            .total_blocks(total_blocks)
+            .msg(format!("{model_ref} · {total_blocks} blocks"))
+    });
+
+    // An explicit length wins; otherwise shard.max_tokens, read per run.
+    let max_tokens = opts.max_tokens.unwrap_or_else(|| cfg.shard.max_tokens());
     // Sampling defaults also mirror ShardRunArgs.
-    let temperature: f32 = 1.0;
-    let top_k: usize = 0;
-    let top_p: f32 = 1.0;
+    let sampling = crate::block_rpc::SamplingParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+    };
 
     // p2pd connection — separate client from `run_node`'s; concurrent
     // IPC connections are supported by p2pd.
@@ -1869,21 +2579,28 @@ async fn run_streaming_inner(
             &bootstrap_peers,
         )
         .await;
+        emit_progress(sink, || {
+            InferenceProgress::new(run_started, ProgressPhase::CircuitLoaded)
+                .circuit(cid)
+                .peer_count(entries.len())
+                .msg(format!("circuit {cid} · {} peers", entries.len()))
+        });
         entries
     } else {
-        // Poll DHT up to 30 s for peers serving this model.
+        // Poll DHT up to 30 s for peers serving this model. Each round is
+        // reported, so a client can distinguish "still looking" from "wedged"
+        // during the wait — the failure mode this whole panel exists to show.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let mut chain = discover_chain(
-            &mut client,
-            &our_peer_id,
-            &dht_prefix,
-            total_blocks,
-            &bootstrap_peers,
-        )
-        .await;
-        while chain.is_empty() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            chain = discover_chain(
+        let mut attempt = 0usize;
+        let chain = loop {
+            attempt += 1;
+            emit_progress(sink, || {
+                InferenceProgress::new(run_started, ProgressPhase::DiscoveryStart)
+                    .attempt(attempt)
+                    .dht_prefix(&dht_prefix)
+                    .msg(format!("DHT lookup for {dht_prefix} (round {attempt})"))
+            });
+            let found = discover_chain(
                 &mut client,
                 &our_peer_id,
                 &dht_prefix,
@@ -1891,7 +2608,30 @@ async fn run_streaming_inner(
                 &bootstrap_peers,
             )
             .await;
-        }
+            emit_progress(sink, || {
+                let covered = covered_block_count(&found, total_blocks);
+                InferenceProgress::new(run_started, ProgressPhase::DiscoveryResult)
+                    .attempt(attempt)
+                    .peer_count(found.len())
+                    .covered(covered)
+                    .total_blocks(total_blocks)
+                    .msg(if found.is_empty() {
+                        "no peers found".to_string()
+                    } else {
+                        format!(
+                            "{} peer(s), {covered}/{total_blocks} blocks covered",
+                            found.len()
+                        )
+                    })
+            });
+            if !found.is_empty() {
+                break found;
+            }
+            if std::time::Instant::now() >= deadline {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
         if chain.is_empty() {
             bail!("no peers serving model {dht_prefix} (waited 30s)");
         }
@@ -1918,19 +2658,7 @@ async fn run_streaming_inner(
         .context("Failed to load tokenizer")?;
     use kwaai_inference::tokenizer::Tokenizer as _;
 
-    let formatted_prompt = if tokenizer.token_to_id("<|start_header_id|>").is_some() {
-        format!(
-            "<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
-            opts.prompt
-        )
-    } else if tokenizer.token_to_id("<|im_start|>").is_some() {
-        format!(
-            "<|im_start|>user\n{}\n<|im_end|>\n<|im_start|>assistant\n",
-            opts.prompt
-        )
-    } else {
-        opts.prompt.clone()
-    };
+    let formatted_prompt = format_chat(|t| tokenizer.token_to_id(t).is_some(), &opts.turns);
 
     let mut token_ids: Vec<u32> = tokenizer
         .encode(&formatted_prompt)
@@ -1940,12 +2668,33 @@ async fn run_streaming_inner(
     }
     let eos_id = tokenizer.eos_token_id().unwrap_or(2);
     let session_id: u64 = rand_session_id();
+    let mut router = Router::open(RouteMode::resolve(None, &cfg), &our_peer_id).await;
 
     // Best-effort dial of every server in the chain (matches CLI).
     for entry in &chain {
-        let _ = client
+        // Announced first because the dial itself can take tens of seconds
+        // to time out, during which the result-only event would leave the
+        // client unable to say who is being waited on.
+        emit_progress(sink, || {
+            InferenceProgress::new(run_started, ProgressPhase::PeerDialStart)
+                .peer(entry, our_peer_id == entry.peer_id)
+                .msg("dialing")
+        });
+        let dial_started = std::time::Instant::now();
+        let dialed = client
             .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
-            .await;
+            .await
+            .is_ok();
+        emit_progress(sink, || {
+            // A failed dial here is routine, not fatal: the peer may still be
+            // reachable when its hop is actually made, so this is reported as
+            // an outcome rather than an error.
+            InferenceProgress::new(run_started, ProgressPhase::PeerDial)
+                .peer(entry, our_peer_id == entry.peer_id)
+                .ok(dialed)
+                .ms(dial_started.elapsed().as_secs_f64() * 1000.0)
+                .msg(if dialed { "dialed" } else { "dial failed" })
+        });
     }
     let mut unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
 
@@ -1953,80 +2702,101 @@ async fn run_streaming_inner(
     let mut failed_peers: std::collections::HashSet<PeerId> = std::collections::HashSet::new();
     let mut pinned_path =
         build_pinned_path_ranked(&chain, total_blocks, &failed_peers, &unreached)?;
+    // Generation of the pinned path: incremented on every rebuild, so a client
+    // can tell the reroute after a failure from the original route.
+    let mut path_attempt = 1usize;
+    emit_progress(sink, || {
+        InferenceProgress::new(run_started, ProgressPhase::ChainPinned)
+            .hops(progress_hops(&pinned_path, &our_peer_id))
+            .total_blocks(total_blocks)
+            .attempt(path_attempt)
+            .msg(format!("{} hop(s)", pinned_path.len()))
+    });
 
     let mut generated_ids: Vec<u32> = Vec::new();
-    let mut seq_pos: usize = 0;
-    let mut current_ids = token_ids.clone();
+    let mut cur = PrefillCursor::new(
+        token_ids.clone(),
+        session_id,
+        prefill_chunk_tokens_for_model(&model_dir),
+    );
+    let mut token_started = std::time::Instant::now();
 
     loop {
-        let (shape, data) = token_ids_to_bytes(&current_ids);
+        // While prefilling, a step is one chunk of the prompt (#301); a token
+        // is sampled only once the whole prompt is in every hop's KV.
+        let step = cur.step();
+        let token_ctx = TokenContext::new(
+            generated_ids.len(),
+            cur.prefilling(),
+            run_started,
+            cur.session_id,
+            cur.seq_pos as u32,
+        );
+        let (shape, data) = token_ids_to_bytes(&step);
         let request = InferenceRequest {
-            session_id,
-            seq_pos: seq_pos as u32,
+            session_id: cur.session_id,
+            seq_pos: cur.seq_pos as u32,
             payload_type: PayloadType::TokenIds,
             shape,
             data,
+            // Sent on every chunk, including prefill chunks whose token is
+            // discarded: a 4-byte reply beats [1, n, vocab] logits.
+            sample: Some(sampling),
         };
 
-        let logits_bytes = match forward_through_chain(
-            &mut client,
-            &pinned_path,
-            total_blocks,
-            session_id,
-            seq_pos as u32,
-            request,
-            Some(&our_peer_id),
-            &mut failed_peers,
-            &unreached,
-            None,
-            reputation.clone(),
-        )
-        .await
+        let logits_bytes = match router
+            .forward(
+                &mut client,
+                &pinned_path,
+                total_blocks,
+                cur.session_id,
+                cur.seq_pos as u32,
+                request,
+                Some(&our_peer_id),
+                &mut failed_peers,
+                &unreached,
+                sink,
+                reputation.clone(),
+                token_ctx,
+            )
+            .await
         {
             Ok(r) => r,
-            Err(_) => {
-                // Rebuild path on transient failure and retry once,
-                // matching cmd_shard_run's recovery behaviour.
+            Err(e) => {
+                // Rebuild the path and re-prefill in a fresh session, matching
+                // cmd_shard_run's recovery behaviour.
+                emit_progress(sink, || {
+                    let mut ev = InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
+                        .token(token_ctx)
+                        .attempt(path_attempt + 1)
+                        .msg(format!(
+                            "{e:#} — rebuilding path and re-prefilling {} token(s) in a new session",
+                            token_ids.len() + generated_ids.len()
+                        ));
+                    ev.block_start = e.downcast_ref::<ChainPositionError>().map(|c| c.block);
+                    ev
+                });
                 unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
                 pinned_path =
                     build_pinned_path_ranked(&chain, total_blocks, &failed_peers, &unreached)?;
-                let (shape2, data2) = token_ids_to_bytes(&current_ids);
-                let retry_req = InferenceRequest {
-                    session_id,
-                    seq_pos: seq_pos as u32,
-                    payload_type: PayloadType::TokenIds,
-                    shape: shape2,
-                    data: data2,
-                };
-                forward_through_chain(
-                    &mut client,
-                    &pinned_path,
-                    total_blocks,
-                    session_id,
-                    seq_pos as u32,
-                    retry_req,
-                    Some(&our_peer_id),
-                    &mut failed_peers,
-                    &unreached,
-                    None,
-                    reputation.clone(),
-                )
-                .await?
+                path_attempt += 1;
+                emit_progress(sink, || {
+                    InferenceProgress::new(run_started, ProgressPhase::ChainPinned)
+                        .hops(progress_hops(&pinned_path, &our_peer_id))
+                        .total_blocks(total_blocks)
+                        .attempt(path_attempt)
+                        .msg(format!("{} hop(s)", pinned_path.len()))
+                });
+                cur.restart(&generated_ids)
+                    .map_err(|r| anyhow::anyhow!("{e:#}; {r}"))?;
+                continue;
             }
         };
+        if !cur.advance(step.len()) {
+            continue; // more of the prompt to prefill
+        }
 
-        let logits_shape = &logits_bytes.shape;
-        let device = candle_core::Device::Cpu;
-        let logits_tensor = f16_bytes_to_tensor(&logits_bytes.data, logits_shape, &device)
-            .context("decode logits tensor")?;
-        let last_logits = if logits_shape.len() == 3 && logits_shape[1] > 1 {
-            use candle_core::IndexOp as _;
-            let seq_len = logits_shape[1] as usize;
-            logits_tensor.i((0, seq_len - 1, ..))?
-        } else {
-            logits_tensor.flatten_all()?
-        };
-        let next_id = sample_token(&last_logits, temperature, top_k, top_p)? as u32;
+        let next_id = crate::block_rpc::next_token(&logits_bytes, sampling)?;
 
         if let Ok(piece) = tokenizer.decode(&[next_id]) {
             // If the consumer has dropped, stop generating — they're gone.
@@ -2035,16 +2805,53 @@ async fn run_streaming_inner(
             }
         }
 
+        emit_progress(sink, || {
+            InferenceProgress::new(run_started, ProgressPhase::TokenSampled)
+                .token(token_ctx)
+                .ms(token_started.elapsed().as_secs_f64() * 1000.0)
+        });
+
         generated_ids.push(next_id);
-        seq_pos += current_ids.len();
 
         if next_id == eos_id || generated_ids.len() >= max_tokens {
+            let stop_reason = if next_id == eos_id {
+                "eos"
+            } else {
+                "max_tokens"
+            };
+            // Emitted here because only this scope knows why generation
+            // stopped; FIFO on the shared channel keeps it ahead of Done.
+            // Awaited, not try_sent, so the run's summary is never the drop.
+            if let Some(ref s) = progress {
+                let mut ev = InferenceProgress::new(run_started, ProgressPhase::Complete)
+                    .token_index(generated_ids.len(), false)
+                    .ms(run_started.elapsed().as_secs_f64() * 1000.0)
+                    .msg(stop_reason);
+                ev.dropped_events = Some(s.dropped());
+                s.send_awaited(ev).await;
+            }
             break;
         }
-        current_ids = vec![next_id];
+        cur.push(next_id);
+        token_started = std::time::Instant::now();
     }
 
     Ok(())
+}
+
+/// Snapshot a pinned path as telemetry hops.
+fn progress_hops(path: &[BlockServerEntry], our_peer_id: &PeerId) -> Vec<ProgressHop> {
+    path.iter()
+        .map(|e| ProgressHop {
+            peer_id: e.peer_id.to_base58(),
+            peer_name: e.public_name.clone(),
+            block_start: e.start_block,
+            block_end: e.end_block,
+            is_self: &e.peer_id == our_peer_id,
+            trust_score: e.trust_score,
+            throughput: e.throughput,
+        })
+        .collect()
 }
 
 // ── status ────────────────────────────────────────────────────────────────────
@@ -2846,6 +3653,23 @@ pub fn snap_to_valid_blocks(n: usize) -> usize {
 
 // ── Pinned path ──────────────────────────────────────────────────────────────
 
+/// How many of `[0, total_blocks)` at least one entry in `chain` serves.
+///
+/// Counts distinct positions rather than summing range widths, since ranges
+/// routinely overlap — several peers serving blocks 0-8 is one eighth of a
+/// 64-block model covered, not several times over. Used to report whether a
+/// discovery round found a *complete* chain, which is what decides between
+/// inference running and failing with a coverage gap.
+pub fn covered_block_count(chain: &[BlockServerEntry], total_blocks: usize) -> usize {
+    (0..total_blocks)
+        .filter(|pos| {
+            chain
+                .iter()
+                .any(|e| e.start_block <= *pos && e.end_block > *pos)
+        })
+        .count()
+}
+
 /// Chain peers the daemon holds no connection to after the pre-connect —
 /// read back from the daemon rather than from the dial results, so a peer
 /// reached by any route counts. A failed query is no information, not
@@ -3295,217 +4119,58 @@ async fn cmd_circuit_close(args: CircuitCloseArgs) -> Result<()> {
     Ok(())
 }
 
-// ── Forward through chain ─────────────────────────────────────────────────────
+/// Hand a loaded shard to the RPC handler and tell the daemon it is live.
+async fn publish_shard(cell: &ShardCell, shard: Arc<LoadedShard>) {
+    *cell.write().await = Some(shard.clone());
 
-/// Per-hop timing record: (peer display name, start_block, end_block, elapsed_ms).
-pub type HopTiming = (String, usize, usize, f64);
+    // Signal daemon that inference is live — daemon will re-announce
+    // with real block coverage instead of [0, 0).
+    //
+    // A supervised child wrote its PID file at start; a standalone
+    // `kwaainet shard serve` needs one too, or `shard_is_ready()`
+    // (ready sentinel AND live process) keeps the node at JOINING.
+    crate::daemon::ShardManager::new().write_pid(std::process::id());
+    let ready_file = crate::daemon::ShardManager::ready_file();
+    let _ = std::fs::write(&ready_file, "");
+    crate::daemon::DaemonManager::new().signal_reannounce();
 
-/// The entries of `chain` that may serve the hop at `pos`, most preferred
-/// first. Only entries starting exactly at `pos` qualify — one starting
-/// earlier would re-apply layers, since a request carries no block range.
-/// Handed a pinned path that is the planned entry alone; a wider chain ranks
-/// its alternatives reached-first, then by span, trust, and self-dispatch.
-pub fn hop_candidates<'a>(
-    chain: &'a [BlockServerEntry],
-    pos: usize,
-    failed_peers: &std::collections::HashSet<PeerId>,
-    unreached: &std::collections::HashSet<PeerId>,
-    our_peer_id: Option<&PeerId>,
-) -> Vec<&'a BlockServerEntry> {
-    let mut candidates: Vec<&BlockServerEntry> = chain
-        .iter()
-        .filter(|e| e.start_block == pos && e.end_block > pos)
-        .filter(|e| !failed_peers.contains(&e.peer_id))
-        .collect();
-    candidates.sort_by(|a, b| {
-        unreached
-            .contains(&a.peer_id)
-            .cmp(&unreached.contains(&b.peer_id))
-            .then_with(|| b.end_block.cmp(&a.end_block))
-            .then_with(|| {
-                b.trust_score
-                    .partial_cmp(&a.trust_score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| {
-                let a_self = our_peer_id == Some(&a.peer_id);
-                let b_self = our_peer_id == Some(&b.peer_id);
-                b_self.cmp(&a_self)
-            })
+    // Background GC task: evict idle sessions every 30 s.
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            shard.gc_sessions();
+        }
     });
-    candidates
 }
 
-/// Send an `InferenceRequest` to the first peer in `chain`, routing the
-/// activation tensor through each subsequent hop until the last returns
-/// logits. `chain` is normally a pinned path, which is followed as planned;
-/// see [`hop_candidates`] for how a hop is chosen and why a failed hop makes
-/// the caller rebuild the path rather than this loop skipping ahead.
-#[allow(clippy::too_many_arguments)]
-pub async fn forward_through_chain(
+#[cfg(feature = "synthetic")]
+async fn start_synthetic_shard(
     client: &mut P2PClient,
-    chain: &[BlockServerEntry],
-    total_blocks: usize,
-    session_id: u64,
-    seq_pos: u32,
-    first_request: InferenceRequest,
-    our_peer_id: Option<&PeerId>,
-    failed_peers: &mut std::collections::HashSet<PeerId>,
-    unreached: &std::collections::HashSet<PeerId>,
-    mut hop_timings: Option<&mut Vec<HopTiming>>,
-    reputation: Option<Arc<std::sync::Mutex<ReputationStore>>>,
-) -> Result<crate::block_rpc::InferenceResponse> {
-    use crate::block_rpc::InferenceResponse;
+    cell: &ShardCell,
+    start_block: usize,
+    end_block: usize,
+    sc: crate::synthetic::SyntheticConfig,
+) -> Result<()> {
+    let me = hex::decode(client.identify().await.context("identify")?)?;
+    print_success(&format!(
+        "Synthetic shard ready  (blocks [{start_block}, {end_block}) of {}, hidden {}, vocab {})",
+        sc.total_blocks, sc.hidden_dim, sc.vocab
+    ));
+    let shard = crate::synthetic::SyntheticShard::new(me, start_block as u32, end_block as u32, sc);
+    publish_shard(cell, Arc::new(LoadedShard::Synthetic(shard))).await;
+    Ok(())
+}
 
-    let mut request = first_request;
-    let mut response: Option<InferenceResponse> = None;
-    let mut pos = 0;
-
-    while pos < total_blocks {
-        let candidates = hop_candidates(chain, pos, failed_peers, unreached, our_peer_id);
-
-        if candidates.is_empty() {
-            anyhow::bail!("No server covers block {} — chain has a gap (all candidates failed or blacklisted)", pos);
-        }
-
-        // Per-hop deadline: 5 minutes is generous enough for slow CPU prefill of
-        // large models while still eventually unblocking a hung/crashed peer.
-        const HOP_TIMEOUT: Duration = Duration::from_secs(300);
-
-        let mut succeeded = false;
-        for candidate in &candidates {
-            // Our own shard is called like any other: the daemon loops a
-            // call to its own peer id back to the local handler.
-            let hop_start = std::time::Instant::now();
-            let result = tokio::time::timeout(HOP_TIMEOUT, async {
-                call_block_forward(client, &candidate.peer_id, &request).await
-            })
-            .await
-            .unwrap_or_else(|_| {
-                Err(anyhow::anyhow!(
-                    "hop timeout after {}s — peer unresponsive or compute too slow",
-                    HOP_TIMEOUT.as_secs()
-                ))
-            });
-            let hop_ms = hop_start.elapsed().as_secs_f64() * 1000.0;
-
-            match result {
-                Ok(resp) => {
-                    // Record successful hop in local reputation store.
-                    if let Some(ref rep) = reputation {
-                        if let Ok(mut store) = rep.lock() {
-                            store.record(
-                                &candidate.peer_id.to_base58(),
-                                &candidate.public_name,
-                                PeerObservation {
-                                    timestamp_secs: now_secs(),
-                                    latency_ms: hop_ms,
-                                    success: true,
-                                    observed_tps: None,
-                                    claimed_tps: None,
-                                    lease_outcome: None,
-                                },
-                            );
-                        }
-                    }
-                    if let Some(ref mut timings) = hop_timings {
-                        timings.push((
-                            candidate.public_name.clone(),
-                            candidate.start_block,
-                            candidate.end_block,
-                            hop_ms,
-                        ));
-                    }
-                    pos = candidate.end_block;
-                    if pos < total_blocks {
-                        request = InferenceRequest {
-                            session_id,
-                            seq_pos,
-                            payload_type: PayloadType::HiddenStates,
-                            shape: resp.shape.clone(),
-                            data: resp.data.clone(),
-                        };
-                    }
-                    response = Some(resp);
-                    succeeded = true;
-                    break;
-                }
-                Err(e) => {
-                    // Record failed hop in local reputation store.
-                    if let Some(ref rep) = reputation {
-                        if let Ok(mut store) = rep.lock() {
-                            store.record(
-                                &candidate.peer_id.to_base58(),
-                                &candidate.public_name,
-                                PeerObservation {
-                                    timestamp_secs: now_secs(),
-                                    latency_ms: hop_ms,
-                                    success: false,
-                                    observed_tps: None,
-                                    claimed_tps: None,
-                                    lease_outcome: None,
-                                },
-                            );
-                        }
-                    }
-                    let err_str = format!("{e:#}");
-                    let is_transient = err_str.contains("stream reset")
-                        || err_str.contains("early eof")
-                        || err_str.contains("connection closed");
-                    // Protocol negotiation failures mean the peer has no inference
-                    // handler registered — blacklist for the session.
-                    // Transient stream errors are NOT blacklisted: the peer may recover.
-                    if err_str.contains("protocols not supported") {
-                        failed_peers.insert(candidate.peer_id);
-                        print_warning(&format!(
-                            "Peer {} ({}) has no inference handler — skipping for this session",
-                            candidate
-                                .peer_id
-                                .to_base58()
-                                .chars()
-                                .take(12)
-                                .collect::<String>(),
-                            candidate.public_name,
-                        ));
-                    } else if is_transient {
-                        // Transient: warn but keep peer eligible for future tokens.
-                        print_warning(&format!(
-                            "Peer {} ({}) transient error (not blacklisted): {e:#}",
-                            candidate
-                                .peer_id
-                                .to_base58()
-                                .chars()
-                                .take(12)
-                                .collect::<String>(),
-                            candidate.public_name,
-                        ));
-                    } else {
-                        failed_peers.insert(candidate.peer_id);
-                        print_warning(&format!(
-                            "Peer {} ({}) failed: {e:#}",
-                            candidate
-                                .peer_id
-                                .to_base58()
-                                .chars()
-                                .take(12)
-                                .collect::<String>(),
-                            candidate.public_name,
-                        ));
-                    }
-                }
-            }
-        }
-
-        if !succeeded {
-            anyhow::bail!(
-                "All {} candidate(s) for block {} failed",
-                candidates.len(),
-                pos
-            );
-        }
-    }
-
-    response.ok_or_else(|| anyhow::anyhow!("Empty chain — no peers to forward through"))
+#[cfg(not(feature = "synthetic"))]
+async fn start_synthetic_shard(
+    _: &mut P2PClient,
+    _: &ShardCell,
+    _: usize,
+    _: usize,
+    never: std::convert::Infallible,
+) -> Result<()> {
+    match never {}
 }
 
 // ── Bypass generation loop (reuse shard serve's loaded model) ────────────────
@@ -3551,6 +4216,8 @@ async fn run_via_local_bypass(
             payload_type: PayloadType::TokenIds,
             shape,
             data,
+            // Local bypass: the logits never cross the network, so sample here.
+            sample: None,
         };
 
         let response = local_inference_call(port, &request).await?;
@@ -3928,12 +4595,115 @@ fn rand_f32() -> f32 {
     ((shuffled >> 33) as u32 as f32) / (u32::MAX as f32)
 }
 
-/// Generate a random u64 session ID using splitmix64 over (nanos ⊕ pid).
-///
-/// Using raw `as_nanos() as u64` truncates a u128 and collides if called
-/// twice within the same nanosecond. Mixing in the process ID + splitmix64
-/// gives adequate entropy without adding a dependency.
-fn rand_session_id() -> u64 {
+/// Prompt tokens sent per prefill step (#301). Every hop but the last replies
+/// with `[1, n, hidden]` f16, so a whole-prompt step outgrows the control
+/// socket's frame cap past a few hundred tokens and the request fails. A step
+/// is sized to fill at most half the cap, at 2 bytes per f16 value and up to
+/// 2× for msgpack writing the bytes as an integer array (#300).
+fn prefill_chunk_tokens(hidden_size: usize) -> usize {
+    let per_token = hidden_size.max(1) * 2 * 2;
+    (kwaai_p2p_daemon::persistent::MAX_FRAME_SIZE / 2 / per_token).clamp(16, 512)
+}
+
+/// [`prefill_chunk_tokens`] for the model in `model_dir`, read from its
+/// `config.json`. Without one, a hidden size of 8192 (70B) keeps the steps
+/// small enough for every model the network serves today.
+pub(crate) fn prefill_chunk_tokens_for_model(model_dir: &Path) -> usize {
+    let hidden = std::fs::read_to_string(model_dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("hidden_size")?.as_u64())
+        .unwrap_or(8192) as usize;
+    prefill_chunk_tokens(hidden)
+}
+
+/// Times a generation loop may start over without sampling a token in between.
+const MAX_PREFILL_RESTARTS: usize = 2;
+
+/// A generation loop's place in its token stream, shared by the three chain
+/// clients (`cmd_shard_run`, `run_streaming_inner`, `shard api`). It hands out
+/// the prompt in chunks of at most `chunk` tokens, then one sampled token at
+/// a time, and tracks the session and position they go to.
+pub(crate) struct PrefillCursor {
+    prompt: Vec<u32>,
+    /// Tokens not yet sent: what is left of the prompt, then the last sample.
+    pending: Vec<u32>,
+    chunk: usize,
+    pub(crate) session_id: u64,
+    /// Position of the first pending token.
+    pub(crate) seq_pos: usize,
+    /// Restarts since a token was last sampled.
+    restarts: usize,
+    decoding: bool,
+}
+
+impl PrefillCursor {
+    pub(crate) fn new(prompt: Vec<u32>, session_id: u64, chunk: usize) -> Self {
+        Self {
+            pending: prompt.clone(),
+            prompt,
+            chunk,
+            session_id,
+            seq_pos: 0,
+            restarts: 0,
+            decoding: false,
+        }
+    }
+
+    /// The tokens to send next: at most `chunk` while prefilling, else the
+    /// one sampled token.
+    pub(crate) fn step(&self) -> Vec<u32> {
+        self.pending[..self.pending.len().min(self.chunk)].to_vec()
+    }
+
+    /// Whether the next step is part of a (re-)prefill rather than a decode step.
+    pub(crate) fn prefilling(&self) -> bool {
+        !self.decoding
+    }
+
+    /// Record that the first `sent` pending tokens reached every hop. Returns
+    /// whether a token can be sampled now, i.e. nothing is left to send.
+    pub(crate) fn advance(&mut self, sent: usize) -> bool {
+        self.pending.drain(..sent);
+        self.seq_pos += sent;
+        if self.pending.is_empty() {
+            self.restarts = 0;
+        }
+        self.pending.is_empty()
+    }
+
+    /// Queue a sampled token for the next decode step.
+    pub(crate) fn push(&mut self, token: u32) {
+        self.pending = vec![token];
+        self.decoding = true;
+    }
+
+    /// Start over in a new session after a hop failed: re-prefill the prompt
+    /// plus every token `generated` so far. Hops that survived the path
+    /// rebuild already hold what was sent, and a replacement holds none of it,
+    /// so the old session's KV is unusable. A transient failure does not
+    /// blacklist its peer, so the same hop can fail again: after
+    /// [`MAX_PREFILL_RESTARTS`] without a sampled token this gives up.
+    pub(crate) fn restart(&mut self, generated: &[u32]) -> Result<()> {
+        if self.restarts == MAX_PREFILL_RESTARTS {
+            bail!("gave up after {MAX_PREFILL_RESTARTS} restarts without a token");
+        }
+        self.restarts += 1;
+        self.session_id = rand_session_id();
+        self.seq_pos = 0;
+        self.pending = self.prompt.iter().chain(generated).copied().collect();
+        self.decoding = false;
+        Ok(())
+    }
+}
+
+/// A random session ID. Servers key KV by it, so it comes from the OS CSPRNG;
+/// splitmix64 over (nanos ⊕ pid) only if that fails.
+pub(crate) fn rand_session_id() -> u64 {
+    let mut b = [0u8; 8];
+    if getrandom::getrandom(&mut b).is_ok() {
+        return u64::from_le_bytes(b);
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
     let ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4003,8 +4773,149 @@ mod assigned_range_is_persisted_whole {
 
 #[cfg(test)]
 mod tests {
+
+    /// A tokenizer vocabulary, as `format_user_turn` sees it.
+    fn vocab(tokens: &'static [&'static str]) -> impl Fn(&str) -> bool {
+        move |t| tokens.contains(&t)
+    }
+
+    // #293: Mistral prompts went out with no chat template, so the GUI's
+    // answers looped and rambled until the token cap.
+    #[test]
+    fn format_user_turn_wraps_mistral_in_inst() {
+        let mistral = vocab(&["<s>", "</s>", "[INST]", "[/INST]"]);
+        assert_eq!(format_user_turn(&mistral, "Hi"), "[INST]Hi[/INST]");
+    }
+
+    #[test]
+    fn format_user_turn_does_not_rewrap_an_inst_prompt() {
+        let mistral = vocab(&["[INST]", "[/INST]"]);
+        assert_eq!(
+            format_user_turn(&mistral, "[INST]Hi[/INST]"),
+            "[INST]Hi[/INST]"
+        );
+    }
+
+    #[test]
+    fn format_user_turn_keeps_llama3_and_chatml() {
+        let llama = vocab(&["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"]);
+        assert_eq!(
+            format_user_turn(&llama, "Hi"),
+            "<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+        let chatml = vocab(&["<|im_start|>", "<|im_end|>"]);
+        assert_eq!(
+            format_user_turn(&chatml, "Hi"),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn format_user_turn_passes_base_models_through() {
+        assert_eq!(format_user_turn(vocab(&["<s>"]), "Hi"), "Hi");
+        // [INST] alone, without its closing token, is not the Mistral template.
+        assert_eq!(format_user_turn(vocab(&["[INST]"]), "Hi"), "Hi");
+    }
+
+    fn convo(turns: &[(&'static str, &'static str)]) -> Vec<Turn> {
+        parse_conversation(turns.iter().copied()).expect("valid conversation")
+    }
+
+    const MULTI: &[(&str, &str)] = &[
+        ("system", "Be brief."),
+        ("user", "Hi"),
+        ("assistant", "Hello."),
+        ("user", "Bye"),
+    ];
+
+    #[test]
+    fn format_chat_renders_every_turn_in_llama3() {
+        let llama = vocab(&["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"]);
+        assert_eq!(
+            format_chat(llama, &convo(MULTI)),
+            "<|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\nHello.<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\nBye<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n"
+        );
+    }
+
+    #[test]
+    fn format_chat_renders_every_turn_in_chatml() {
+        let chatml = vocab(&["<|im_start|>", "<|im_end|>"]);
+        assert_eq!(
+            format_chat(chatml, &convo(MULTI)),
+            "<|im_start|>system\nBe brief.<|im_end|>\n\
+             <|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\nHello.<|im_end|>\n\
+             <|im_start|>user\nBye<|im_end|>\n\
+             <|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn format_chat_closes_mistral_answers_with_eos() {
+        let mistral = vocab(&["[INST]", "[/INST]"]);
+        assert_eq!(
+            format_chat(mistral, &convo(MULTI)),
+            "[INST]Hi[/INST]Hello.</s>[INST]Be brief.\n\nBye[/INST]"
+        );
+        let with_sys = vocab(&["[INST]", "[/INST]", "[SYSTEM_PROMPT]"]);
+        assert_eq!(
+            format_chat(with_sys, &convo(MULTI)),
+            "[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]Hi[/INST]Hello.</s>[INST]Bye[/INST]"
+        );
+    }
+
+    #[test]
+    fn format_chat_joins_turns_for_base_models() {
+        assert_eq!(
+            format_chat(vocab(&["<s>"]), &convo(MULTI)),
+            "Be brief.\n\nHi\n\nHello.\n\nBye"
+        );
+    }
+
+    #[test]
+    fn parse_conversation_rejects_what_no_template_can_render() {
+        let err =
+            |t: &[(&'static str, &'static str)]| parse_conversation(t.iter().copied()).unwrap_err();
+        assert!(err(&[]).contains("no turns"));
+        assert!(err(&[("tool", "x")]).contains("unknown role"));
+        assert!(err(&[("user", "a"), ("system", "b"), ("user", "c")]).contains("only come first"));
+        assert!(err(&[("user", "a"), ("assistant", "b")]).contains("last turn"));
+        assert!(err(&[("user", "a"), ("user", "b")]).contains("alternate"));
+        assert!(err(&[("assistant", "a"), ("user", "b")]).contains("alternate"));
+        assert!(err(&[("system", "s"), ("assistant", "a"), ("user", "b")]).contains("alternate"));
+        assert!(err(&[("system", "s")]).contains("last turn"));
+    }
+
+    #[test]
+    fn range_is_pinned_only_by_the_operator() {
+        use super::range_is_pinned;
+        let cfg = KwaaiNetConfig::default();
+        assert!(!range_is_pinned(None, None, &cfg), "defaults pin nothing");
+        assert!(range_is_pinned(Some(8), None, &cfg));
+        assert!(range_is_pinned(None, Some(8), &cfg));
+        let auto = KwaaiNetConfig {
+            start_block: Some(8),
+            start_block_auto: true,
+            ..Default::default()
+        };
+        assert!(
+            !range_is_pinned(None, None, &auto),
+            "auto-assigned is not a pin"
+        );
+        let user = KwaaiNetConfig {
+            start_block: Some(8),
+            ..Default::default()
+        };
+        assert!(range_is_pinned(None, None, &user));
+    }
+
     use super::*;
     use crate::announce::DHTServerInfo;
+    use crate::routing::{classify_hop_failure, hop_candidates};
     use libp2p::Multiaddr;
 
     fn server(peer_id: PeerId, start: usize, end: usize) -> BlockServerEntry {
@@ -4017,6 +4928,92 @@ mod tests {
             trust_score: None,
             lease_v1: false,
             dial_addrs: Vec::new(),
+        }
+    }
+
+    /// #301: one prefill step's reply fits the control socket's frame cap,
+    /// even at msgpack's worst case of 2 bytes per byte. The cases are the
+    /// hidden sizes the network serves: 8B, Mistral Small 24B, 70B.
+    #[test]
+    fn a_prefill_steps_reply_fits_the_frame_cap() {
+        let cap = kwaai_p2p_daemon::persistent::MAX_FRAME_SIZE;
+        for (hidden, want) in [(4096, 320), (5120, 256), (8192, 160)] {
+            let chunk = prefill_chunk_tokens(hidden);
+            assert_eq!(chunk, want, "hidden {hidden}");
+            assert!(chunk * hidden * 2 * 2 <= cap / 2, "hidden {hidden}");
+        }
+        // The clamp: tiny models don't send thousand-token steps, and huge
+        // ones still make progress.
+        assert_eq!(prefill_chunk_tokens(64), 512);
+        assert_eq!(prefill_chunk_tokens(1 << 20), 16);
+    }
+
+    #[test]
+    fn the_chunk_size_comes_from_the_models_config() {
+        let dir = std::env::temp_dir().join(format!("kwaai-301-{}", rand_session_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Without a config.json, assume 70B's hidden size.
+        assert_eq!(prefill_chunk_tokens_for_model(&dir), 160);
+        std::fs::write(dir.join("config.json"), r#"{"hidden_size": 5120}"#).unwrap();
+        assert_eq!(prefill_chunk_tokens_for_model(&dir), 256);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `PrefillCursor` is how all three generation loops walk their tokens:
+    /// the prompt in steps of at most `chunk` at consecutive positions in
+    /// one session, sampling only after the last; then one token per step.
+    #[test]
+    fn a_long_prompt_is_sent_in_consecutive_chunks() {
+        let prompt: Vec<u32> = (0..2000).collect();
+        let chunk = prefill_chunk_tokens(5120);
+        let mut cur = PrefillCursor::new(prompt.clone(), 42, chunk);
+        let (mut sent, mut steps) = (Vec::new(), Vec::new());
+        loop {
+            let step = cur.step();
+            assert!(!step.is_empty() && step.len() <= chunk);
+            assert_eq!(cur.session_id, 42);
+            steps.push((cur.seq_pos, step.len()));
+            sent.extend_from_slice(&step);
+            if cur.advance(step.len()) {
+                break;
+            }
+        }
+        assert_eq!(sent, prompt);
+        assert_eq!(steps.len(), 2000usize.div_ceil(chunk));
+        assert_eq!(steps[1], (chunk, chunk));
+        // Decode: one sampled token at the next position, never split.
+        cur.push(7);
+        assert_eq!((cur.step(), cur.seq_pos), (vec![7], 2000));
+        assert!(cur.advance(1));
+        assert_eq!(cur.seq_pos, 2001);
+    }
+
+    /// A failure mid-prefill starts the prompt over from position 0 in a new
+    /// session, and a hop that keeps failing ends the run rather than
+    /// restarting it forever.
+    #[test]
+    fn a_prefill_restart_starts_over_in_a_new_session_a_bounded_number_of_times() {
+        let prompt: Vec<u32> = (0..600).collect();
+        let mut cur = PrefillCursor::new(prompt.clone(), 42, 256);
+        for _ in 0..MAX_PREFILL_RESTARTS {
+            assert!(!cur.advance(cur.step().len())); // one chunk lands, then a hop fails
+            let old = cur.session_id;
+            cur.restart(&[]).unwrap();
+            assert_ne!(cur.session_id, old);
+            assert_eq!((cur.seq_pos, cur.step()), (0, prompt[..256].to_vec()));
+        }
+        assert!(cur.restart(&[]).is_err());
+    }
+
+    /// The cap counts restarts without a sampled token, so independent
+    /// failures spread over a long run don't add up to end it.
+    #[test]
+    fn a_sampled_token_resets_the_restart_cap() {
+        let mut cur = PrefillCursor::new(vec![1, 2, 3], 42, 256);
+        for t in 0..2 * MAX_PREFILL_RESTARTS as u32 {
+            cur.restart(&[]).unwrap();
+            assert!(cur.advance(cur.step().len()));
+            cur.push(t);
         }
     }
 
@@ -4425,6 +5422,222 @@ mod tests {
             addrs_of(&out),
             vec![new_relay.parse::<Multiaddr>().unwrap()]
         );
+    }
+
+    // ── Progress telemetry ────────────────────────────────────────────────
+
+    fn progress(phase: ProgressPhase) -> InferenceProgress {
+        InferenceProgress::new(std::time::Instant::now(), phase)
+    }
+
+    #[test]
+    fn a_retry_re_prefills_everything_in_a_new_session() {
+        let mut cur = PrefillCursor::new(vec![1, 2, 3], 42, 2);
+        assert!(!cur.advance(2));
+        assert!(cur.advance(1));
+        cur.push(7);
+        assert!(!cur.prefilling());
+        assert!(cur.advance(1));
+        cur.push(8);
+        cur.restart(&[7, 8]).unwrap();
+        assert!(cur.prefilling());
+        assert_ne!(cur.session_id, 42);
+        assert_eq!((cur.seq_pos, cur.step()), (0, vec![1, 2]));
+        assert!(!cur.advance(2));
+        assert_eq!((cur.seq_pos, cur.step()), (2, vec![3, 7]));
+        assert!(!cur.advance(2));
+        assert_eq!((cur.seq_pos, cur.step()), (4, vec![8]));
+        assert!(cur.advance(1), "the in-flight token is re-sent once");
+    }
+
+    /// The `--stats` table is fed by this sink, so a HopOk must still produce
+    /// exactly the tuple the pre-sink code pushed. This is the regression
+    /// guard for the CLI output.
+    #[test]
+    fn hop_timing_sink_rebuilds_the_cli_tuple() {
+        let sink = HopTimingSink::new();
+        sink.emit(
+            progress(ProgressPhase::HopOk)
+                .blocks(4, 8)
+                .ms(184.0)
+                .msg("ignored"),
+        );
+        // peer_name comes from `.peer()` in real use; set it directly here so
+        // the test needs no PeerId fixture.
+        let mut ev = progress(ProgressPhase::HopOk).blocks(8, 12).ms(210.5);
+        ev.peer_name = Some("node-c".to_string());
+        sink.emit(ev);
+
+        let timings = sink.take();
+        // The first event had no peer_name, so it is incomplete and skipped.
+        assert_eq!(timings, vec![("node-c".to_string(), 8, 12, 210.5)]);
+        // `take` drains: a second call sees an empty sink, which is what lets
+        // the CLI reuse one sink per token.
+        assert!(sink.take().is_empty());
+    }
+
+    /// Every emit site goes through `emit_progress`, so this is the gate that
+    /// keeps `events: false` silent past the point the gRPC test can reach.
+    #[test]
+    fn emit_progress_without_a_sink_never_builds_the_event() {
+        let built = std::cell::Cell::new(false);
+        emit_progress(None, || {
+            built.set(true);
+            progress(ProgressPhase::HopStart)
+        });
+        assert!(!built.get());
+
+        let sink = HopTimingSink::new();
+        emit_progress(Some(&sink), || {
+            built.set(true);
+            progress(ProgressPhase::HopStart)
+        });
+        assert!(built.get(), "a present sink must build the event");
+    }
+
+    #[test]
+    fn hop_timing_sink_ignores_non_hop_ok_phases() {
+        let sink = HopTimingSink::new();
+        for phase in [
+            ProgressPhase::HopStart,
+            ProgressPhase::HopFailed,
+            ProgressPhase::ChainPinned,
+            ProgressPhase::TokenSampled,
+            ProgressPhase::Complete,
+        ] {
+            let mut ev = progress(phase).blocks(0, 4).ms(1.0);
+            ev.peer_name = Some("node-a".to_string());
+            sink.emit(ev);
+        }
+        assert!(sink.take().is_empty());
+    }
+
+    /// Telemetry must never backpressure the token path: a full channel drops
+    /// the event and counts it rather than blocking the inference loop.
+    #[tokio::test]
+    async fn channel_progress_sink_drops_instead_of_blocking() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<ShardRunEvent>(1);
+        let sink = ChannelProgressSink::new(tx);
+
+        sink.emit(progress(ProgressPhase::HopStart));
+        assert_eq!(sink.dropped(), 0, "first event fits in the channel");
+
+        // Channel is now full; these have nowhere to go.
+        sink.emit(progress(ProgressPhase::HopOk));
+        sink.emit(progress(ProgressPhase::HopOk));
+        assert_eq!(sink.dropped(), 2);
+    }
+
+    /// COMPLETE waits for room instead of being the event a full channel drops.
+    #[tokio::test]
+    async fn channel_progress_sink_awaits_the_terminal_event() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ShardRunEvent>(1);
+        let sink = ChannelProgressSink::new(tx);
+        sink.emit(progress(ProgressPhase::HopStart));
+        sink.emit(progress(ProgressPhase::HopOk));
+
+        let mut complete = progress(ProgressPhase::Complete);
+        complete.dropped_events = Some(sink.dropped());
+        let (_, first) = tokio::join!(sink.send_awaited(complete), rx.recv());
+        assert!(
+            matches!(first, Some(ShardRunEvent::Progress(e)) if e.phase == ProgressPhase::HopStart)
+        );
+        match rx.recv().await {
+            Some(ShardRunEvent::Progress(e)) => {
+                assert_eq!(e.phase, ProgressPhase::Complete);
+                assert_eq!(e.dropped_events, Some(1));
+            }
+            _ => panic!("COMPLETE was not delivered"),
+        }
+    }
+
+    /// PATH_REBUILD reads the failed position back out of the anyhow error,
+    /// while every other caller still sees only the message.
+    #[test]
+    fn chain_position_error_survives_anyhow() {
+        let e: anyhow::Error = ChainPositionError {
+            block: 12,
+            message: "All 2 candidate(s) for block 12 failed".to_string(),
+        }
+        .into();
+        assert_eq!(format!("{e:#}"), "All 2 candidate(s) for block 12 failed");
+        assert_eq!(
+            e.downcast_ref::<ChainPositionError>().map(|c| c.block),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn classify_hop_failure_maps_the_real_error_strings() {
+        assert_eq!(
+            classify_hop_failure("protocols not supported: /kwaai/inference/1.0.0"),
+            HopFailureKind::NoHandler
+        );
+        assert_eq!(
+            classify_hop_failure(
+                "Protocol error: remote does not support protocol /kwaai/inference/1.0.0"
+            ),
+            HopFailureKind::NoHandler
+        );
+        assert_eq!(
+            classify_hop_failure("hop timeout after 300s — peer unresponsive"),
+            HopFailureKind::Timeout
+        );
+        for transient in ["stream reset", "early eof", "connection closed by peer"] {
+            assert_eq!(
+                classify_hop_failure(transient),
+                HopFailureKind::Transient,
+                "{transient} should stay eligible for retry"
+            );
+        }
+        assert_eq!(
+            classify_hop_failure("something else entirely"),
+            HopFailureKind::Other
+        );
+    }
+
+    /// A reply lost after the hop ran the step makes `call_block_forward`
+    /// resend it, and the hop refuses the replay. That hop did nothing wrong,
+    /// so it must not be blacklisted: it may be the only server for its range.
+    #[test]
+    fn a_refused_replay_does_not_blacklist_the_hop() {
+        let msg = format!(
+            "Remote inference error: Inference failed: step at position 5 {} (next is 6)",
+            kwaai_inference::shard::STEP_ALREADY_IN_KV
+        );
+        assert_eq!(classify_hop_failure(&msg), HopFailureKind::Transient);
+    }
+
+    /// A timeout must classify as Timeout rather than Transient, even though
+    /// the timeout text could otherwise be mistaken for a stream error. The
+    /// distinction matters: transient failures keep a peer eligible, timeouts
+    /// blacklist it.
+    #[test]
+    fn classify_hop_failure_prefers_timeout_over_transient() {
+        let msg = "hop timeout after 300s — connection closed";
+        assert_eq!(classify_hop_failure(msg), HopFailureKind::Timeout);
+    }
+
+    #[test]
+    fn covered_block_count_counts_positions_not_range_widths() {
+        let entry = |start: usize, end: usize| BlockServerEntry {
+            peer_id: PeerId::random(),
+            start_block: start,
+            end_block: end,
+            public_name: String::new(),
+            throughput: 0.0,
+            trust_score: None,
+            lease_v1: false,
+            dial_addrs: Vec::new(),
+        };
+
+        // Fully covered by two adjacent ranges.
+        assert_eq!(covered_block_count(&[entry(0, 8), entry(8, 16)], 16), 16);
+        // Overlapping ranges must not double-count: 0-8 twice is still 8.
+        assert_eq!(covered_block_count(&[entry(0, 8), entry(0, 8)], 16), 8);
+        // A gap in the middle is visible as a shortfall.
+        assert_eq!(covered_block_count(&[entry(0, 4), entry(8, 16)], 16), 12);
+        assert_eq!(covered_block_count(&[], 16), 0);
     }
 }
 

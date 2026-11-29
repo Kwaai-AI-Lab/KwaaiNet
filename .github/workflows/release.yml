@@ -151,12 +151,20 @@ jobs:
       - name: Install sccache
         if: ${{ !matrix.container }}
         uses: mozilla-actions/sccache-action@v0.0.9
+        with:
+          version: v0.19.0
       - name: Configure sccache
         if: ${{ !matrix.container }}
         shell: bash
         run: |
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          {
+            echo "SCCACHE_GHA_ENABLED=true"
+            # Write none: a tag's entries are invisible to every other ref (see
+            # ci.yml's sccache note). Reads seldom hit either, since main never
+            # builds these release-profile targets; this keeps sccache harmless.
+            echo "SCCACHE_GHA_RW_MODE=READ_ONLY"
+            echo "RUSTC_WRAPPER=sccache"
+          } >> "$GITHUB_ENV"
       # OpenSSL headers are needed by openssl-sys (transitive via reqwest/libp2p).
       - name: Install OpenSSL (Linux)
         if: runner.os == 'Linux'
@@ -234,6 +242,12 @@ jobs:
             ext: zip
             bin: kwaainet.exe
     name: build-cuda-artifacts (${{ matrix.target }})
+    # actions: read lets scripts/ci/fetch-flash-attn-kernels.sh download the
+    # kernel artifact from cuda-kernel-cache.yml's runs. Nothing here writes
+    # to the repo (upload-cuda-to-release does), so contents is read-only.
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     container: ${{ matrix.container || null }}
@@ -251,67 +265,31 @@ jobs:
         if: matrix.container
         shell: bash
         run: |
-          # manylinux_2_28 is AlmaLinux 8 — install Rust, CUDA, OpenSSL
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-          # GCC 12 — manylinux ships GCC 14 but CUDA 12.6 nvcc only supports up to GCC 13
-          dnf install -y -q gcc-toolset-12-gcc gcc-toolset-12-gcc-c++
-          echo "NVCC_CCBIN=/opt/rh/gcc-toolset-12/root/usr/bin/gcc" >> $GITHUB_ENV
-          echo "CC=/opt/rh/gcc-toolset-12/root/usr/bin/gcc" >> $GITHUB_ENV
-          echo "CXX=/opt/rh/gcc-toolset-12/root/usr/bin/g++" >> $GITHUB_ENV
-          # CUDA toolkit (RHEL 8 repo)
-          dnf install -y -q 'dnf-command(config-manager)'
-          dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
-          dnf install -y -q cuda-toolkit-12-6 openssl-devel perl-IPC-Cmd
-          echo "/usr/local/cuda-12.6/bin" >> $GITHUB_PATH
-          # gh CLI — needed by the "Upload CUDA artifact to GitHub Release" step
-          # (manylinux container doesn't include gh; install from the official RPM repo)
-          curl -fsSL https://cli.github.com/packages/rpm/gh-cli.repo -o /etc/yum.repos.d/gh-cli.repo
-          dnf install -y -q gh
-          # sccache for faster incremental Rust compilation
-          SCCACHE_VERSION="v0.8.1"
-          curl -sSfL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VERSION}/sccache-${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
-            | tar -xzf - --strip-components=1 -C /usr/local/bin "sccache-${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache"
-          chmod +x /usr/local/bin/sccache
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          # GHA cache service is not available inside containers — use local disk cache
-          echo "SCCACHE_DIR=/tmp/sccache" >> "$GITHUB_ENV"
-      - name: Restore sccache (Linux container)
-        if: matrix.container
-        uses: actions/cache@v4
-        with:
-          path: /tmp/sccache
-          key: sccache-cuda-linux-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: sccache-cuda-linux-
-      - name: Restore cargo registry (Linux container)
-        if: matrix.container
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-cuda-linux-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-registry-cuda-linux-
+          # manylinux_2_28 is AlmaLinux 8 — Rust, gcc 12, CUDA 12.6, OpenSSL,
+          # sccache, and the flash-attn kernel cache location. Shared with
+          # cuda-kernel-cache.yml, which must produce an identical environment.
+          # Also installs gh, used by the kernel fetch.
+          bash scripts/ci/setup-cuda-manylinux.sh
       - name: Install Rust
         if: ${{ !matrix.container }}
         uses: dtolnay/rust-toolchain@stable
-      - name: Cache cargo registry and build artifacts (non-container)
-        if: ${{ !matrix.container }}
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: core
-          key: cuda
-          cache-targets: "false"
       - name: Install sccache (non-container)
         if: ${{ !matrix.container }}
         uses: mozilla-actions/sccache-action@v0.0.9
+        with:
+          version: v0.19.0
       - name: Configure sccache (non-container)
         if: ${{ !matrix.container }}
         shell: bash
         run: |
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          {
+            echo "SCCACHE_GHA_ENABLED=true"
+            # Write none: a tag's entries are invisible to every other ref (see
+            # ci.yml's sccache note). Reads seldom hit either, since main never
+            # builds these release-profile targets; this keeps sccache harmless.
+            echo "SCCACHE_GHA_RW_MODE=READ_ONLY"
+            echo "RUSTC_WRAPPER=sccache"
+          } >> "$GITHUB_ENV"
       - name: Install CUDA toolkit (Linux, no container)
         if: runner.os == 'Linux' && !matrix.container
         run: |
@@ -320,15 +298,13 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q cuda-toolkit-12-6 libssl-dev pkg-config
           echo "/usr/local/cuda-12.6/bin" >> $GITHUB_PATH
-      - name: Cache candle CUDA kernel build artifacts (Linux)
-        if: runner.os == 'Linux'
-        uses: actions/cache@v4
-        with:
-          path: |
-            core/target/release/build/candle-core-*
-            core/target/release/.fingerprint/candle-core-*
-          key: cuda-kernels-linux-80-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cuda-kernels-linux-80-
+      # candle-flash-attn's kernels are ~53 of the ~64 minutes of this build.
+      # cuda-kernel-cache.yml builds them on main and uploads an artifact;
+      # restoring it lets cudaforge skip nvcc. Never fails the release.
+      - name: Restore flash-attn kernels (Linux container)
+        if: matrix.container
+        shell: bash
+        run: bash scripts/ci/fetch-flash-attn-kernels.sh main
       - name: Install CUDA toolkit (Windows)
         if: runner.os == 'Windows'
         uses: Jimver/cuda-toolkit@v0.2.22
@@ -400,31 +376,34 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: core
         env:
+          # Must match setup-cuda-manylinux.sh, which names the kernel artifact
+          # after it.
           CUDA_COMPUTE_CAP: "80"
+          # $ORIGIN: find the CUDA runtime bundled beside the binary (#240).
+          # --disable-new-dtags writes RPATH, which also covers libcublas's own
+          # dependency on libcublasLt; RUNPATH would not. core/.cargo/config.toml's
+          # -L for this target is repeated in case the variable replaces it
+          # rather than adding to it. Not shell-expanded: $ORIGIN reaches the
+          # linker literally.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-L /usr/lib64 -C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN"
         shell: bash
         run: |
           nvcc --version
           cargo build --release -p kwaainet --features cuda
+      - name: Report flash-attn kernel reuse (Linux container)
+        if: matrix.container
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/check-flash-attn-reuse.sh core/target
       - name: Package CUDA archive (Unix)
         if: runner.os == 'Linux'
         working-directory: core
+        shell: bash
         run: |
-          LABEL="${{ matrix.label }}"
-          mkdir -p "${LABEL}"
-          cp target/release/${{ matrix.bin }} "${LABEL}/"
-          # Bundle CUDA runtime libraries so end users don't need the toolkit
-          CUDA_LIB="/usr/local/cuda-12.6/lib64"
-          for lib in libcudart.so* libcublas.so* libcublasLt.so* libcurand.so* libcusolver.so* libcusparse.so* libcufft.so* libnvrtc.so* libnvrtc-builtins.so*; do
-            found=$(find "${CUDA_LIB}" -name "${lib}" -type f -o -name "${lib}" -type l 2>/dev/null)
-            for f in $found; do
-              cp -P "$f" "${LABEL}/"
-            done
-          done
-          echo "CUDA libs bundled: $(ls ${LABEL}/*.so* 2>/dev/null | wc -l) files"
-          chmod +x "${LABEL}"/*
-          tar -cJf "${LABEL}.${{ matrix.ext }}" "${LABEL}"
-          sha256sum "${LABEL}.${{ matrix.ext }}" | awk '{print $1, "*" FILENAME}' FILENAME="${LABEL}.${{ matrix.ext }}" > "${LABEL}.${{ matrix.ext }}.sha256"
-          echo "CUDA archive: $(ls -lh ${LABEL}.${{ matrix.ext }})"
+          # Fails, rather than publishing an archive whose binary cannot start
+          # on a host with only an NVIDIA driver.
+          bash ../scripts/package-cuda-linux.sh \
+            target/release/${{ matrix.bin }} "${{ matrix.label }}" /usr/local/cuda-12.6/lib64 .
       - name: Save CUDA archive as Actions artifact
         uses: actions/upload-artifact@v6
         with:
@@ -434,6 +413,8 @@ jobs:
             core/${{ matrix.label }}.${{ matrix.ext }}.sha256
             core/${{ matrix.label }}-full.${{ matrix.ext }}
             core/${{ matrix.label }}-full.${{ matrix.ext }}.sha256
+            core/${{ matrix.label }}-lean.${{ matrix.ext }}
+            core/${{ matrix.label }}-lean.${{ matrix.ext }}.sha256
           retention-days: 3
 
   # Upload the pre-built CUDA archive to the GitHub Release once it exists.
@@ -465,13 +446,16 @@ jobs:
       - name: Upload to GitHub Release
         run: |
           TAG="${{ needs.plan.outputs.tag }}"
-          # Upload lean zip (binary only) + full zip (binary + DLLs) for Windows.
-          # Linux only has the one archive so the glob safely finds nothing extra.
+          # Windows: <label>.zip is binary only, <label>-full.zip adds the DLLs.
+          # Linux: <label>.tar.xz carries the libraries, <label>-lean.tar.xz is
+          # binary only. Each finds nothing for the other's suffix.
           gh release upload "$TAG" \
             cuda-dist/${{ matrix.label }}.${{ matrix.ext }} \
             cuda-dist/${{ matrix.label }}.${{ matrix.ext }}.sha256 \
             $(ls cuda-dist/${{ matrix.label }}-full.${{ matrix.ext }} 2>/dev/null || true) \
             $(ls cuda-dist/${{ matrix.label }}-full.${{ matrix.ext }}.sha256 2>/dev/null || true) \
+            $(ls cuda-dist/${{ matrix.label }}-lean.${{ matrix.ext }} 2>/dev/null || true) \
+            $(ls cuda-dist/${{ matrix.label }}-lean.${{ matrix.ext }}.sha256 2>/dev/null || true) \
             --repo "${{ github.repository }}" \
             --clobber
 
@@ -650,14 +634,23 @@ jobs:
           dist build ${{ needs.plan.outputs.tag-flag }} --output-format=json "--artifacts=global" > dist-manifest.json
           echo "dist ran successfully"
 
-          # Add NVIDIA GPU detection to the shell installer — it auto-selects
-          # the CUDA archive when nvidia-smi is present on the target machine.
-          if [ -f "target/distrib/kwaainet-installer.sh" ]; then
-            bash ../scripts/patch-installer-cuda.sh target/distrib/kwaainet-installer.sh
-          else
-            echo "WARNING: kwaainet-installer.sh not found at target/distrib/"
-            find . -name "kwaainet-installer.sh" 2>/dev/null
-          fi
+          # Add NVIDIA GPU detection to both generated installers — each
+          # auto-selects the CUDA archive when nvidia-smi is present on the
+          # target machine. A missing installer is a release-blocking error:
+          # when this was a warning, the PowerShell installer went unpatched
+          # for months and every Windows GPU machine installed the CPU build.
+          for installer in kwaainet-installer.sh kwaainet-installer.ps1; do
+            case "$installer" in
+              *.sh)  patcher=patch-installer-cuda.sh ;;
+              *.ps1) patcher=patch-installer-cuda-ps1.sh ;;
+            esac
+            if [ ! -f "target/distrib/$installer" ]; then
+              echo "ERROR: $installer not found at target/distrib/"
+              find . -name "$installer" 2>/dev/null
+              exit 1
+            fi
+            bash "../scripts/$patcher" "target/distrib/$installer"
+          done
 
           # Parse out what we just built and upload it to scratch storage
           echo "paths<<EOF" >> "$GITHUB_OUTPUT"
@@ -832,6 +825,9 @@ jobs:
           # had 0.5.x published, so each dependency resolved against an
           # *already-published* older version whatever the order. At 0.6.0
           # nothing is published yet, so a dependency must go up first.
+          # kwaai-rag and kwaainet are `publish = false` and deliberately not
+          # listed: kwaai-rag holds private material, and kwaainet ships through
+          # the installers and Homebrew. Do not add either back.
           for crate in \
             kwaai-compression \
             kwaai-inference \
@@ -842,9 +838,7 @@ jobs:
             kwaai-distributed \
             kwaai-wasm \
             kwaai-rpc \
-            kwaai-storage \
-            kwaai-rag \
-            kwaainet; do
+            kwaai-storage; do
             echo "=== publishing ${crate} ==="
             out=$(cargo publish -p "${crate}" 2>&1) && echo "$out" && { echo "waiting for crates.io index..."; sleep 15; } || {
               if echo "$out" | grep -qE "already uploaded|already exists on crates|cannot be published"; then

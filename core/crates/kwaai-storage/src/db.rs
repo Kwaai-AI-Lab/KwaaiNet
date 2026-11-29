@@ -66,6 +66,9 @@ pub struct TenantIndex {
     pub stored_vecs: HashMap<i64, Vec<f32>>,
     pub next_id: usize,
     pub dimension: usize,
+    /// Two-stage prefix search, when enabled (see [`crate::two_stage`]).
+    #[cfg(feature = "two-stage")]
+    pub two_stage: Option<crate::two_stage::TwoStage>,
 }
 
 impl TenantIndex {
@@ -88,6 +91,8 @@ impl TenantIndex {
             stored_vecs: HashMap::new(),
             next_id: 0,
             dimension,
+            #[cfg(feature = "two-stage")]
+            two_stage: None,
         }
     }
 
@@ -105,6 +110,10 @@ impl TenantIndex {
         self.rev_map.insert(doc_id, hnsw_id);
         self.stored_vecs.insert(doc_id, embedding.to_vec());
         self.hnsw.insert((embedding, hnsw_id));
+        #[cfg(feature = "two-stage")]
+        if let Some(ts) = self.two_stage.as_mut() {
+            ts.upsert(doc_id, embedding);
+        }
     }
 
     /// Tombstone a doc_id so it no longer appears in search results.
@@ -113,6 +122,10 @@ impl TenantIndex {
             self.id_map[hnsw_id] = None;
             self.rev_map.remove(&doc_id);
             self.stored_vecs.remove(&doc_id);
+            #[cfg(feature = "two-stage")]
+            if let Some(ts) = self.two_stage.as_mut() {
+                ts.remove(doc_id);
+            }
             true
         } else {
             false
@@ -134,6 +147,8 @@ impl TenantIndex {
         }
         if self.rev_map.len() < BRUTE_FORCE_THRESHOLD {
             self.search_exact(query, top_k)
+        } else if self.two_stage_active() {
+            self.search_two_stage(query, top_k)
         } else {
             self.search_hnsw(query, top_k)
         }
@@ -176,6 +191,76 @@ impl TenantIndex {
         scored
     }
 
+    #[cfg(not(feature = "two-stage"))]
+    fn two_stage_active(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "two-stage"))]
+    fn search_two_stage(&self, query: &[f32], top_k: usize) -> Vec<(i64, f64)> {
+        self.search_hnsw(query, top_k)
+    }
+
+    #[cfg(feature = "two-stage")]
+    fn two_stage_active(&self) -> bool {
+        self.two_stage.as_ref().is_some_and(|t| !t.is_empty())
+    }
+
+    /// Fit a PCA frame on this tenant's vectors and search large corpora in two
+    /// stages: a shortlist of `shortlist` documents by the cosine of the first
+    /// `k` frame coordinates, re-ranked by the full cosine. Replaces HNSW for
+    /// corpora at or above the brute-force threshold; refit by calling again.
+    #[cfg(feature = "two-stage")]
+    pub fn enable_two_stage(&mut self, k: usize, shortlist: usize) {
+        self.two_stage = Some(crate::two_stage::TwoStage::build(
+            &self.stored_vecs,
+            self.dimension,
+            k,
+            shortlist,
+        ));
+    }
+
+    /// Return to HNSW for large corpora.
+    #[cfg(feature = "two-stage")]
+    pub fn disable_two_stage(&mut self) {
+        self.two_stage = None;
+    }
+
+    /// Two-stage search; exact over the shortlist. Falls back to exact search
+    /// when two-stage search is not enabled.
+    #[cfg(feature = "two-stage")]
+    pub fn search_two_stage(&self, query: &[f32], top_k: usize) -> Vec<(i64, f64)> {
+        let Some(ts) = self.two_stage.as_ref() else {
+            return self.search_exact(query, top_k);
+        };
+        let qnorm = norm64(query);
+        if qnorm == 0.0 || top_k == 0 {
+            return vec![];
+        }
+        let mut scored: Vec<(i64, f64)> = ts
+            .shortlist_ids(query)
+            .into_iter()
+            .filter_map(|id| self.stored_vecs.get(&id).map(|e| (id, e)))
+            .map(|(id, e)| {
+                let dn = norm64(e);
+                let dot: f64 = query
+                    .iter()
+                    .zip(e)
+                    .map(|(&q, &d)| q as f64 * d as f64)
+                    .sum();
+                let sim = if dn > 0.0 {
+                    (dot / (qnorm * dn)).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                (id, sim)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.truncate(top_k);
+        scored
+    }
+
     pub fn search_hnsw(&self, query: &[f32], top_k: usize) -> Vec<(i64, f64)> {
         self.search_hnsw_ef(query, top_k, 64)
     }
@@ -197,6 +282,11 @@ impl TenantIndex {
         }
         results
     }
+}
+
+#[cfg(feature = "two-stage")]
+fn norm64(v: &[f32]) -> f64 {
+    v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt()
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +343,16 @@ impl StorageDb {
         ))?;
 
         let indices = Self::rebuild_indices(&conn)?;
+        #[cfg(feature = "two-stage")]
+        if let Some((k, l)) = two_stage_from_env() {
+            for arc in indices.values() {
+                let mut ix = arc.lock().unwrap();
+                if ix.live_count() >= BRUTE_FORCE_THRESHOLD {
+                    ix.enable_two_stage(k, l);
+                }
+            }
+            tracing::info!("storage: two-stage search enabled (k={k}, shortlist={l})");
+        }
 
         Ok(Self {
             inner: Arc::new(DbInner {
@@ -261,6 +361,20 @@ impl StorageDb {
                 data_dir: data_dir.to_path_buf(),
             }),
         })
+    }
+
+    /// Enable two-stage prefix search for one tenant (see
+    /// [`TenantIndex::enable_two_stage`]). Returns false if the tenant is unknown.
+    #[cfg(feature = "two-stage")]
+    pub fn enable_two_stage(&self, tenant_id: Uuid, k: usize, shortlist: usize) -> bool {
+        let arc = self.inner.indices.read().unwrap().get(&tenant_id).cloned();
+        match arc {
+            Some(a) => {
+                a.lock().unwrap().enable_two_stage(k, shortlist);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Size in bytes of the underlying SQLite database file, for disk-usage
@@ -318,6 +432,15 @@ impl StorageDb {
         tracing::info!("storage: loaded {} active tenant(s)", indices.len());
         Ok(indices)
     }
+}
+
+/// `KWAAI_TWO_STAGE=<k>,<shortlist>` (e.g. `64,200`) turns on two-stage search
+/// for every tenant at or above the brute-force threshold when the store opens.
+#[cfg(feature = "two-stage")]
+fn two_stage_from_env() -> Option<(usize, usize)> {
+    let v = std::env::var("KWAAI_TWO_STAGE").ok()?;
+    let (k, l) = v.split_once(',')?;
+    Some((k.trim().parse().ok()?, l.trim().parse().ok()?))
 }
 
 // ---------------------------------------------------------------------------

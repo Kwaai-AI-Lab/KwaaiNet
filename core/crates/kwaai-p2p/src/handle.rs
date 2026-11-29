@@ -19,6 +19,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use libp2p::kad::{KBucketDistance, NodeStatus};
 use libp2p::{Multiaddr, PeerId};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -57,6 +58,15 @@ pub type InboundUnarySender = mpsc::UnboundedSender<InboundUnaryCall>;
 /// `F: Fn(Vec<u8>) -> Fut` so call sites migrate without restructuring.
 pub type UnaryHandler = Box<
     dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// A [`UnaryHandler`] that is also told who called: the caller's `PeerId`,
+/// taken from the connection.
+pub type CallerUnaryHandler = Box<
+    dyn Fn(PeerId, Vec<u8>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
         + Send
         + Sync
         + 'static,
@@ -117,6 +127,19 @@ pub struct RoutingEntry {
     /// What kad holds for this peer, already filtered to addresses a third
     /// party could dial. Empty when kad knows the peer but no usable address.
     pub addrs: Vec<Multiaddr>,
+    /// Kad's own liveness verdict, which is not the swarm's connection set:
+    /// kad marks an entry disconnected on close but keeps it in the bucket.
+    pub status: NodeStatus,
+    /// The bucket holding this entry: `floor(log2(distance))`, 0-255.
+    pub bucket: u8,
+    /// How many entries that bucket holds, out of `k`. A full bucket cannot
+    /// take a newly-discovered peer at all — it only queues one as pending.
+    pub bucket_entries: usize,
+    /// Whether that bucket has a pending node waiting to replace a
+    /// disconnected occupant. Per bucket, so every entry in one agrees.
+    pub bucket_pending: bool,
+    /// XOR distance from our key to this peer's — the DHT's own metric.
+    pub distance: KBucketDistance,
 }
 
 /// Everything the Network view needs, captured in one pass over the service's
@@ -671,6 +694,17 @@ impl NetworkHandle {
         proto: &str,
         handler: UnaryHandler,
     ) -> P2PResult<()> {
+        self.add_unary_handler_with_caller(proto, Box::new(move |_, data| handler(data)))
+            .await
+    }
+
+    /// [`NetworkHandle::add_unary_handler_boxed`] for a handler that needs to
+    /// know who called.
+    pub async fn add_unary_handler_with_caller(
+        &self,
+        proto: &str,
+        handler: CallerUnaryHandler,
+    ) -> P2PResult<()> {
         let (tx, mut rx) = mpsc::unbounded_channel::<InboundUnaryCall>();
 
         self.call(|reply| Command::AddUnaryHandler {
@@ -687,7 +721,7 @@ impl NetworkHandle {
             while let Some(call) = rx.recv().await {
                 let handler = std::sync::Arc::clone(&handler);
                 tokio::spawn(async move {
-                    let result = handler(call.data).await;
+                    let result = handler(call.peer, call.data).await;
                     // The receiver is gone only if the stream worker already
                     // gave up (its own timeout); nothing left to report.
                     let _ = call.responder.send(result);

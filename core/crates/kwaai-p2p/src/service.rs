@@ -216,6 +216,11 @@ pub struct NetworkService {
     /// NATed peer's circuit through us into the k-bucket; it is dropped
     /// again when the last reservation ends (`drop_own_circuits`).
     relay_reservations: RelayReservations,
+    /// Relay-server activity since the last summary.
+    relay_stats: crate::diag::RelayServerStats,
+    /// Outbound dial and hole-punch outcomes since the last summary.
+    dial_stats: crate::diag::DialStats,
+    summary_window: crate::diag::SummaryWindow,
     /// Most recent ping round-trip time per peer. Sampled: overwritten on every
     /// ping event rather than accumulated, so this is "latency now", not an
     /// average. Same lifetime as `peer_protocols` — dropped with the last
@@ -628,6 +633,9 @@ impl NetworkService {
             dials_quic: config.enable_quic,
             peer_protocols: HashMap::new(),
             relay_reservations: RelayReservations::default(),
+            relay_stats: Default::default(),
+            dial_stats: Default::default(),
+            summary_window: crate::diag::SummaryWindow::new(Instant::now()),
             peer_rtt: HashMap::new(),
             peer_agent: HashMap::new(),
             unary_handlers: HashMap::new(),
@@ -698,6 +706,11 @@ impl NetworkService {
         let mut relay_tick = tokio::time::interval(RELAY_TICK_INTERVAL);
         relay_tick.tick().await;
 
+        let mut summary_tick = tokio::time::interval(crate::diag::SUMMARY_INTERVAL);
+        // After a stall or sleep, one summary rather than a burst of empty ones.
+        summary_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        summary_tick.tick().await;
+
         loop {
             tokio::select! {
                 command = self.commands.recv() => {
@@ -733,6 +746,7 @@ impl NetworkService {
                     let actions = self.relays.on_tick(Instant::now());
                     self.apply_relay_actions(actions);
                 }
+                _ = summary_tick.tick() => self.log_summaries(),
             }
         }
         info!("network service stopped");
@@ -1107,27 +1121,48 @@ impl NetworkService {
     /// (k=20 per bucket, 256 buckets) and never touching the network, so it is
     /// safe in the event loop.
     fn collect_routing_peers(&mut self) -> Vec<RoutingEntry> {
+        // Taken before the mutable behaviour borrow, and used to derive each
+        // entry's bucket from its distance rather than from the walk's
+        // position: `kbuckets()` skips empty buckets, so an index counted off
+        // the iteration would be a position in a filtered list, not the
+        // bucket's real index.
+        let local_key = kad::KBucketKey::from(*self.swarm.local_peer_id());
+
         self.swarm
             .behaviour_mut()
             .kad
             .kbuckets()
             .flat_map(|bucket| {
+                // Per bucket, not per entry, so they are read once out here.
+                let bucket_entries = bucket.num_entries();
+                let bucket_pending = bucket.has_pending();
+
                 bucket
                     .iter()
-                    .map(|entry| RoutingEntry {
-                        peer_id: *entry.node.key.preimage(),
-                        // Reported alongside the peer rather than dropped: an
-                        // entry with no usable address is a peer we know of but
-                        // cannot dial, and without the addresses that is
-                        // indistinguishable on screen from one we simply have
-                        // not connected to yet.
-                        addrs: entry
-                            .node
-                            .value
-                            .iter()
-                            .filter(|a| !a.is_empty())
-                            .cloned()
-                            .collect(),
+                    .map(|entry| {
+                        let distance = local_key.distance(entry.node.key);
+                        RoutingEntry {
+                            peer_id: *entry.node.key.preimage(),
+                            // Reported alongside the peer rather than dropped:
+                            // an entry with no usable address is a peer we know
+                            // of but cannot dial, and without the addresses
+                            // that is indistinguishable on screen from one we
+                            // simply have not connected to yet.
+                            addrs: entry
+                                .node
+                                .value
+                                .iter()
+                                .filter(|a| !a.is_empty())
+                                .cloned()
+                                .collect(),
+                            status: entry.status,
+                            // Only the local key itself has distance 0, and it
+                            // is in no bucket, so the fallback is unreachable.
+                            bucket: distance.ilog2().unwrap_or(0) as u8,
+                            bucket_entries,
+                            bucket_pending,
+                            distance,
+                        }
                     })
                     .collect::<Vec<_>>()
             })
@@ -1474,7 +1509,7 @@ impl NetworkService {
         let mut seen: HashSet<Multiaddr> = HashSet::new();
         addrs.retain(|a| seen.insert(a.clone()));
 
-        addrs
+        crate::addresses::one_circuit_per_relay(addrs, self.dials_quic)
     }
 
     /// Remember an address the operator supplied for `peer`; see `pinned_addrs`.
@@ -2161,6 +2196,7 @@ impl NetworkService {
                 peer_id,
                 error,
             } => {
+                self.dial_stats.dial_failed(&error);
                 // Must remove the pending entry here or `connect_peer` hangs.
                 if let Some(reply) = self.pending_dials.remove(&connection_id) {
                     let _ = reply.send(Err(dial_error(&error, peer_id)));
@@ -2323,17 +2359,53 @@ impl NetworkService {
                     renewed,
                 } => {
                     self.relay_reservations.granted(src_peer_id, renewed);
+                    self.relay_stats.reservation_accepted(renewed);
                     trace!(peer = %src_peer_id, renewed, "relay reservation granted");
                 }
                 // Both are per connection: the peer may still hold one on
                 // another, and only the count knows the difference.
                 relay::Event::ReservationClosed { src_peer_id }
                 | relay::Event::ReservationTimedOut { src_peer_id } => {
+                    self.relay_stats.reservation_ended();
                     let still_held = self.relay_reservations.released(&src_peer_id);
                     if !still_held {
                         self.drop_own_circuits(src_peer_id);
                     }
                     trace!(peer = %src_peer_id, still_held, "relay reservation ended");
+                }
+                relay::Event::ReservationReqDenied {
+                    src_peer_id,
+                    status,
+                } => {
+                    let src_ip = self.peer_ip(&src_peer_id);
+                    self.relay_stats
+                        .reservation_denied(&status, src_peer_id, src_ip);
+                    debug!(peer = %src_peer_id, ?status, "relay reservation denied");
+                }
+                relay::Event::CircuitReqAccepted {
+                    src_peer_id,
+                    dst_peer_id,
+                } => {
+                    self.relay_stats.circuit_accepted();
+                    trace!(src = %src_peer_id, dst = %dst_peer_id, "relay circuit opened");
+                }
+                relay::Event::CircuitReqDenied {
+                    src_peer_id,
+                    dst_peer_id,
+                    status,
+                } => {
+                    let src_ip = self.peer_ip(&src_peer_id);
+                    self.relay_stats
+                        .circuit_denied(&status, src_peer_id, src_ip);
+                    debug!(src = %src_peer_id, dst = %dst_peer_id, ?status, "relay circuit denied");
+                }
+                relay::Event::CircuitClosed {
+                    src_peer_id,
+                    dst_peer_id,
+                    ..
+                } => {
+                    self.relay_stats.circuit_closed();
+                    trace!(src = %src_peer_id, dst = %dst_peer_id, "relay circuit closed");
                 }
                 other => trace!(?other, "relay hop server event"),
             },
@@ -2346,6 +2418,7 @@ impl NetworkService {
                 // direct one — the whole point of holding the circuit.
                 Ok(connection_id) => {
                     info!(peer = %remote_peer_id, ?connection_id, "dcutr hole punch succeeded");
+                    self.dial_stats.punch(true);
                     // Mark the specific connection, not the peer: a peer can
                     // hold both an upgraded connection and a plain one, and
                     // only the former was earned by DCUtR.
@@ -2383,7 +2456,14 @@ impl NetworkService {
                         }
                     }
                 }
-                Err(e) => debug!(peer = %remote_peer_id, error = %e, "dcutr hole punch failed"),
+                Err(e) => {
+                    self.dial_stats.punch(false);
+                    if self.dial_stats.first_punch_failure(remote_peer_id) {
+                        info!(peer = %remote_peer_id, error = %e, "dcutr hole punch failed");
+                    } else {
+                        debug!(peer = %remote_peer_id, error = %e, "dcutr hole punch failed");
+                    }
+                }
             },
 
             KwaaiBehaviourEvent::Upnp(event) => self.handle_upnp_event(event),
@@ -2443,6 +2523,32 @@ impl NetworkService {
             );
             true
         });
+    }
+
+    /// One INFO line each for dial outcomes and, when serving as a relay, relay
+    /// activity; logged even when idle, so silence means the node is not running.
+    fn log_summaries(&mut self) {
+        let window_secs = self.summary_window.roll(Instant::now()).as_secs();
+        info!(window_secs, summary = %self.dial_stats.take(), "network summary");
+        if self.swarm.behaviour().relay_server.is_enabled() {
+            let relay = self.relay_stats.take(self.relay_reservations.held.len());
+            info!(window_secs, summary = %relay.info, "relay server summary");
+            if let Some(ips) = relay.ips {
+                debug!(window_secs, sources = %ips, "relay server denied sources");
+            }
+        }
+    }
+
+    /// The IP a connected peer reaches us from, if any connection carries one.
+    fn peer_ip(&self, peer: &PeerId) -> Option<std::net::IpAddr> {
+        let conns = self.connections.get(peer)?.values();
+        conns.filter(|c| !is_circuit(&c.addr)).find_map(|c| {
+            c.addr.iter().find_map(|p| match p {
+                libp2p::multiaddr::Protocol::Ip4(a) => Some(a.into()),
+                libp2p::multiaddr::Protocol::Ip6(a) => Some(a.into()),
+                _ => None,
+            })
+        })
     }
 
     /// Turn relay-seeking on or off to match the current reachability verdict.

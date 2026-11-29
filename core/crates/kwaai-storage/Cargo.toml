@@ -1,6 +1,6 @@
 [package]
 name = "kwaai-storage"
-version = "0.7.2"
+version = "0.7.4"
 edition = "2021"
 license = "MIT"
 description = "Multi-tenant vector storage fabric for KwaaiNet (Eve role) — embedded, zero deps"
@@ -17,10 +17,20 @@ tokio = { version = "1.35", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
+kwaai-attitude = { path = "../kwaai-attitude", optional = true }
+
+[features]
+# Two-stage prefix search (PCA frame + shortlist + full re-rank); research, off by default.
+two-stage = ["dep:kwaai-attitude"]
 
 [[example]]
 name = "vector_search_bench"
 path = "examples/vector_search_bench.rs"
+
+[[example]]
+name = "two_stage_bench"
+path = "examples/two_stage_bench.rs"
+required-features = ["two-stage"]
 
 [dev-dependencies]
 tempfile = "3"
