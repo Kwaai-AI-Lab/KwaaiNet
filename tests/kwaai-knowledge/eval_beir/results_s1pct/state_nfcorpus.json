@@ -1,0 +1,208 @@
+{
+  "done": {
+    "export": {
+      "docs": 1032,
+      "queries": 50,
+      "max_chars": 10092,
+      "secs": 0
+    },
+    "init": {
+      "tenant": "ca3c1753-c8e7-4f0e-8d22-e44bdd4a09d6",
+      "secs": 0
+    },
+    "ingest": {
+      "chunks": 1035,
+      "docs": 1032,
+      "secs": 369
+    },
+    "eval_c0_vector": {
+      "records": 50,
+      "secs": 40
+    },
+    "build": {
+      "hosts": "http://localhost:11434,mux://12D3KooWLMizEbViSoL4WGJUMsLVRyLccyymosX36MDKdbYgGFzE,mux://12D3KooWA33TMz7ss8K2oPQr99KsLwW6AbLYhrL7P1V36vJXXM38",
+      "workers": 10,
+      "chunks_this_run": 1035,
+      "tail": [
+        "",
+        "  [1034/1035]  entities=6171  rels= 155  elapsed=9601s  ETA 9s    ",
+        "  [1035/1035]  entities=6181  rels= 155  elapsed=9629s    ",
+        "  \u2705 Graph built \u2014 6181 entities, 155 relations",
+        "  Chunks lost:       29 (parse 2 \u00b7 truncated 6 \u00b7 request 19 \u00b7 embed 2) \u00b7 all entities filtered: 0",
+        "  \u26a0\ufe0f  29 chunks lost their extraction and have no entities; see the warnings above"
+      ],
+      "secs": 9631
+    },
+    "stats_c0": {
+      "stats": [
+        "\u001b[2m2026-11-30T00:17:06.012871Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkwaai_rag::graph\u001b[0m\u001b[2m:\u001b[0m graph store loaded \u001b[3mentities\u001b[0m\u001b[2m=\u001b[0m6181 \u001b[3mrelations\u001b[0m\u001b[2m=\u001b[0m156",
+        "",
+        "\u256d\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
+        "\u2502                  Knowledge Graph (BEIRnfcorpus1gf)                  \u2502",
+        "\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f",
+        "",
+        "  Entities:  6181",
+        "  Relations: 156"
+      ],
+      "secs": 0
+    },
+    "snap_c0": {
+      "secs": 0
+    },
+    "eval_c0_graph-only": {
+      "records": 50,
+      "secs": 41
+    },
+    "eval_c0_graph": {
+      "records": 50,
+      "secs": 43
+    },
+    "dream_1": {
+      "hosts": "http://localhost:11434,mux://12D3KooWLMizEbViSoL4WGJUMsLVRyLccyymosX36MDKdbYgGFzE,mux://12D3KooWA33TMz7ss8K2oPQr99KsLwW6AbLYhrL7P1V36vJXXM38",
+      "workers": 10,
+      "tail": [
+        "\u001b[2m2026-11-30T00:28:01.662275Z\u001b[0m \u001b[33m WARN\u001b[0m \u001b[2mkwaai_rag::graph\u001b[0m\u001b[2m:\u001b[0m pruning honorific stub entity: 'MS'",
+        "\u001b[2m2026-11-30T00:28:01.752388Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkwaai_rag::graph\u001b[0m\u001b[2m:\u001b[0m graph store loaded \u001b[3mentities\u001b[0m\u001b[2m=\u001b[0m5512 \u001b[3mrelations\u001b[0m\u001b[2m=\u001b[0m315",
+        "",
+        "  \u2705 Dream cycle complete in 558.5s",
+        "  Score:     52.4%  \u2192  53.8%  (+1.5%)",
+        "  Type completions:     26",
+        "  Summary completions:  298",
+        "  Relations added:      170",
+        "  Entities merged:      714",
+        "  Entities pruned:      0",
+        "  Cycle 1  |  (chunk, entity) marks: 334  |  chunks consolidated: 3  |  total: 3/1035  (forgetting)",
+        "  Compute:              225701 tokens (200807 prompt + 24894 generated) over 300 calls",
+        "",
+        "  Report saved: /Users/rezarassool/.kwaainet/rag/BEIRnfcorpus1gf/dream-report-ca3c1753-c8e7-4f0e-8d22-e44bdd4a09d6.json"
+      ],
+      "secs": 559
+    },
+    "stats_c1": {
+      "stats": [
+        "\u001b[2m2026-11-30T00:28:01.913759Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkwaai_rag::graph\u001b[0m\u001b[2m:\u001b[0m graph store loaded \u001b[3mentities\u001b[0m\u001b[2m=\u001b[0m5512 \u001b[3mrelations\u001b[0m\u001b[2m=\u001b[0m315",
+        "",
+        "\u256d\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
+        "\u2502                  Knowledge Graph (BEIRnfcorpus1gf)                  \u2502",
+        "\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f",
+        "",
+        "  Entities:  5512",
+        "  Relations: 315"
+      ],
+      "secs": 0
+    },
+    "snap_c1": {
+      "secs": 0
+    },
+    "dream_2": {
+      "hosts": "http://localhost:11434,mux://12D3KooWLMizEbViSoL4WGJUMsLVRyLccyymosX36MDKdbYgGFzE,mux://12D3KooWA33TMz7ss8K2oPQr99KsLwW6AbLYhrL7P1V36vJXXM38",
+      "workers": 10,
+      "tail": [
+        "\u001b[2m2026-11-30T00:37:29.413358Z\u001b[0m \u001b[33m WARN\u001b[0m \u001b[2mkwaai_rag::graph\u001b[0m\u001b[2m:\u001b[0m type mismatch: removing 'Department' located_in 'Lund University' \u2014 target is organization, not a Place",
+        "\u001b[2m2026-11-30T00:37:29.503533Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkwaai_rag::graph\u001b[0m\u001b[2m:\u001b[0m graph store loaded \u001b[3mentities\u001b[0m\u001b[2m=\u001b[0m5511 \u001b[3mrelations\u001b[0m\u001b[2m=\u001b[0m494",
+        "",
+        "  \u2705 Dream cycle complete in 567.5s",
+        "  Score:     53.8%  \u2192  55.6%  (+1.8%)",
+        "  Type completions:     24",
+        "  Summary completions:  295",
+        "  Relations added:      185",
+        "  Entities merged:      1",
+        "  Entities pruned:      0",
+        "  Cycle 2  |  (chunk, entity) marks: 374  |  chunks consolidated: 0  |  total: 3/1035  (forgetting)",
+        "  Compute:              247487 tokens (218906 prompt + 28581 generated) over 300 calls",
+        "",
+        "  Report saved: /Users/rezarassool/.kwaainet/rag/BEIRnfcorpus1gf/dream-report-ca3c1753-c8e7-4f0e-8d22-e44bdd4a09d6.json"
+      ],
+      "secs": 568
+    },
+    "stats_c2": {
+      "stats": [
+        "\u001b[2m2026-11-30T00:37:29.651059Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkwaai_rag::graph\u001b[0m\u001b[2m:\u001b[0m graph store loaded \u001b[3mentities\u001b[0m\u001b[2m=\u001b[0m5511 \u001b[3mrelations\u001b[0m\u001b[2m=\u001b[0m494",
+        "",
+        "\u256d\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
+        "\u2502                  Knowledge Graph (BEIRnfcorpus1gf)                  \u2502",
+        "\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f",
+        "",
+        "  Entities:  5511",
+        "  Relations: 494"
+      ],
+      "secs": 0
+    },
+    "snap_c2": {
+      "secs": 0
+    },
+    "dream_3": {
+      "hosts": "http://localhost:11434,mux://12D3KooWLMizEbViSoL4WGJUMsLVRyLccyymosX36MDKdbYgGFzE,mux://12D3KooWA33TMz7ss8K2oPQr99KsLwW6AbLYhrL7P1V36vJXXM38",
+      "workers": 10,
+      "tail": [
+        "  pruning\u2026   ",
+        "  sanitizing relations\u2026   \u001b[2m2026-11-30T00:48:30.321952Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkwaai_rag::graph\u001b[0m\u001b[2m:\u001b[0m graph store loaded \u001b[3mentities\u001b[0m\u001b[2m=\u001b[0m5507 \u001b[3mrelations\u001b[0m\u001b[2m=\u001b[0m687",
+        "",
+        "  \u2705 Dream cycle complete in 660.6s",
+        "  Score:     55.6%  \u2192  58.2%  (+2.6%)",
+        "  Type completions:     9",
+        "  Summary completions:  298",
+        "  Relations added:      193",
+        "  Entities merged:      4",
+        "  Entities pruned:      0",
+        "  Cycle 3  |  (chunk, entity) marks: 388  |  chunks consolidated: 0  |  total: 3/1035  (forgetting)",
+        "  Compute:              239510 tokens (202584 prompt + 36926 generated) over 300 calls",
+        "",
+        "  Report saved: /Users/rezarassool/.kwaainet/rag/BEIRnfcorpus1gf/dream-report-ca3c1753-c8e7-4f0e-8d22-e44bdd4a09d6.json"
+      ],
+      "secs": 661
+    },
+    "stats_c3": {
+      "stats": [
+        "\u001b[2m2026-11-30T00:48:30.457232Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mkwaai_rag::graph\u001b[0m\u001b[2m:\u001b[0m graph store loaded \u001b[3mentities\u001b[0m\u001b[2m=\u001b[0m5507 \u001b[3mrelations\u001b[0m\u001b[2m=\u001b[0m687",
+        "",
+        "\u256d\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
+        "\u2502                  Knowledge Graph (BEIRnfcorpus1gf)                  \u2502",
+        "\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f",
+        "",
+        "  Entities:  5507",
+        "  Relations: 687"
+      ],
+      "secs": 0
+    },
+    "snap_c3": {
+      "secs": 0
+    },
+    "export_bench": {
+      "chunks": 1035,
+      "docs": 1032,
+      "queries": 50,
+      "snapshots": {
+        "c00": {
+          "entities": 6181,
+          "relations": 156,
+          "marked_pairs": 0,
+          "consolidated": 0,
+          "graph_bytes": 20595084
+        },
+        "c01": {
+          "entities": 5512,
+          "relations": 315,
+          "marked_pairs": 281,
+          "consolidated": 3,
+          "graph_bytes": 18474243
+        },
+        "c02": {
+          "entities": 5511,
+          "relations": 494,
+          "marked_pairs": 654,
+          "consolidated": 3,
+          "graph_bytes": 18556154
+        },
+        "c03": {
+          "entities": 5507,
+          "relations": 687,
+          "marked_pairs": 1038,
+          "consolidated": 3,
+          "graph_bytes": 18634143
+        }
+      },
+      "secs": 4
+    }
+  }
+}
