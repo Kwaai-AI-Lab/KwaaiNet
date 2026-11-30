@@ -29,6 +29,8 @@
 //! How they are forgotten (arms; every one sees the same graph):
 //! * `R` — nothing forgotten (the reference: recall drop 0).
 //! * `F-binary` — the chunks are withheld (DreamRAG's `--forget` rule).
+//! * `F-delete` — the same chunks withheld with no card fallback (graph ignored):
+//!   the gap to `F-binary` is what long-term memory recovers.
 //! * `F-graded` — the chunks lose their text and keep their vector as a
 //!   water-filled code of `b` bits in the corpus PCA frame ([`Coder`]), scored by
 //!   cosine with the reconstruction.
@@ -204,7 +206,7 @@ enum Keep {
 }
 
 /// nDCG@10 for one arm: chunks and cards ranked together by cosine.
-fn score(inp: &Input, keep: &[Keep]) -> f64 {
+fn score(inp: &Input, keep: &[Keep], cards: bool) -> f64 {
     let (nq, nc) = (inp.q.nrows(), inp.cards.nrows());
     let n = inp.d.ncols();
     let gone: Vec<bool> = keep.iter().map(|k| matches!(k, Keep::Gone)).collect();
@@ -212,7 +214,13 @@ fn score(inp: &Input, keep: &[Keep]) -> f64 {
     let card_docs: Vec<Vec<usize>> = inp
         .evidence
         .iter()
-        .map(|ev| ev.iter().filter(|&&c| gone[c]).map(|&c| inp.chunk_doc[c]).collect())
+        .map(|ev| {
+            if cards {
+                ev.iter().filter(|&&c| gone[c]).map(|&c| inp.chunk_doc[c]).collect()
+            } else {
+                vec![]
+            }
+        })
         .collect();
     let mut ranked = Vec::with_capacity(nq);
     for qi in 0..nq {
@@ -346,7 +354,7 @@ fn run(a: &Args) -> Result<Value, String> {
     // reference
     let full = vec![Keep::Full; nd];
     let no_code = vec![0usize; nd];
-    let r_ndcg = score(&inp, &full);
+    let r_ndcg = score(&inp, &full, true);
     let base_all: usize = (0..nd).map(|c| inp.text_bytes[c] + 4 * n + 8).sum();
     let base_text: usize = inp.text_bytes.iter().sum();
     let mut points: Vec<Value> = vec![];
@@ -423,7 +431,9 @@ fn run(a: &Args) -> Result<Value, String> {
             for &c in sel {
                 binary[c] = Keep::Gone;
             }
-            push(&tag("F-binary"), 0.0, score(&inp, &binary), memory(&inp, &binary, &no_code));
+            push(&tag("F-binary"), 0.0, score(&inp, &binary, true), memory(&inp, &binary, &no_code));
+            // the same withholding with no graph to fall back on: what the cards recover
+            push(&tag("F-delete"), 0.0, score(&inp, &binary, false), memory(&inp, &binary, &no_code));
             for &b in &BITS {
                 for arm in ["F-graded", "F-angular"] {
                     let per: Vec<usize> = if arm == "F-graded" {
@@ -447,7 +457,7 @@ fn run(a: &Args) -> Result<Value, String> {
                         keep[c] = Keep::Coded(v);
                         cb[c] = per[i].div_ceil(8);
                     }
-                    push(&tag(arm), b as f64, score(&inp, &keep), memory(&inp, &keep, &cb));
+                    push(&tag(arm), b as f64, score(&inp, &keep, true), memory(&inp, &keep, &cb));
                 }
             }
         }
