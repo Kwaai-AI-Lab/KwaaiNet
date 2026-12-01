@@ -1,0 +1,18 @@
+57638 docs x 768, 300 queries
+ setting number of points 50000 
+insert + HNSW build: 157.0 s
+exact            median     62448 µs   p95     68110 µs   recall@10 1.000
+hnsw ef=64       median      1137 µs   p95      2724 µs   recall@10 0.953
+hnsw ef=256      median      3150 µs   p95      4559 µs   recall@10 0.972
+two-stage 32,200 median       600 µs   p95       716 µs   recall@10 0.824
+                 (fit + project 1.8 s)
+two-stage 64,100 median       877 µs   p95      1001 µs   recall@10 0.917
+                 (fit + project 2.4 s)
+two-stage 64,200 median      1005 µs   p95      1088 µs   recall@10 0.961
+                 (fit + project 2.4 s)
+pole_pca 32,200  median       617 µs   p95       826 µs   recall@10 0.796
+                 (fit + project 3.0 s)
+pole_pca 64,100  median       866 µs   p95      1116 µs   recall@10 0.910
+                 (fit + project 2.9 s)
+pole_pca 64,200  median       989 µs   p95      1231 µs   recall@10 0.957
+                 (fit + project 2.9 s)

@@ -1,0 +1,796 @@
+{
+  "dim": 384,
+  "fit_from": [
+    "scifact",
+    "nfcorpus",
+    "fiqa",
+    "arguana",
+    "scidocs"
+  ],
+  "full_ndcg@10": 0.47165739941861384,
+  "kb": "trec-covid",
+  "model": "minilm",
+  "n_docs": 171332,
+  "n_fit_heldout": 37490,
+  "n_queries": 50,
+  "points": [
+    {
+      "bits": 12288.0,
+      "frame": "own",
+      "method": "full",
+      "ndcg@10": 0.47165739941861384,
+      "param": 32.0
+    },
+    {
+      "bits": 128.0,
+      "frame": "pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.04600519227925992,
+      "param": 4.0
+    },
+    {
+      "bits": 256.0,
+      "frame": "pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.13267690875579435,
+      "param": 8.0
+    },
+    {
+      "bits": 512.0,
+      "frame": "pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.2521488763952734,
+      "param": 16.0
+    },
+    {
+      "bits": 1024.0,
+      "frame": "pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.3385180835184265,
+      "param": 32.0
+    },
+    {
+      "bits": 2048.0,
+      "frame": "pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.3889295446588583,
+      "param": 64.0
+    },
+    {
+      "bits": 4096.0,
+      "frame": "pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.42834068052250457,
+      "param": 128.0
+    },
+    {
+      "bits": 8192.0,
+      "frame": "pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.467971139940116,
+      "param": 256.0
+    },
+    {
+      "bits": 96.0,
+      "frame": "pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.3722003143345722,
+      "param": 96.0
+    },
+    {
+      "bits": 192.0,
+      "frame": "pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.43496669682792394,
+      "param": 192.0
+    },
+    {
+      "bits": 384.0,
+      "frame": "pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.45885399924657105,
+      "param": 384.0
+    },
+    {
+      "bits": 768.0,
+      "frame": "pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.47439521612604024,
+      "param": 768.0
+    },
+    {
+      "bits": 1536.0,
+      "frame": "pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.472070714658618,
+      "param": 1536.0
+    },
+    {
+      "bits": 3072.0,
+      "frame": "pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.4714656369968629,
+      "param": 3072.0
+    },
+    {
+      "bits": 6144.0,
+      "frame": "pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.47165739941861384,
+      "param": 6144.0
+    },
+    {
+      "bits": 96.0,
+      "frame": "pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.20213995761652537,
+      "param": 96.0
+    },
+    {
+      "bits": 192.0,
+      "frame": "pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.22351301777978036,
+      "param": 192.0
+    },
+    {
+      "bits": 384.0,
+      "frame": "pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.4699000324144555,
+      "param": 384.0
+    },
+    {
+      "bits": 768.0,
+      "frame": "pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.47492652326256196,
+      "param": 768.0
+    },
+    {
+      "bits": 1536.0,
+      "frame": "pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.47628904279070766,
+      "param": 1536.0
+    },
+    {
+      "bits": 3072.0,
+      "frame": "pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.47135674353049245,
+      "param": 3072.0
+    },
+    {
+      "bits": 6144.0,
+      "frame": "pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.47165739941861384,
+      "param": 6144.0
+    },
+    {
+      "bits": 128.0,
+      "frame": "pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.02470771579494289,
+      "param": 4.0
+    },
+    {
+      "bits": 256.0,
+      "frame": "pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.07043478614019649,
+      "param": 8.0
+    },
+    {
+      "bits": 512.0,
+      "frame": "pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.20141461579713443,
+      "param": 16.0
+    },
+    {
+      "bits": 1024.0,
+      "frame": "pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.38169061887738637,
+      "param": 32.0
+    },
+    {
+      "bits": 2048.0,
+      "frame": "pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.4507133029432769,
+      "param": 64.0
+    },
+    {
+      "bits": 4096.0,
+      "frame": "pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.4766019466988376,
+      "param": 128.0
+    },
+    {
+      "bits": 8192.0,
+      "frame": "pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.4710716918827012,
+      "param": 256.0
+    },
+    {
+      "bits": 96.0,
+      "frame": "pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.39243055733260584,
+      "param": 96.0
+    },
+    {
+      "bits": 192.0,
+      "frame": "pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.48675546974496486,
+      "param": 192.0
+    },
+    {
+      "bits": 384.0,
+      "frame": "pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.48960839928977073,
+      "param": 384.0
+    },
+    {
+      "bits": 768.0,
+      "frame": "pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.478470609789521,
+      "param": 768.0
+    },
+    {
+      "bits": 1536.0,
+      "frame": "pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.47495366987026705,
+      "param": 1536.0
+    },
+    {
+      "bits": 3072.0,
+      "frame": "pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.47137660177871576,
+      "param": 3072.0
+    },
+    {
+      "bits": 6144.0,
+      "frame": "pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.47165739941861384,
+      "param": 6144.0
+    },
+    {
+      "bits": 384.0,
+      "frame": "own",
+      "method": "scalar",
+      "ndcg@10": 0.4808371788916597,
+      "param": 1.0
+    },
+    {
+      "bits": 768.0,
+      "frame": "own",
+      "method": "scalar",
+      "ndcg@10": 0.472581857333477,
+      "param": 2.0
+    },
+    {
+      "bits": 1536.0,
+      "frame": "own",
+      "method": "scalar",
+      "ndcg@10": 0.466938332833662,
+      "param": 4.0
+    },
+    {
+      "bits": 3072.0,
+      "frame": "own",
+      "method": "scalar",
+      "ndcg@10": 0.4714432912864058,
+      "param": 8.0
+    },
+    {
+      "bits": 128.0,
+      "frame": "own",
+      "method": "truncate",
+      "ndcg@10": 0.013003831002303776,
+      "param": 4.0
+    },
+    {
+      "bits": 256.0,
+      "frame": "own",
+      "method": "truncate",
+      "ndcg@10": 0.03930602133665942,
+      "param": 8.0
+    },
+    {
+      "bits": 512.0,
+      "frame": "own",
+      "method": "truncate",
+      "ndcg@10": 0.13776650704159446,
+      "param": 16.0
+    },
+    {
+      "bits": 1024.0,
+      "frame": "own",
+      "method": "truncate",
+      "ndcg@10": 0.3051331156485367,
+      "param": 32.0
+    },
+    {
+      "bits": 2048.0,
+      "frame": "own",
+      "method": "truncate",
+      "ndcg@10": 0.4324677407014115,
+      "param": 64.0
+    },
+    {
+      "bits": 4096.0,
+      "frame": "own",
+      "method": "truncate",
+      "ndcg@10": 0.46563770943659605,
+      "param": 128.0
+    },
+    {
+      "bits": 8192.0,
+      "frame": "own",
+      "method": "truncate",
+      "ndcg@10": 0.4795636254208893,
+      "param": 256.0
+    },
+    {
+      "bits": 96.0,
+      "frame": "own",
+      "method": "waterfill",
+      "ndcg@10": 0.3474934585238089,
+      "param": 96.0
+    },
+    {
+      "bits": 192.0,
+      "frame": "own",
+      "method": "waterfill",
+      "ndcg@10": 0.4227754401209733,
+      "param": 192.0
+    },
+    {
+      "bits": 384.0,
+      "frame": "own",
+      "method": "waterfill",
+      "ndcg@10": 0.47968665301845087,
+      "param": 384.0
+    },
+    {
+      "bits": 768.0,
+      "frame": "own",
+      "method": "waterfill",
+      "ndcg@10": 0.47711547784132735,
+      "param": 768.0
+    },
+    {
+      "bits": 1536.0,
+      "frame": "own",
+      "method": "waterfill",
+      "ndcg@10": 0.4644336408175569,
+      "param": 1536.0
+    },
+    {
+      "bits": 3072.0,
+      "frame": "own",
+      "method": "waterfill",
+      "ndcg@10": 0.4714432912864058,
+      "param": 3072.0
+    },
+    {
+      "bits": 6144.0,
+      "frame": "own",
+      "method": "waterfill",
+      "ndcg@10": 0.47165739941861384,
+      "param": 6144.0
+    },
+    {
+      "bits": 128.0,
+      "frame": "random",
+      "method": "truncate",
+      "ndcg@10": 0.004363902555546999,
+      "param": 4.0
+    },
+    {
+      "bits": 256.0,
+      "frame": "random",
+      "method": "truncate",
+      "ndcg@10": 0.03626848381816965,
+      "param": 8.0
+    },
+    {
+      "bits": 512.0,
+      "frame": "random",
+      "method": "truncate",
+      "ndcg@10": 0.11949928226138253,
+      "param": 16.0
+    },
+    {
+      "bits": 1024.0,
+      "frame": "random",
+      "method": "truncate",
+      "ndcg@10": 0.26923779627101835,
+      "param": 32.0
+    },
+    {
+      "bits": 2048.0,
+      "frame": "random",
+      "method": "truncate",
+      "ndcg@10": 0.39082851446599515,
+      "param": 64.0
+    },
+    {
+      "bits": 4096.0,
+      "frame": "random",
+      "method": "truncate",
+      "ndcg@10": 0.468917922542101,
+      "param": 128.0
+    },
+    {
+      "bits": 8192.0,
+      "frame": "random",
+      "method": "truncate",
+      "ndcg@10": 0.4963608063489086,
+      "param": 256.0
+    },
+    {
+      "bits": 96.0,
+      "frame": "random",
+      "method": "waterfill",
+      "ndcg@10": 0.3378458628669824,
+      "param": 96.0
+    },
+    {
+      "bits": 192.0,
+      "frame": "random",
+      "method": "waterfill",
+      "ndcg@10": 0.42080105354419944,
+      "param": 192.0
+    },
+    {
+      "bits": 384.0,
+      "frame": "random",
+      "method": "waterfill",
+      "ndcg@10": 0.46997487598435744,
+      "param": 384.0
+    },
+    {
+      "bits": 768.0,
+      "frame": "random",
+      "method": "waterfill",
+      "ndcg@10": 0.46569754855711315,
+      "param": 768.0
+    },
+    {
+      "bits": 1536.0,
+      "frame": "random",
+      "method": "waterfill",
+      "ndcg@10": 0.47483675233725925,
+      "param": 1536.0
+    },
+    {
+      "bits": 3072.0,
+      "frame": "random",
+      "method": "waterfill",
+      "ndcg@10": 0.47150827824622576,
+      "param": 3072.0
+    },
+    {
+      "bits": 6144.0,
+      "frame": "random",
+      "method": "waterfill",
+      "ndcg@10": 0.47165739941861384,
+      "param": 6144.0
+    },
+    {
+      "bits": 128.0,
+      "frame": "pole_pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.03572320087014056,
+      "param": 4.0
+    },
+    {
+      "bits": 256.0,
+      "frame": "pole_pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.12266491408349703,
+      "param": 8.0
+    },
+    {
+      "bits": 512.0,
+      "frame": "pole_pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.25250770330389616,
+      "param": 16.0
+    },
+    {
+      "bits": 1024.0,
+      "frame": "pole_pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.3376499383391971,
+      "param": 32.0
+    },
+    {
+      "bits": 2048.0,
+      "frame": "pole_pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.3866254282562972,
+      "param": 64.0
+    },
+    {
+      "bits": 4096.0,
+      "frame": "pole_pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.4220445962291493,
+      "param": 128.0
+    },
+    {
+      "bits": 8192.0,
+      "frame": "pole_pca_self",
+      "method": "truncate",
+      "ndcg@10": 0.46752988073587864,
+      "param": 256.0
+    },
+    {
+      "bits": 96.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.39225688134581405,
+      "param": 96.0
+    },
+    {
+      "bits": 192.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.44939295644724375,
+      "param": 192.0
+    },
+    {
+      "bits": 384.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.47132904671946696,
+      "param": 384.0
+    },
+    {
+      "bits": 768.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.46318225363518956,
+      "param": 768.0
+    },
+    {
+      "bits": 1536.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.4731352485801867,
+      "param": 1536.0
+    },
+    {
+      "bits": 3072.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.47162562943378994,
+      "param": 3072.0
+    },
+    {
+      "bits": 6144.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill",
+      "ndcg@10": 0.47165739941861384,
+      "param": 6144.0
+    },
+    {
+      "bits": 96.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.18185606111718525,
+      "param": 96.0
+    },
+    {
+      "bits": 192.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.28753011340245116,
+      "param": 192.0
+    },
+    {
+      "bits": 384.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.47837386708517976,
+      "param": 384.0
+    },
+    {
+      "bits": 768.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.4682178092210403,
+      "param": 768.0
+    },
+    {
+      "bits": 1536.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.47446737318178445,
+      "param": 1536.0
+    },
+    {
+      "bits": 3072.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.46926132396763004,
+      "param": 3072.0
+    },
+    {
+      "bits": 6144.0,
+      "frame": "pole_pca_self",
+      "method": "waterfill_angles",
+      "ndcg@10": 0.47165739941861384,
+      "param": 6144.0
+    },
+    {
+      "bits": 128.0,
+      "frame": "pole_pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.011299787182177678,
+      "param": 4.0
+    },
+    {
+      "bits": 256.0,
+      "frame": "pole_pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.04816515233594638,
+      "param": 8.0
+    },
+    {
+      "bits": 512.0,
+      "frame": "pole_pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.22450758346143684,
+      "param": 16.0
+    },
+    {
+      "bits": 1024.0,
+      "frame": "pole_pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.37654823271670934,
+      "param": 32.0
+    },
+    {
+      "bits": 2048.0,
+      "frame": "pole_pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.45126491911783484,
+      "param": 64.0
+    },
+    {
+      "bits": 4096.0,
+      "frame": "pole_pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.4740520996028346,
+      "param": 128.0
+    },
+    {
+      "bits": 8192.0,
+      "frame": "pole_pca_heldout",
+      "method": "truncate",
+      "ndcg@10": 0.47092293276822067,
+      "param": 256.0
+    },
+    {
+      "bits": 96.0,
+      "frame": "pole_pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.3750313328372009,
+      "param": 96.0
+    },
+    {
+      "bits": 192.0,
+      "frame": "pole_pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.4646579426866436,
+      "param": 192.0
+    },
+    {
+      "bits": 384.0,
+      "frame": "pole_pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.4806229867499022,
+      "param": 384.0
+    },
+    {
+      "bits": 768.0,
+      "frame": "pole_pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.4711852130895279,
+      "param": 768.0
+    },
+    {
+      "bits": 1536.0,
+      "frame": "pole_pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.4756144413096489,
+      "param": 1536.0
+    },
+    {
+      "bits": 3072.0,
+      "frame": "pole_pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.47144671989344067,
+      "param": 3072.0
+    },
+    {
+      "bits": 6144.0,
+      "frame": "pole_pca_heldout",
+      "method": "waterfill",
+      "ndcg@10": 0.47165739941861384,
+      "param": 6144.0
+    },
+    {
+      "bits": 6144.0,
+      "frame": "own",
+      "method": "drop",
+      "ndcg@10": 0.4370983805942806,
+      "param": 0.5
+    },
+    {
+      "bits": 3072.0,
+      "frame": "own",
+      "method": "drop",
+      "ndcg@10": 0.3763816118948584,
+      "param": 0.25
+    },
+    {
+      "bits": 1536.0358602012466,
+      "frame": "own",
+      "method": "drop",
+      "ndcg@10": 0.33919080993861245,
+      "param": 0.12500291831064833
+    },
+    {
+      "bits": 767.9820698993767,
+      "frame": "own",
+      "method": "drop",
+      "ndcg@10": 0.31100255198093374,
+      "param": 0.062498540844675834
+    },
+    {
+      "bits": 383.99103494968836,
+      "frame": "own",
+      "method": "drop",
+      "ndcg@10": 0.21334285046443388,
+      "param": 0.031249270422337917
+    },
+    {
+      "bits": 191.99551747484418,
+      "frame": "own",
+      "method": "drop",
+      "ndcg@10": 0.17753815658981054,
+      "param": 0.015624635211168959
+    },
+    {
+      "bits": 96.03361893866878,
+      "frame": "own",
+      "method": "drop",
+      "ndcg@10": 0.14426871496072932,
+      "param": 0.00781523591623281
+    }
+  ],
+  "stage_pct": 100,
+  "validation": {
+    "checks": [
+      "a 32-bit coder reproduces full-vector nDCG exactly",
+      "water-filling spends exactly the bit budget"
+    ],
+    "determinism": "two in-process runs byte-identical"
+  }
+}

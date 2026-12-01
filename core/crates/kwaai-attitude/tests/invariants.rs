@@ -241,3 +241,68 @@ proptest! {
         prop_assert!(max_abs_diff(&x, &back) < 1e-9);
     }
 }
+
+/// Unit rows in a narrow cone: a strong shared direction plus a decaying
+/// spectrum of variation, as sentence embeddings look.
+fn cone_rows(m: usize, n: usize, seed: u64) -> Mat<f64> {
+    let mut rng = Rng::new(seed);
+    let centre: Vec<f64> = (0..n).map(|_| rng.normal()).collect();
+    let cn = norm(&centre);
+    let x = Mat::from_fn(m, n, |_, j| {
+        3.0 * centre[j] / cn + 0.6 * rng.normal() / (1.0 + j as f64 / 3.0)
+    });
+    normalize_rows(x.as_ref())
+}
+
+fn f32_rows(x: &Mat<f64>) -> Vec<Vec<f32>> {
+    (0..x.nrows())
+        .map(|i| (0..x.ncols()).map(|j| x[(i, j)] as f32).collect())
+        .collect()
+}
+
+#[test]
+fn pole_pca_from_rows_is_orthogonal_and_preserves_cosine() {
+    let x = cone_rows(400, 48, 21);
+    let rows = f32_rows(&x);
+    let refs: Vec<&[f32]> = rows.iter().map(|r| r.as_slice()).collect();
+    let f = Frame::pole_pca_from_rows(&refs);
+    assert_eq!(f.name, "pole+pca");
+    assert_eq!(f.axis_names, vec!["pole".to_string()]);
+    check_frame(&f, &x);
+    // matches pole_pca on the same (f32-rounded, renormalised) rows
+    let xr = normalize_rows(Mat::from_fn(400, 48, |i, j| rows[i][j] as f64).as_ref());
+    assert!(max_abs_diff(&f.r, &Frame::pole_pca(xr.as_ref()).r) < 1e-12);
+    // plain PCA from rows is unchanged by the refactor
+    assert!(max_abs_diff(&Frame::pca_from_rows(&refs).r, &Frame::pca(xr.as_ref()).r) < 1e-12);
+}
+
+#[test]
+fn from_rows_skips_zero_and_short_rows() {
+    let x = cone_rows(100, 16, 4);
+    let mut rows = f32_rows(&x);
+    rows.push(vec![0.0; 16]);
+    rows.push(vec![1.0; 3]);
+    let refs: Vec<&[f32]> = rows.iter().map(|r| r.as_slice()).collect();
+    let clean: Vec<&[f32]> = refs[..100].to_vec();
+    assert!(
+        max_abs_diff(
+            &Frame::pole_pca_from_rows(&refs).r,
+            &Frame::pole_pca_from_rows(&clean).r
+        ) < 1e-12
+    );
+}
+
+#[test]
+fn pole_first_keeps_more_energy_on_a_cone() {
+    let x = cone_rows(600, 64, 9);
+    let (pca, pole) = (Frame::pca(x.as_ref()), Frame::pole_pca(x.as_ref()));
+    for k in [1, 2, 4, 8, 16, 32] {
+        let (ep, eq) = (pca.prefix_energy(x.as_ref(), k), pole.prefix_energy(x.as_ref(), k));
+        assert!(eq >= ep - 1e-12, "k={k}: pole {eq} < pca {ep}");
+    }
+    // on a cone the gap at small k is large
+    assert!(pole.prefix_energy(x.as_ref(), 4) > pca.prefix_energy(x.as_ref(), 4) + 0.3);
+    // all axes keep everything
+    assert!((pole.prefix_energy(x.as_ref(), 64) - 1.0).abs() < 1e-10);
+    assert!((pca.prefix_energy(x.as_ref(), 64) - 1.0).abs() < 1e-10);
+}

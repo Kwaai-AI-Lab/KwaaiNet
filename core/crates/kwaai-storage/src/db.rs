@@ -212,11 +212,24 @@ impl TenantIndex {
     /// corpora at or above the brute-force threshold; refit by calling again.
     #[cfg(feature = "two-stage")]
     pub fn enable_two_stage(&mut self, k: usize, shortlist: usize) {
-        self.two_stage = Some(crate::two_stage::TwoStage::build(
+        self.enable_two_stage_with(k, shortlist, crate::two_stage::PrefixFrame::Pca);
+    }
+
+    /// [`Self::enable_two_stage`] with a chosen prefix frame (plain PCA or
+    /// pole + PCA; see [`crate::two_stage::PrefixFrame`]).
+    #[cfg(feature = "two-stage")]
+    pub fn enable_two_stage_with(
+        &mut self,
+        k: usize,
+        shortlist: usize,
+        frame: crate::two_stage::PrefixFrame,
+    ) {
+        self.two_stage = Some(crate::two_stage::TwoStage::build_with(
             &self.stored_vecs,
             self.dimension,
             k,
             shortlist,
+            frame,
         ));
     }
 

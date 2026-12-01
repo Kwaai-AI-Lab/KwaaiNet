@@ -22,7 +22,10 @@
 //!   bits = mean over the corpus, `p · 32n`.
 //!
 //! Frames: `pca_self` (fitted on the corpus), `pca_heldout` (fitted, with its
-//! coder statistics, on the other corpora), `own`, `random`.
+//! coder statistics, on the other corpora), `own`, `random`, and
+//! `pole_pca_self` / `pole_pca_heldout` (corpus mean direction first, then PCA
+//! of the remainder; `Frame::pole_pca`). `waterfill_angles` runs in both
+//! `_self` frames.
 //! The unit runs twice in-process and must be byte-identical.
 
 use std::path::PathBuf;
@@ -124,12 +127,14 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
         ("pca_heldout", Frame::pca(pool.as_ref())),
         ("own", Frame::raw(n)),
         ("random", Frame::random(n, 0)),
+        ("pole_pca_self", Frame::pole_pca(u.d.as_ref())),
+        ("pole_pca_heldout", Frame::pole_pca(pool.as_ref())),
     ];
     for (name, f) in &frames {
         let yq = f.rotate(u.q.as_ref());
         let yd = f.rotate(u.d.as_ref());
         // coder statistics come from the data the frame was fitted on
-        let (mu, sd) = if *name == "pca_heldout" {
+        let (mu, sd) = if name.ends_with("_heldout") {
             moments(f.rotate(pool.as_ref()).as_ref())
         } else {
             moments(yd.as_ref())
@@ -195,7 +200,7 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
                 score(&u, &yq, &c.apply(yd.as_ref()), None),
             );
         }
-        if *name == "pca_self" {
+        if name.ends_with("_self") {
             let ad = to_angles(yd.as_ref());
             let (amu, asd) = moments(ad.as_ref());
             let avar: Vec<f64> = asd.iter().map(|s| s * s).collect();

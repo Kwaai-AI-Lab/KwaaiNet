@@ -1,0 +1,21 @@
+5183 docs x 768, 300 queries
+insert + HNSW build: 7.2 s
+exact            median      5586 µs   p95      6711 µs   recall@10 1.000
+hnsw ef=64       median       732 µs   p95      1021 µs   recall@10 0.967
+hnsw ef=256      median      1892 µs   p95      2510 µs   recall@10 0.979
+two-stage 16,200 median       226 µs   p95       306 µs   recall@10 0.839
+                 (fit + project 0.5 s)
+two-stage 32,200 median       272 µs   p95       484 µs   recall@10 0.942
+                 (fit + project 0.5 s)
+two-stage 64,100 median       199 µs   p95       224 µs   recall@10 0.965
+                 (fit + project 0.5 s)
+two-stage 64,200 median       278 µs   p95       328 µs   recall@10 0.991
+                 (fit + project 0.5 s)
+pole_pca 16,200  median       224 µs   p95       264 µs   recall@10 0.819
+                 (fit + project 0.6 s)
+pole_pca 32,200  median       250 µs   p95       292 µs   recall@10 0.942
+                 (fit + project 0.6 s)
+pole_pca 64,100  median       200 µs   p95       268 µs   recall@10 0.969
+                 (fit + project 0.7 s)
+pole_pca 64,200  median       309 µs   p95       369 µs   recall@10 0.992
+                 (fit + project 0.7 s)

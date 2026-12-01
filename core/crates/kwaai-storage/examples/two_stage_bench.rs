@@ -2,17 +2,18 @@
 //!
 //! ```text
 //! cargo run --release -p kwaai-storage --features two-stage --example two_stage_bench -- \
-//!     <docs.npy> <queries.npy> [k,L ...]
+//!     <docs.npy> <queries.npy> [k,L ...] [frame=pca|pole_pca|both]
 //! ```
 //!
 //! Loads documents and queries (`.npy`, rows = vectors; NaN rows skipped) into a
 //! `TenantIndex` and reports, per method, median and p95 query latency (µs,
 //! single thread) and recall@10 against exact search. Default settings:
-//! `32,200 64,100 64,200 64,500 128,100`.
+//! `32,200 64,100 64,200 64,500 128,100`; default frame `pca`.
 
 use std::time::Instant;
 
 use kwaai_attitude::npy::read_matrix;
+use kwaai_storage::two_stage::PrefixFrame;
 use kwaai_storage::TenantIndex;
 
 fn rows(path: &str) -> Vec<Vec<f32>> {
@@ -52,14 +53,28 @@ fn run(name: &str, qs: &[Vec<f32>], exact: &[Vec<i64>], f: impl Fn(&[f32]) -> Ve
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 3 {
-        eprintln!("usage: two_stage_bench <docs.npy> <queries.npy> [k,L ...]");
+        eprintln!(
+            "usage: two_stage_bench <docs.npy> <queries.npy> [k,L ...] [frame=pca|pole_pca|both]"
+        );
         std::process::exit(2);
     }
     let docs = rows(&a[1]);
     let mut qs = rows(&a[2]);
     qs.truncate(300);
-    let settings: Vec<(usize, usize)> = if a.len() > 3 {
-        a[3..]
+    let frames: Vec<PrefixFrame> = match a[3..]
+        .iter()
+        .find_map(|s| s.strip_prefix("frame="))
+        .unwrap_or("pca")
+    {
+        "both" => vec![PrefixFrame::Pca, PrefixFrame::PolePca],
+        f => vec![PrefixFrame::parse(f).unwrap_or_else(|| {
+            eprintln!("unknown frame {f}");
+            std::process::exit(2)
+        })],
+    };
+    let pairs: Vec<&String> = a[3..].iter().filter(|s| !s.starts_with("frame=")).collect();
+    let settings: Vec<(usize, usize)> = if !pairs.is_empty() {
+        pairs
             .iter()
             .filter_map(|s| {
                 let (k, l) = s.split_once(',')?;
@@ -89,13 +104,17 @@ fn main() {
             ix.search_hnsw_ef(q, 10, ef)
         });
     }
-    for (k, l) in settings {
-        let t = Instant::now();
-        ix.enable_two_stage(k, l);
-        let fit = t.elapsed().as_secs_f64();
-        run(&format!("two-stage {k},{l}"), &qs, &exact, |q| {
-            ix.search_two_stage(q, 10)
-        });
-        println!("{:<16} (fit + project {fit:.1} s)", "");
+    for &frame in &frames {
+        for &(k, l) in &settings {
+            let t = Instant::now();
+            ix.enable_two_stage_with(k, l, frame);
+            let fit = t.elapsed().as_secs_f64();
+            let name = match frame {
+                PrefixFrame::Pca => format!("two-stage {k},{l}"),
+                f => format!("{} {k},{l}", f.name()),
+            };
+            run(&name, &qs, &exact, |q| ix.search_two_stage(q, 10));
+            println!("{:<16} (fit + project {fit:.1} s)", "");
+        }
     }
 }

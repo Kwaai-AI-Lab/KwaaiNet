@@ -15,6 +15,12 @@
 //!   (`--fit-from`, same model; up to 10,000 evenly spaced documents from each)
 //!   and never sees the corpus being searched. `pca_self` is fitted on it.
 //!   `own` is the model's coordinate order; `random` a Haar rotation.
+//! * **Pole first.** `pole_pca_self` / `pole_pca_heldout` put the corpus mean
+//!   direction first and PCA of the remainder after it (`Frame::pole_pca`).
+//!   Per frame the unit also reports the share of each document's (uncentred)
+//!   squared length and of the corpus (centred) variance in the first `k`
+//!   coordinates, and how deep the prefix ranking must go to hold each query's
+//!   exact top 10 (`depth`).
 //!
 //! Inputs are the same cache files as `attitude-bench --suite beir`. The unit
 //! runs twice in-process and the two results must be byte-identical.
@@ -29,7 +35,8 @@ use kwaai_attitude::beir::{heldout_pool, load_unit, mask};
 use kwaai_attitude::Frame;
 use serde_json::{json, Value};
 
-const KS: [usize; 3] = [32, 64, 128];
+const KS: [usize; 4] = [16, 32, 64, 128];
+const ENERGY_KS: [usize; 5] = [8, 16, 32, 64, 128];
 const LS: [usize; 6] = [20, 50, 100, 200, 500, 1000];
 const FIT_PER_CORPUS: usize = 10_000;
 
@@ -103,6 +110,8 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
         ("pca_heldout", Frame::pca(pool.as_ref())),
         ("own", Frame::raw(n)),
         ("random", Frame::random(n, 0)),
+        ("pole_pca_self", Frame::pole_pca(d.as_ref())),
+        ("pole_pca_heldout", Frame::pole_pca(pool.as_ref())),
     ];
     drop(pool);
     for (name, f) in &frames {
@@ -123,11 +132,23 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
     let a64 = Mat::from_fn(k64, n, |i, j| frames[0].1.r[(i, j)]);
     let b64 = Mat::from_fn(k64, n, |i, j| frames[1].1.r[(i, j)]);
     let s = &a64 * b64.transpose();
-    let overlap64 = (0..k64)
-        .flat_map(|i| (0..k64).map(move |j| (i, j)))
-        .map(|(i, j)| s[(i, j)].powi(2))
+    let overlap = |s: &Mat<f64>| {
+        (0..k64)
+            .flat_map(|i| (0..k64).map(move |j| (i, j)))
+            .map(|(i, j)| s[(i, j)].powi(2))
+            .sum::<f64>()
+            / k64 as f64
+    };
+    let overlap64 = overlap(&s);
+    let pa64 = Mat::from_fn(k64, n, |i, j| frames[4].1.r[(i, j)]);
+    let pb64 = Mat::from_fn(k64, n, |i, j| frames[5].1.r[(i, j)]);
+    let pole_overlap64 = overlap(&(&pa64 * pb64.transpose()));
+    // total centred variance of the documents (trace of the covariance)
+    let dmean = kwaai_attitude::linalg::mean_row(d.as_ref());
+    let total_var = (0..nd)
+        .map(|i| (0..n).map(|j| (d[(i, j)] - dmean[j]).powi(2)).sum::<f64>())
         .sum::<f64>()
-        / k64 as f64;
+        / nd as f64;
 
     // exact search
     let full = mask(&q * d.transpose());
@@ -139,6 +160,8 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
     let lmax = *ls.last().unwrap_or(&10);
     let mut out_frames = serde_json::Map::new();
     let mut energy = serde_json::Map::new();
+    let mut energy_k = serde_json::Map::new();
+    let mut variance_k = serde_json::Map::new();
     let kmax = *ks.iter().max().unwrap();
     for (name, f) in &frames {
         let yq = lead(f, &q, kmax);
@@ -148,10 +171,30 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
             .sum::<f64>()
             / nd as f64;
         energy.insert((*name).into(), json!(e64));
+        let mut ek = serde_json::Map::new();
+        let mut vk = serde_json::Map::new();
+        for &k in ENERGY_KS.iter().filter(|&&k| k <= kmax) {
+            let e = (0..nd)
+                .map(|i| (0..k).map(|j| yd[(i, j)].powi(2)).sum::<f64>())
+                .sum::<f64>()
+                / nd as f64;
+            let v = (0..k)
+                .map(|j| {
+                    let mu = (0..nd).map(|i| yd[(i, j)]).sum::<f64>() / nd as f64;
+                    (0..nd).map(|i| (yd[(i, j)] - mu).powi(2)).sum::<f64>() / nd as f64
+                })
+                .sum::<f64>()
+                / total_var;
+            ek.insert(k.to_string(), json!(e));
+            vk.insert(k.to_string(), json!(v));
+        }
+        energy_k.insert((*name).into(), Value::Object(ek));
+        variance_k.insert((*name).into(), Value::Object(vk));
         let mut per_k = serde_json::Map::new();
         for &k in &ks {
             let ps = mask(prefix_scores(yq.as_ref(), yd.as_ref(), k));
             let sl = top_l(ps.as_ref(), lmax);
+            let depth = depth_stats(&ps, &exact);
             drop(ps);
             let prefix_ndcg = ndcg_ranked(&sl, &rels, 10);
             let mut per_l = serde_json::Map::new();
@@ -185,7 +228,7 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
             }
             per_k.insert(
                 k.to_string(),
-                json!({"prefix_only_ndcg@10": prefix_ndcg, "two_stage": per_l}),
+                json!({"prefix_only_ndcg@10": prefix_ndcg, "two_stage": per_l, "depth": depth}),
             );
         }
         out_frames.insert((*name).into(), Value::Object(per_k));
@@ -203,11 +246,57 @@ fn run_unit(a: &Args) -> Result<Value, Fail> {
         "fit_from": a.fit_from,
         "n_fit_heldout": n_fit,
         "pca_subspace_overlap64": overlap64,
+        "pole_pca_subspace_overlap64": pole_overlap64,
         "energy_in_first64": energy,
+        "energy_in_first_k": energy_k,
+        "variance_in_first_k": variance_k,
         "full_ndcg@10": full_ndcg,
         "frames": out_frames,
         "validation": {"checks": checks},
     }))
+}
+
+/// How deep a prefix ranking must go to hold the exact top 10.
+///
+/// For each query, the 1-based prefix rank of each exact top-10 document
+/// (ties: lower column first, as in `top_l`). Reports the per-query depth that
+/// holds all of them (median, p90, mean) and the depth that holds 95% / 99% of
+/// all (query, document) pairs.
+fn depth_stats(ps: &Mat<f64>, exact: &[Vec<usize>]) -> Value {
+    let mut per_query: Vec<f64> = vec![];
+    let mut pairs: Vec<f64> = vec![];
+    for (i, ex) in exact.iter().enumerate() {
+        let mut worst = 0usize;
+        for &e in ex {
+            let se = ps[(i, e)];
+            let rank = 1 + (0..ps.ncols())
+                .filter(|&j| {
+                    let c = ps[(i, j)].total_cmp(&se);
+                    c.is_gt() || (c.is_eq() && j < e)
+                })
+                .count();
+            worst = worst.max(rank);
+            pairs.push(rank as f64);
+        }
+        if !ex.is_empty() {
+            per_query.push(worst as f64);
+        }
+    }
+    let q = |v: &mut Vec<f64>, p: f64| -> f64 {
+        if v.is_empty() {
+            return f64::NAN;
+        }
+        v.sort_by(f64::total_cmp);
+        v[((v.len() as f64 * p).ceil() as usize).clamp(1, v.len()) - 1]
+    };
+    let mean = per_query.iter().sum::<f64>() / per_query.len().max(1) as f64;
+    json!({
+        "all10_median": q(&mut per_query, 0.5),
+        "all10_p90": q(&mut per_query, 0.9),
+        "all10_mean": mean,
+        "pairs95": q(&mut pairs, 0.95),
+        "pairs99": q(&mut pairs, 0.99),
+    })
 }
 
 fn main() -> ExitCode {

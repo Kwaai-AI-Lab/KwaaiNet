@@ -114,14 +114,40 @@ impl Frame {
     /// [`Frame::pca`] of `f32` rows, as a vector store holds them; each row is
     /// unit-normalised first (zero rows are skipped).
     pub fn pca_from_rows(rows: &[&[f32]]) -> Frame {
-        let n = rows.first().map_or(0, |r| r.len());
-        let live: Vec<&[f32]> = rows
-            .iter()
-            .copied()
-            .filter(|r| r.len() == n && r.iter().any(|&x| x != 0.0))
-            .collect();
-        let x = Mat::from_fn(live.len(), n, |i, j| live[i][j] as f64);
-        Frame::pca(normalize_rows(x.as_ref()).as_ref())
+        Frame::pca(unit_rows_f64(rows).as_ref())
+    }
+
+    /// [`Frame::pole_pca`] of `f32` rows, as a vector store holds them; each row
+    /// is unit-normalised first (zero rows are skipped).
+    ///
+    /// Embeddings sit in a narrow cone, so the corpus mean direction has little
+    /// *variance* and plain PCA spreads it over late axes; the leading `k`
+    /// coordinates of a PCA frame then keep only part of each (uncentred)
+    /// vector's length. Putting the pole first keeps it in every prefix.
+    pub fn pole_pca_from_rows(rows: &[&[f32]]) -> Frame {
+        Frame::pole_pca(unit_rows_f64(rows).as_ref())
+    }
+
+    /// Mean share of each row's squared length kept by the first `k` axes
+    /// (rows are not centred; for unit rows this is the prefix energy).
+    pub fn prefix_energy(&self, x: MatRef<'_, f64>, k: usize) -> f64 {
+        let k = k.min(self.r.nrows());
+        let lead = Mat::from_fn(k, self.r.ncols(), |i, j| self.r[(i, j)]);
+        let y = x * lead.transpose();
+        let mut tot = 0.0;
+        let mut live = 0usize;
+        for i in 0..x.nrows() {
+            let full: f64 = (0..x.ncols()).map(|j| x[(i, j)].powi(2)).sum();
+            if full > 0.0 {
+                tot += (0..k).map(|j| y[(i, j)].powi(2)).sum::<f64>() / full;
+                live += 1;
+            }
+        }
+        if live == 0 {
+            0.0
+        } else {
+            tot / live as f64
+        }
     }
 
     /// The leading `k` axes as a row-major `k x n` `f32` matrix.
@@ -268,4 +294,16 @@ pub fn concept_direction(pos: MatRef<'_, f64>, neg: MatRef<'_, f64>) -> Vec<f64>
     let d: Vec<f64> = mp.iter().zip(&mn).map(|(a, b)| a - b).collect();
     let dn = norm(&d);
     d.iter().map(|v| v / dn).collect()
+}
+
+/// Live (right length, non-zero) `f32` rows as unit `f64` rows.
+fn unit_rows_f64(rows: &[&[f32]]) -> Mat<f64> {
+    let n = rows.first().map_or(0, |r| r.len());
+    let live: Vec<&[f32]> = rows
+        .iter()
+        .copied()
+        .filter(|r| r.len() == n && r.iter().any(|&x| x != 0.0))
+        .collect();
+    let x = Mat::from_fn(live.len(), n, |i, j| live[i][j] as f64);
+    normalize_rows(x.as_ref())
 }
