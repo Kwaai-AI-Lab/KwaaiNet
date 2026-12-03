@@ -91,11 +91,43 @@ impl QueryCache {
     /// Look up by embedding similarity. Returns a hit entry if cosine ≥ threshold
     /// and timestamp is within TTL; increments hit_count and persists.
     pub fn get(&mut self, embedding: &[f32]) -> Option<CacheEntry> {
+        self.get_valid_or_prune(embedding, |_| true)
+    }
+
+    /// Look up by embedding similarity, skipping and removing any matching entry
+    /// that fails `is_valid` before recording a hit.
+    ///
+    /// Performs a single O(N·D) pass over the cache, deleting any matching
+    /// invalid entries without incrementing `hit_count`, then records a hit on
+    /// the highest-similarity valid neighbor. Stops immediately if deletion fails
+    /// so memory and SQLite remain consistent.
+    pub fn get_valid_or_prune<F>(
+        &mut self,
+        embedding: &[f32],
+        mut is_valid: F,
+    ) -> Option<CacheEntry>
+    where
+        F: FnMut(&CacheEntry) -> bool,
+    {
         let now = unix_now();
         let threshold = self.similarity_threshold;
         let ttl = self.ttl_secs;
 
-        let best_id = best_match(&self.entries, embedding, threshold, ttl, now)?;
+        let (best_valid_id, invalid_ids) =
+            scan_matches(&self.entries, embedding, threshold, ttl, now, &mut is_valid);
+
+        for id in invalid_ids {
+            if let Err(err) = self.remove(id) {
+                tracing::warn!(
+                    id,
+                    error = %err,
+                    "failed to prune invalid query cache entry"
+                );
+                return None;
+            }
+        }
+
+        let best_id = best_valid_id?;
         let entry = self.entries.get_mut(&best_id)?;
         entry.hit_count += 1;
         let cloned = entry.clone();
@@ -198,35 +230,44 @@ impl QueryCache {
         Ok(())
     }
 
+    /// Remove a single entry from both SQLite and in-memory state.
+    ///
+    /// Deletes from SQLite first so a database error leaves in-memory state
+    /// consistent with persistent storage.
     fn remove(&mut self, id: i64) -> Result<()> {
-        self.entries.remove(&id);
         let key = id.to_le_bytes();
         self.conn
             .execute("DELETE FROM entries WHERE key = ?1", params![key.as_ref()])?;
+        self.entries.remove(&id);
         Ok(())
     }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn best_match(
+fn scan_matches<F>(
     entries: &HashMap<i64, CacheEntry>,
     embedding: &[f32],
     threshold: f64,
     ttl: u64,
     now: i64,
-) -> Option<i64> {
+    is_valid: &mut F,
+) -> (Option<i64>, Vec<i64>)
+where
+    F: FnMut(&CacheEntry) -> bool,
+{
     let qnorm: f64 = embedding
         .iter()
         .map(|&x| (x as f64).powi(2))
         .sum::<f64>()
         .sqrt();
     if qnorm == 0.0 {
-        return None;
+        return (None, Vec::new());
     }
 
-    let mut best_id = None;
+    let mut best_valid_id = None;
     let mut best_sim = threshold - 1e-9;
+    let mut invalid_ids = Vec::new();
 
     for entry in entries.values() {
         if now - entry.timestamp > ttl as i64 {
@@ -250,12 +291,18 @@ fn best_match(
             continue;
         }
         let sim = (dot / (qnorm * dnorm)).clamp(-1.0, 1.0);
-        if sim > best_sim {
-            best_sim = sim;
-            best_id = Some(entry.id);
+        if sim > threshold - 1e-9 {
+            if is_valid(entry) {
+                if sim > best_sim {
+                    best_sim = sim;
+                    best_valid_id = Some(entry.id);
+                }
+            } else {
+                invalid_ids.push(entry.id);
+            }
         }
     }
-    best_id
+    (best_valid_id, invalid_ids)
 }
 
 fn cache_id(query: &str) -> i64 {
