@@ -213,6 +213,8 @@ Run in order. Each experiment is cheap relative to the next and gates it.
   - **Secondary:** the six public KwaaiNet KBs (Astrophysics, Climate, DeepSea,
     Legal, Manhattan, NIST), 20 questions each in `eval_questions_v2.json`. That
     is 120 questions: enough for a smoke test, too few for claims.
+    These files are not on `main` yet. Commit them before E0 so the study can be
+    reproduced from the repo.
 - **Profiles:** centroid; top-r PCA directions; 384-bit graded code (RQ7).
 - **Measure:**
   - routing recall@1 and @3 at prefix lengths k ∈ {16, 32, 64, 128, full}
