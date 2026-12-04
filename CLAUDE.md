@@ -226,6 +226,11 @@ Full playbook: [docs/PORTABILITY.md](docs/PORTABILITY.md). Tooling:
 
 Per-crate shortcuts also exist: `core/crates/{crate}/CLAUDE.md` points back to the project.
 
+**Outside this repository:** the website and marketing automations live in
+[`Kwaai-AI-Lab/kwaai-brand`](https://github.com/Kwaai-AI-Lab/kwaai-brand)
+(private; local workspace `~/Source/kwaai-brand`, with its own CLAUDE.md). Work
+on the site or campaigns goes there, not under `projects/`.
+
 ---
 
 ## Readable renderings of docs
