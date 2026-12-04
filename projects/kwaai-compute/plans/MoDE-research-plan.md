@@ -1,4 +1,6 @@
-# Progressive Inference over a P2P Fabric — Research Plan
+# MoDE: Mixture of Decentralized Experts — Research Plan
+
+*Progressive, coarse-to-fine routing over the KwaaiNet P2P fabric.*
 
 **Status:** draft research plan, 2026-12-04. Not a development plan: this document
 says what we want to learn and how we will know. A development plan follows only
@@ -15,8 +17,8 @@ Instead of routing each request once to the right expert, route it
 request's embedding, get a cheap first answer from a nearby expert, and spend
 slower, more distant compute only on whatever that first answer leaves
 uncertain. The answer gets better over time, and each step costs more than the
-last. This is a loosely coupled mixture of experts built for a peer-to-peer
-network, where peers are heterogeneous, come and go, are reached over links of
+last. We call this **MoDE (Mixture of Decentralized Experts)**: a loosely coupled
+mixture of experts built for a peer-to-peer network, where peers are heterogeneous, come and go, are reached over links of
 very different latency, and are not equally trusted.
 
 It carries the coarse-to-fine result of the PX "Semantic Attitude" work
@@ -91,6 +93,14 @@ These citations are not yet checked; verify each before anything is circulated.
   NeurIPS 2022), plus the prefix-bound and probabilistic search work cited in
   the PX paper §2.
 
+**On the name:** the acronym MoDE is already used in the MoE literature, for
+Mixture-of-Distilled-Experts (AAAI-24), Modular Domain Experts (2024) and
+Mixture-of-Denoising Experts (2024). Write it out in full at first use in any
+public text. Modular Domain Experts is the one to distinguish ourselves from,
+because it also uses per-domain experts. From its abstract, it adapts one model
+with modular domain experts that live in one place, so nothing is decentralized
+and routing is not progressive. Read the paper and confirm this before relying on it.
+
 **What is new here, if it works:** one progressive framework in which three
 things grow together, each step reaching further:
 1. how precise the routing signal is (prefix length)
@@ -102,7 +112,7 @@ varies location only, and routes at full precision once. The hypothesis is that
 on a P2P network these three costs are correlated, so they can be aligned:
 coarse means cheap, and cheap means near.
 
-## 3 The progressive routing model
+## 3 The MoDE routing model
 
 ```
  request ──► embed (local) ──► 64-d prefix in shared frame F
@@ -240,7 +250,7 @@ Run in order. Each experiment is cheap relative to the next and gates it.
 - **Gate G1:** H3 holds for at least one signal costing less than 20% of a
   Stage 2 call.
 
-### E2 — Progressive routing on the fabric
+### E2 — MoDE on the fabric
 
 - **Machines:** Mac mini (client plus Stage 1), metro-win and metro-linux
   (Stage 2 experts, and the sharded 24B chain as the strongest expert).
@@ -312,9 +322,9 @@ Log per-question results for every run, not just aggregates.
 
 - E0 results as a short report beside this plan, with the PX pipeline commit
   recorded for reproducibility.
-- After G2: a development plan (`ProgressiveInference-dev-plan.md`) covering the
+- After G2: a development plan (`MoDE-dev-plan.md`) covering the
   expert-profile DHT record, the frame as a versioned protocol parameter, the
-  progressive client, and the eval harness.
+  MoDE client, and the eval harness.
 - If E0–E3 hold: a paper. It extends Semantic Attitude from retrieval to
   routing, with the trust results (RQ6) as the part no one else can run.
 
