@@ -40,19 +40,28 @@ encoders, deterministic Rust implementation:
 | A pole-first frame | puts more of each vector's length in the prefix but **cannot change a ranking** | Measure ranking changes, not energy captured |
 | NLI re-check of the top 10 (polarity) | opposite-pole share of hits **12.5% → 0.1%**, ~0.4 s per query on CPU | A slow verification stage can remove a class of error that the fast stage cannot see |
 
-From the earlier PX HNN work (`polar_nn/PHASE_5_PROGRESSIVE_RUNNER.md`,
-`WHY_NOT_FASTER.md`): progressive angular precision with confidence-gated
-refinement (4 → 8 → 16 bits, stopping when softmax confidence exceeds a
-threshold) worked in principle, but in practice it was **slower**: about 1.25×,
-because of angle-to-Cartesian conversion overhead. **Lesson:** count wall-clock
-time and every overhead of the coarse stage, not just FLOPs saved.
+From the earlier PX HNN work:
+
+- **Progressive angular precision** (`polar_nn/PHASE_5_PROGRESSIVE_RUNNER.md`)
+  refines with confidence gating: 4 → 8 → 16 bits, stopping once softmax
+  confidence exceeds a threshold. It worked, but its savings shrank in practice.
+  The estimate was **2.19×**; the measured time saved was **~11%**, at a 0.5%
+  accuracy cost. The doc puts the speedup at "modest (~10–20%)", because
+  quantization did not map onto hardware savings.
+- **The HNN layers themselves** (`WHY_NOT_FASTER.md`, at the PX repo root) ran
+  **1.25× slower** than plain Cartesian layers, because every forward pass pays
+  angle-to-Cartesian conversion overhead.
+
+**Lesson:** the gap between estimated and measured speedup is the risk.
+Count wall-clock time and every overhead of the coarse stage, not FLOPs saved.
 
 ### 2.2 KwaaiNet findings this plan builds on
 
 - Sharded inference across the Mac mini, metro-win and metro-linux works.
   Mistral Small 24B runs at 4.6 tok/s after #304 (last-node sampling).
-  Measured round trips between machines are 23–28 ms.
-  Each hop on that chain costs 40–117 ms per token.
+  Measured round trips are about 23 ms to metro-linux (#304) and about 28 ms to
+  metro-win (the pre-#304 baseline). After #304, the hops cost 41 ms (Mac),
+  106–109 ms (metro-win) and 60–61 ms (metro-linux) per token.
 - Per-token, per-layer expert dispatch across the WAN would cost roughly
   (layers × RTT) per token. That rules out serving a datacentre-style MoE
   (for example Qwen4-35B-A3B) by placing its experts on remote peers. This plan
@@ -173,7 +182,7 @@ expert gets A1 plus the question).
   at least 3× better than always sending to the strongest expert. Final
   quality is within 2 points of always-strongest, and average cost is lower.
 - *Falsified if* coarse-stage overhead (embedding, DHT lookup, the extra
-  round trip) eats the gain. This is the PX HNN failure mode, so measure it in
+  round trip) eats the gain. This is the PX failure mode (2.19× estimated, ~11% measured), so measure it in
   wall-clock time.
 
 **RQ6 — Robustness to churn and to bad experts.**
@@ -270,7 +279,7 @@ Log per-question results for every run, not just aggregates.
 
 ## 7 Risks and known negative results to respect
 
-- **Overhead eats the gain (PX HNN).** The coarse stage adds an embedding, a DHT
+- **Overhead eats the gain (PX progressive runner, HNN layers).** The coarse stage adds an embedding, a DHT
   lookup and possibly a dial. Measure them; do not assume they are free.
 - **Bounds are loose (PX §5.3).** Do not expect exact pruning of the expert
   shortlist to give more than about 2×.
