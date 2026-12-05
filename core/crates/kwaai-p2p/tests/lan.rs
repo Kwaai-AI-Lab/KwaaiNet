@@ -266,6 +266,14 @@ async fn a_claimed_private_address_outside_our_subnets_is_never_a_candidate() {
 #[tokio::test]
 #[ignore = "needs a multicast LAN; run by hand on each OS"]
 async fn mdns_connects_two_nodes_on_one_lan_directly() {
+    // A failure here is ambiguous without the dial log; RUST_LOG overrides.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "kwaai_p2p=debug".into()),
+        )
+        .with_test_writer()
+        .try_init();
     let mdns = || NetworkConfig {
         enable_mdns: true,
         ..listening_on(&["/ip4/0.0.0.0/tcp/0"])
