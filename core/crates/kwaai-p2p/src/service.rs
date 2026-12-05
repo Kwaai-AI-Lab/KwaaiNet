@@ -705,7 +705,7 @@ impl NetworkService {
 
         // Retries relays whose backoff has expired. Short, because it is the
         // only thing that recovers a node whose every candidate was in backoff
-        // the last time it tried.
+        // the last time it tried. Also retries LAN dials to mDNS-found peers.
         let mut relay_tick = tokio::time::interval(RELAY_TICK_INTERVAL);
         relay_tick.tick().await;
 
@@ -743,6 +743,7 @@ impl NetworkService {
                 _ = relay_tick.tick() => {
                     let actions = self.relays.on_tick(Instant::now());
                     self.apply_relay_actions(actions);
+                    self.retry_lan_dials(Instant::now());
                 }
             }
         }
@@ -2777,15 +2778,28 @@ impl NetworkService {
                     }
                 }
                 for (peer, addrs) in by_peer {
-                    if self.lan_peers.insert(peer, addrs) > 0 {
+                    if self.lan_peers.insert_on_link(peer, addrs) > 0 {
                         self.dial_lan(peer);
                     }
                 }
             }
             mdns::Event::Expired(gone) => {
                 for (peer, addr) in gone {
-                    self.lan_peers.forget(&peer, &[strip_p2p(&addr)]);
+                    self.lan_peers.expire(&peer, &[strip_p2p(&addr)]);
                 }
+            }
+        }
+    }
+
+    /// Re-dial mDNS-found peers that still have no direct connection, each on
+    /// its own backoff: mDNS reports a peer once, so a first dial that failed
+    /// would otherwise leave it on a relay, or unconnected, for good.
+    fn retry_lan_dials(&mut self, now: Instant) {
+        for peer in self.lan_peers.due(now) {
+            if self.has_direct_connection(&peer) {
+                self.lan_peers.reset_backoff(&peer);
+            } else {
+                self.dial_lan(peer);
             }
         }
     }
@@ -2802,13 +2816,24 @@ impl NetworkService {
             .iter()
             .map(|a| a.clone().with(libp2p::multiaddr::Protocol::P2p(peer)))
             .collect();
+        if addrs.is_empty() {
+            return;
+        }
         // `NotDialing`, not `Disconnected`: a relayed connection is what this replaces.
+        // A fresh port: mDNS tells both ends at once, and two dials sharing the
+        // listen port form one TCP simultaneous open whose noise handshake fails.
         let opts = DialOpts::peer_id(peer)
             .addresses(addrs)
             .condition(PeerCondition::NotDialing)
+            .allocate_new_port()
             .build();
         match self.swarm.dial(opts) {
-            Ok(()) => debug!(%peer, "dialing a peer on our LAN directly"),
+            // Backoff only for a dial that started: mDNS reports each address
+            // in its own event, and the refused repeats must not stretch it.
+            Ok(()) => {
+                self.lan_peers.dialed(peer, Instant::now());
+                debug!(%peer, "dialing a peer on our LAN directly");
+            }
             Err(e) => trace!(%peer, error = %e, "LAN dial not started"),
         }
     }

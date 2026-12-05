@@ -17,7 +17,7 @@ use libp2p::swarm::{
 };
 use libp2p::{mdns, multiaddr::Protocol, Multiaddr, PeerId};
 
-use crate::addresses::{is_circuit, AddrPolicy};
+use crate::addresses::{is_circuit, strip_p2p, AddrPolicy};
 use crate::learned_addrs::LearnedAddrs;
 
 /// How long an interface scan is trusted before the next use re-reads it.
@@ -25,6 +25,12 @@ pub const RESCAN_AFTER: Duration = Duration::from_secs(60);
 
 /// Peers remembered as not speaking our kad protocol, so mDNS stops re-dialing them.
 pub const MAX_REFUSED: usize = 256;
+
+/// First wait before an mDNS-found peer is dialed again, doubling per attempt.
+pub const LAN_RETRY_MIN: Duration = Duration::from_secs(10);
+
+/// Ceiling on the wait between LAN dials to one mDNS-found peer.
+pub const LAN_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// Why we believe a peer shares our router: where a direct connection we
 /// dialed, and the noise handshake authenticated, actually landed.
@@ -228,9 +234,17 @@ pub fn admit(
 
 /// LAN dial candidates per peer: what [`admit`] let through, and nothing else.
 /// Never read by kad, the learned-address store, or any announce path.
+///
+/// mDNS reports an address once and never again while the peer keeps
+/// answering, so the addresses it is currently advertising survive a failed
+/// dial (only `Expired` drops them), and [`Self::due`] schedules the retries.
 #[derive(Debug)]
 pub struct LanPeers {
     addrs: LearnedAddrs,
+    /// The subset of `addrs` that mDNS is advertising right now.
+    on_link: LearnedAddrs,
+    /// When each on-link peer may next be dialed, and the delay after that.
+    retry: HashMap<PeerId, (Instant, Duration)>,
     refused: HashSet<PeerId>,
     refused_order: VecDeque<PeerId>,
 }
@@ -239,6 +253,8 @@ impl LanPeers {
     pub fn new(local: PeerId) -> Self {
         Self {
             addrs: LearnedAddrs::new(local),
+            on_link: LearnedAddrs::new(local),
+            retry: HashMap::new(),
             refused: HashSet::new(),
             refused_order: VecDeque::new(),
         }
@@ -252,17 +268,70 @@ impl LanPeers {
         self.addrs.insert(peer, addrs)
     }
 
+    /// Keep `addrs` for `peer` as mDNS reported them: like [`Self::insert`],
+    /// but held until mDNS expires them, whatever a dial to them does.
+    pub fn insert_on_link(&mut self, peer: PeerId, addrs: Vec<Multiaddr>) -> usize {
+        if self.refused.contains(&peer) {
+            return 0;
+        }
+        self.on_link.insert(peer, addrs.iter().cloned());
+        self.addrs.insert(peer, addrs)
+    }
+
     pub fn get(&self, peer: &PeerId) -> &[Multiaddr] {
         self.addrs.get(peer)
     }
 
+    /// Drop `failed` addresses of `peer`, except those mDNS still advertises:
+    /// it will not report them again, so dropping one would end LAN dials to it.
     pub fn forget(&mut self, peer: &PeerId, failed: &[Multiaddr]) -> usize {
-        self.addrs.forget(peer, failed)
+        let advertised = self.on_link.get(peer);
+        let stale: Vec<Multiaddr> = failed
+            .iter()
+            .filter(|f| !advertised.iter().any(|a| strip_p2p(a) == strip_p2p(f)))
+            .cloned()
+            .collect();
+        self.addrs.forget(peer, &stale)
+    }
+
+    /// mDNS stopped seeing `peer` at `gone`.
+    pub fn expire(&mut self, peer: &PeerId, gone: &[Multiaddr]) {
+        self.on_link.forget(peer, gone);
+        self.addrs.forget(peer, gone);
+        if self.on_link.get(peer).is_empty() {
+            self.retry.remove(peer);
+        }
+    }
+
+    /// On-link peers whose next LAN dial is due at `now`.
+    pub fn due(&self, now: Instant) -> Vec<PeerId> {
+        self.on_link
+            .peers()
+            .filter(|p| self.retry.get(p).is_none_or(|(next, _)| *next <= now))
+            .copied()
+            .collect()
+    }
+
+    /// A LAN dial to `peer` started at `now`: the next waits out the backoff,
+    /// which doubles up to [`LAN_RETRY_MAX`].
+    pub fn dialed(&mut self, peer: PeerId, now: Instant) {
+        let delay = self
+            .retry
+            .get(&peer)
+            .map_or(LAN_RETRY_MIN, |(_, d)| (*d * 2).min(LAN_RETRY_MAX));
+        self.retry.insert(peer, (now + delay, delay));
+    }
+
+    /// `peer` is directly connected: should it drop, retry promptly again.
+    pub fn reset_backoff(&mut self, peer: &PeerId) {
+        self.retry.remove(peer);
     }
 
     /// Drop `peer` and stop keeping addresses for it: it does not speak our kad.
     pub fn refuse(&mut self, peer: PeerId) {
         self.addrs.remove(&peer);
+        self.on_link.remove(&peer);
+        self.retry.remove(&peer);
         if self.refused.insert(peer) {
             self.refused_order.push_back(peer);
             if self.refused_order.len() > MAX_REFUSED {
@@ -608,6 +677,81 @@ mod tests {
         assert!(lan.get(&peer).is_empty());
         assert_eq!(lan.insert(peer, [ma("/ip4/192.168.1.31/tcp/8080")]), 0);
         assert!(lan.is_refused(&peer));
+    }
+
+    /// mDNS reports an address once: a dial failure must not drop it, or no
+    /// LAN dial would ever be tried again while the peer is still on the link.
+    #[test]
+    fn a_failed_dial_keeps_what_mdns_still_advertises() {
+        let mut lan = LanPeers::new(PeerId::random());
+        let peer = PeerId::random();
+        let on_link = ma("/ip4/192.168.1.31/tcp/8080");
+        let from_identify = ma("/ip4/192.168.1.31/tcp/9090");
+        lan.insert_on_link(peer, vec![on_link.clone()]);
+        lan.insert(peer, [from_identify.clone()]);
+
+        let failed = [
+            on_link.clone().with(Protocol::P2p(peer)),
+            from_identify.with(Protocol::P2p(peer)),
+        ];
+        assert_eq!(lan.forget(&peer, &failed), 1, "only the identify address");
+        assert_eq!(lan.get(&peer), std::slice::from_ref(&on_link));
+
+        lan.expire(&peer, std::slice::from_ref(&on_link));
+        assert!(lan.get(&peer).is_empty(), "mDNS expiry does drop it");
+        assert!(lan.due(Instant::now()).is_empty());
+    }
+
+    /// The service retries every due peer on its tick; this is the schedule.
+    #[test]
+    fn a_failed_lan_dial_is_retried_with_backoff() {
+        let mut lan = LanPeers::new(PeerId::random());
+        let peer = PeerId::random();
+        let t0 = Instant::now();
+        lan.insert_on_link(peer, vec![ma("/ip4/192.168.1.31/tcp/8080")]);
+        assert_eq!(lan.due(t0), vec![peer], "never dialed: due at once");
+
+        lan.dialed(peer, t0);
+        lan.forget(&peer, &[ma("/ip4/192.168.1.31/tcp/8080")]);
+        assert!(lan.due(t0).is_empty(), "inside the first backoff");
+        let t1 = t0 + LAN_RETRY_MIN;
+        assert_eq!(lan.due(t1), vec![peer], "due again after the first backoff");
+        assert!(!lan.get(&peer).is_empty(), "with an address to dial");
+
+        lan.dialed(peer, t1);
+        assert!(
+            lan.due(t1 + LAN_RETRY_MIN).is_empty(),
+            "the backoff doubled"
+        );
+        assert_eq!(lan.due(t1 + LAN_RETRY_MIN * 2), vec![peer]);
+
+        let mut t = t1;
+        for _ in 0..16 {
+            lan.dialed(peer, t);
+            t += LAN_RETRY_MAX;
+        }
+        assert_eq!(lan.due(t), vec![peer], "capped at LAN_RETRY_MAX");
+
+        lan.reset_backoff(&peer);
+        assert_eq!(lan.due(t0), vec![peer], "a direct connection resets it");
+    }
+
+    /// Only mDNS-found peers are retried: identify's addresses are dialed on
+    /// demand by `dial_candidates`, and a refused peer is not dialed at all.
+    #[test]
+    fn only_on_link_unrefused_peers_are_retried() {
+        let mut lan = LanPeers::new(PeerId::random());
+        let (found, told, refused) = (PeerId::random(), PeerId::random(), PeerId::random());
+        lan.insert_on_link(found, vec![ma("/ip4/192.168.1.31/tcp/8080")]);
+        lan.insert(told, [ma("/ip4/192.168.1.32/tcp/8080")]);
+        lan.insert_on_link(refused, vec![ma("/ip4/192.168.1.33/tcp/8080")]);
+        lan.refuse(refused);
+        assert_eq!(lan.due(Instant::now()), vec![found]);
+        assert_eq!(
+            lan.insert_on_link(refused, vec![ma("/ip4/192.168.1.33/tcp/8080")]),
+            0
+        );
+        assert_eq!(lan.due(Instant::now()), vec![found]);
     }
 
     #[test]

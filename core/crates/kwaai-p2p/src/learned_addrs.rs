@@ -166,6 +166,11 @@ impl LearnedAddrs {
         existed
     }
 
+    /// The peers the map holds addresses for.
+    pub fn peers(&self) -> impl Iterator<Item = &PeerId> {
+        self.peers.keys()
+    }
+
     /// How many peers the map currently holds.
     pub fn len(&self) -> usize {
         self.peers.len()
