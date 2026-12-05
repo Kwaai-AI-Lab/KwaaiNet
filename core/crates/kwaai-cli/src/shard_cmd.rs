@@ -918,12 +918,15 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
             ShardServeExit::Rebalance
         }
         _ = client.persistent_closed() => {
+            crate::served_tokens::flush();
             let _ = std::fs::remove_file(local_server_port_file());
             let _ = std::fs::remove_file(crate::daemon::ShardManager::ready_file());
             return Err(handlers_lost());
         }
     };
 
+    // Write out tokens counted since the last periodic flush.
+    crate::served_tokens::flush();
     let _ = std::fs::remove_file(local_server_port_file());
     let _ = std::fs::remove_file(crate::daemon::ShardManager::ready_file());
     println!();

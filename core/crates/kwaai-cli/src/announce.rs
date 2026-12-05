@@ -219,6 +219,14 @@ pub struct DHTServerInfo {
     /// three are plain overwrites, which is what a record validator in the DHT
     /// store would answer; none of them need a forged signature.
     pub signed_addrs: Vec<u8>,
+
+    /// Lifetime tokens this node has generated for others, from
+    /// [`crate::served_tokens::total`]. Encoded as `tokens_served` only when
+    /// above zero; legacy clients ignore the unknown key. Self-reported, like
+    /// `throughput`: a reader must treat it as a claim (the DHT validates no
+    /// record), and should keep each peer's last value, since a node that
+    /// leaves stops announcing it.
+    pub tokens_served: u64,
 }
 
 impl DHTServerInfo {
@@ -254,6 +262,7 @@ impl DHTServerInfo {
             // set changes as reservations rotate, and a value captured at
             // startup would be wrong by the first re-announce.
             signed_addrs: Vec::new(),
+            tokens_served: crate::served_tokens::total(),
         }
     }
 
@@ -319,6 +328,14 @@ impl DHTServerInfo {
 
         if self.shard_loading {
             fields.push((rmpv::Value::from("shard_loading"), rmpv::Value::from(true)));
+        }
+
+        // Lifetime tokens generated for others; omitted until there are any.
+        if self.tokens_served > 0 {
+            fields.push((
+                rmpv::Value::from("tokens_served"),
+                rmpv::Value::from(self.tokens_served),
+            ));
         }
 
         // Dial addresses, omitted entirely when empty so a node with nothing
@@ -392,6 +409,12 @@ pub struct ServerInfoFields {
     /// Empty for a peer that published none, and for one whose record did not
     /// verify.
     pub dial_addrs: Vec<Multiaddr>,
+    /// Lifetime tokens generated for others; 0 when the key is absent (a peer
+    /// that has served none, or one built before the field existed). Decoded
+    /// beside the encoder so the two stay one format; nothing in this binary
+    /// reads it yet (map.kwaai.ai is the consumer).
+    #[allow(dead_code)]
+    pub tokens_served: u64,
 }
 
 pub fn decode_server_info_ext(bytes: &[u8]) -> Option<ServerInfoFields> {
@@ -447,6 +470,12 @@ pub fn decode_server_info_ext(bytes: &[u8]) -> Option<ServerInfoFields> {
         .map(|(envelope, claimed)| kwaai_p2p::peer_record::verified_addrs(envelope, claimed))
         .unwrap_or_default();
 
+    let tokens_served = map
+        .iter()
+        .find(|(ky, _)| ky.as_str() == Some("tokens_served"))
+        .and_then(|(_, v)| v.as_u64())
+        .unwrap_or(0);
+
     Some(ServerInfoFields {
         state,
         start_block,
@@ -457,6 +486,7 @@ pub fn decode_server_info_ext(bytes: &[u8]) -> Option<ServerInfoFields> {
         throughput,
         lease_v1,
         dial_addrs,
+        tokens_served,
     })
 }
 
@@ -841,6 +871,9 @@ fn tombstone_blocks(
         // A tombstone says "stop using me"; where to reach the node is
         // exactly the thing it is withdrawing.
         signed_addrs: Vec::new(),
+        // The work already done is not withdrawn: the last record a reader
+        // sees from a departing node carries its final total.
+        tokens_served: server_info.tokens_served,
     };
 
     let info_bytes = offline_info.to_msgpack()?;
@@ -1222,6 +1255,7 @@ mod tests {
             lease_v1: true,
             shard_loading: false,
             signed_addrs: vec![],
+            tokens_served: 0,
         }
     }
 
@@ -1465,6 +1499,43 @@ mod tests {
         let bytes = server_info(None).to_msgpack().expect("encodes");
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains("addrs"));
+    }
+
+    #[test]
+    fn tokens_served_round_trips_and_is_omitted_until_there_are_any() {
+        let none = server_info(None).to_msgpack().expect("encodes");
+        assert!(!String::from_utf8_lossy(&none).contains("tokens_served"));
+        assert_eq!(
+            decode_server_info_ext(&none)
+                .expect("decodes")
+                .tokens_served,
+            0
+        );
+
+        let mut info = server_info(None);
+        info.tokens_served = 5_000_000_000; // past u32, as a busy node's lifetime total will be
+        let bytes = info.to_msgpack().expect("encodes");
+        assert_eq!(
+            decode_server_info_ext(&bytes)
+                .expect("decodes")
+                .tokens_served,
+            5_000_000_000
+        );
+    }
+
+    /// A departing node's last record still carries what it served, so a reader
+    /// keeping per-peer totals does not lose the work when the node leaves.
+    #[test]
+    fn a_tombstone_keeps_the_final_tokens_served() {
+        let p = peer();
+        let mut info = server_info(None);
+        info.tokens_served = 42;
+        let req = tombstone_blocks(&ctx(p), &info, 0..3)
+            .expect("builds")
+            .expect("has blocks to withdraw");
+        let fields = decode_server_info_ext(&req.values[0]).expect("decodes");
+        assert_eq!(fields.state, -1);
+        assert_eq!(fields.tokens_served, 42);
     }
 
     #[test]

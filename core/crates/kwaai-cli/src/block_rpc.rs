@@ -523,6 +523,10 @@ pub async fn run_inference_request(
     let is_first = shard.is_first();
     let is_last = shard.is_last();
     let (start_blk, end_blk) = shard.blocks();
+    #[cfg(feature = "synthetic")]
+    let synthetic = matches!(&*shard, LoadedShard::Synthetic(_));
+    #[cfg(not(feature = "synthetic"))]
+    let synthetic = false;
 
     debug!(
         session = session_id,
@@ -612,6 +616,10 @@ pub async fn run_inference_request(
         .await
         .map_err(|e| anyhow::anyhow!("forward pass panicked: {e}"))??;
 
+    if generates_a_token(response_type, synthetic) {
+        crate::served_tokens::record(1);
+    }
+
     Ok(InferenceResponse {
         session_id,
         response_type,
@@ -619,6 +627,15 @@ pub async fn run_inference_request(
         data,
         error: None,
     })
+}
+
+/// Whether a reply ends a forward pass at the model's head, i.e. generates one
+/// token for the requester. Only the node holding the last block replies with
+/// logits or a sampled token, once per decode step (and once for the prefill),
+/// so counting these replies across the network counts each token once. A
+/// synthetic shard's final payload is a test packet, not a token.
+fn generates_a_token(response_type: ResponseType, synthetic: bool) -> bool {
+    !synthetic && matches!(response_type, ResponseType::Logits | ResponseType::TokenId)
 }
 
 /// Turn a forward pass's output into the reply payload. Hidden states pass
@@ -648,6 +665,22 @@ fn finish_reply(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_reply_from_the_head_counts_as_a_generated_token() {
+        use super::{generates_a_token, ResponseType};
+        assert!(generates_a_token(ResponseType::Logits, false));
+        assert!(generates_a_token(ResponseType::TokenId, false));
+        assert!(
+            !generates_a_token(ResponseType::HiddenStates, false),
+            "a middle hop generates nothing"
+        );
+        assert!(
+            !generates_a_token(ResponseType::Logits, true),
+            "synthetic shards never count"
+        );
+        assert!(!generates_a_token(ResponseType::TokenId, true));
+    }
+
     use super::*;
 
     #[test]
