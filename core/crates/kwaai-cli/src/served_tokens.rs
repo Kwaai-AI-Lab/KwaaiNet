@@ -1,19 +1,23 @@
-//! Tokens this node has generated for others over KwaaiNet, counted once and
+//! Tokens this node has generated over KwaaiNet, counted once and
 //! kept across restarts, so the network's work can be measured rather than
 //! inferred from announced capacity.
 //!
 //! # What counts
 //!
-//! One token per reply that ends a forward pass at the model's head: a
+//! One token per kept step that ends a forward pass at the model's head: a
 //! [`ResponseType::Logits`](crate::block_rpc::ResponseType) or `TokenId` reply
-//! from the node holding the last block. Every decode step of a sharded session
-//! produces exactly one such reply on exactly one node (a middle hop replies
-//! with hidden states), so summing the per-node counts counts each generated
-//! token once. The prefill's reply yields the first output token and counts
-//! like any other. Synthetic benchmark shards never count.
+//! from the node holding the last block, to a request whose sampling
+//! parameters say the requester keeps the token (`SamplingParams::keep`). A
+//! middle hop replies with hidden states, and a prefill is sent in chunks of
+//! which only the last is kept, so each generated token is counted once, on
+//! one node. Synthetic benchmark shards never count.
 //!
-//! Not yet counted (follow-ups): whole-model serving through the llama.cpp
-//! fast path, and `mux://` / `p2p://` requests served by a local Ollama.
+//! Counted: every requester's kept tokens, including this node's own requests
+//! routed through the network (its own shard is called like any other peer's).
+//! Not counted: requests from older requesters, which send no `keep`; the
+//! local bypass, which samples on the client; whole-model serving through the
+//! llama.cpp fast path; and `mux://` / `p2p://` requests served by a local
+//! Ollama (follow-ups).
 //!
 //! # Where the count lives
 //!
@@ -28,7 +32,8 @@
 //! Writes are batched: [`record`] bumps an in-memory counter, and a background
 //! thread rewrites the file (temp file + rename, so a reader never sees a torn
 //! value) at most every [`FLUSH_SECS`] while there is something new. A crash
-//! loses at most that window.
+//! loses at most that window, as does a stop that skips `shard serve`'s exit
+//! path (on Windows the stop is `taskkill`).
 //!
 //! # Trust
 //!
@@ -37,7 +42,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// How often a dirty counter is written out.
@@ -60,6 +65,9 @@ pub struct Counter {
     flushed: AtomicU64,
     /// Counted since the last flush.
     pending: AtomicU64,
+    /// Serialises flushes: the periodic thread and the exit flush must not
+    /// both read `flushed` and race their renames.
+    flushing: Mutex<()>,
 }
 
 impl Counter {
@@ -72,6 +80,7 @@ impl Counter {
             path,
             flushed: AtomicU64::new(start),
             pending: AtomicU64::new(0),
+            flushing: Mutex::new(()),
         }
     }
 
@@ -88,6 +97,7 @@ impl Counter {
     /// Write the total out if anything was counted since the last flush.
     /// On a failed write the pending count is kept for the next attempt.
     pub fn flush(&self) -> std::io::Result<()> {
+        let _guard = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let n = self.pending.swap(0, Ordering::Relaxed);
         if n == 0 {
             return Ok(());
@@ -114,7 +124,13 @@ fn write_count(path: &Path, total: u64) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    // `with_extension` would map every source to one `served_tokens.tmp`;
+    // name the temp file after the target and this process instead.
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, format!("{total}\n"))?;
     std::fs::rename(&tmp, path)
 }
@@ -199,6 +215,16 @@ mod tests {
         assert_eq!(total_in(&stats), 0, "not flushed yet");
         c.flush().unwrap();
         assert_eq!(total_in(&stats), 7);
+        let leftovers: Vec<_> = std::fs::read_dir(&stats)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec!["served_tokens.blocks".to_string()],
+            "no temp file left behind"
+        );
 
         let again = Counter::open(&stats, SOURCE_BLOCKS);
         assert_eq!(again.value(), 7);
@@ -214,7 +240,7 @@ mod tests {
         std::fs::write(stats.join("served_tokens.blocks"), "100\n").unwrap();
         std::fs::write(stats.join("served_tokens.mux"), "23").unwrap();
         std::fs::write(stats.join("served_tokens.garbled"), "not a number").unwrap();
-        std::fs::write(stats.join("served_tokens.blocks.tmp"), "999").unwrap();
+        std::fs::write(stats.join("served_tokens.blocks.4242.tmp"), "999").unwrap();
         std::fs::write(stats.join("unrelated"), "5").unwrap();
         assert_eq!(total_in(stats), 123);
     }

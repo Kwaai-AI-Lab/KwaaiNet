@@ -220,7 +220,7 @@ pub struct DHTServerInfo {
     /// store would answer; none of them need a forged signature.
     pub signed_addrs: Vec<u8>,
 
-    /// Lifetime tokens this node has generated for others, from
+    /// Lifetime tokens this node has generated over KwaaiNet, from
     /// [`crate::served_tokens::total`]. Encoded as `tokens_served` only when
     /// above zero; legacy clients ignore the unknown key. Self-reported, like
     /// `throughput`: a reader must treat it as a claim (the DHT validates no
@@ -330,7 +330,7 @@ impl DHTServerInfo {
             fields.push((rmpv::Value::from("shard_loading"), rmpv::Value::from(true)));
         }
 
-        // Lifetime tokens generated for others; omitted until there are any.
+        // Lifetime tokens generated; omitted until there are any.
         if self.tokens_served > 0 {
             fields.push((
                 rmpv::Value::from("tokens_served"),
@@ -409,7 +409,7 @@ pub struct ServerInfoFields {
     /// Empty for a peer that published none, and for one whose record did not
     /// verify.
     pub dial_addrs: Vec<Multiaddr>,
-    /// Lifetime tokens generated for others; 0 when the key is absent (a peer
+    /// Lifetime tokens generated; 0 when the key is absent (a peer
     /// that has served none, or one built before the field existed). Decoded
     /// beside the encoder so the two stay one format; nothing in this binary
     /// reads it yet (map.kwaai.ai is the consumer).

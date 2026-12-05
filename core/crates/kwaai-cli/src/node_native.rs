@@ -909,6 +909,8 @@ async fn refresh_server_info(server_info: &mut DHTServerInfo, config: &KwaaiNetC
     server_info.end_block = end_block;
     server_info.state = state;
     server_info.shard_loading = KwaaiNetConfig::announce_shard_loading();
+    // Written by `shard serve`, a separate process; re-read every announce.
+    server_info.tokens_served = crate::served_tokens::total();
 }
 
 /// Fold one announce round's per-bootstrap timings into the reputation store.

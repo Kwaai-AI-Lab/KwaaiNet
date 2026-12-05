@@ -231,6 +231,7 @@ async fn run_inference(
         temperature,
         top_k: top_k as u32,
         top_p,
+        keep: None,
     };
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut cur = crate::shard_cmd::PrefillCursor::new(
@@ -284,8 +285,9 @@ async fn run_inference(
             shape,
             data,
             // Sent on every chunk, including prefill chunks whose token is
-            // discarded: a 4-byte reply beats [1, n, vocab] logits.
-            sample: Some(sampling),
+            // discarded: a 4-byte reply beats [1, n, vocab] logits. `keep`
+            // tells the last node which tokens are real, for served-token counts.
+            sample: Some(sampling.keeping(cur.step_keeps_token())),
         };
 
         let logits_bytes = match router
