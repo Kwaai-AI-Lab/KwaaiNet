@@ -527,6 +527,7 @@ mod tests {
         temperature: 1.0,
         top_k: 0,
         top_p: 1.0,
+        keep: None,
     };
 
     /// A sampling decode step's last hop replies `reply`; what the originator
