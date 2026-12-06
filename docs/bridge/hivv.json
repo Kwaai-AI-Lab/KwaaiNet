@@ -1,0 +1,40 @@
+{
+  "hive": "kwaai",
+  "protocol": "open-hives/0.1",
+  "display_name": "KwaaiNet — decentralized AI infrastructure",
+  "human": "https://github.com/Kwaai-AI-Lab/KwaaiNet",
+  "ai": "https://github.com/Kwaai-AI-Lab/KwaaiNet/blob/main/README.md",
+  "endpoints": {
+    "map": "https://map.kwaai.ai/",
+    "state": "https://map.kwaai.ai/api/v1/state",
+    "chat": "https://map.kwaai.ai/v1/chat/completions",
+    "models": "https://map.kwaai.ai/v1/models",
+    "docs": "https://github.com/Kwaai-AI-Lab/KwaaiNet/tree/main/docs",
+    "chat_note": "One public doorbell for the whole network. The door does not name a node: each request resolves a covering block chain through the libp2p hivemind DHT, so the answer may come from any node serving the model — and the door keeps working when individual nodes go down. Run one 'kwaainet shard api' behind TLS to serve it locally; the chain is picked per request, not per manifest."
+  },
+  "auth": {
+    "scheme": "bearer-optional",
+    "peer_identity": "send the hive's brand as the bearer token (e.g. 'kwaai' or 'hive:kwaai') to be recorded in the peer's ledger as 'hive:kwaai'",
+    "note": "The door accepts anonymous requests; a recognised bearer identifies the calling hive for accounting and rate limiting. No secret is required to ring the doorbell.",
+    "docs": "https://github.com/Kwaai-AI-Lab/KwaaiNet/blob/main/docs/api-quickstart.md"
+  },
+  "limits": {
+    "rate_per_min": "per node",
+    "allowance_max_percent": 20,
+    "max_hops": 3
+  },
+  "loop_policy": "origin-hive-never-recipient",
+  "connect": [
+    "hivv connect kwaai",
+    "hivv connect kwaai.ai"
+  ],
+  "discovery": {
+    "canonical": "/.bridge/hivv.json",
+    "standard": "/.well-known/hivv.json",
+    "git": "docs/bridge/hivv.json in the KwaaiNet repo",
+    "state": "https://map.kwaai.ai/api/v1/state — every online node and the blocks it serves; the doorbell resolves a chain from this",
+    "note": "The two doors must serve identical content. This file is the single source of truth; the copy in the KwaaiNetMap repo is generated from it."
+  },
+  "note": "Ships in-git because www.kwaai.ai is Google Sites and cannot serve /.well-known files. Copy to kwaai.ai/.bridge/hivv.json when a file-serving host fronts the domain.",
+  "status": "accepting"
+}

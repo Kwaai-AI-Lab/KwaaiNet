@@ -438,8 +438,8 @@ fn reputation_config_is_default(r: &ReputationConfig) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShardBackend {
-    /// Platform default: candle blocks, except on macOS where the node serves
-    /// the whole model through Ollama instead (#117).
+    /// Platform default: candle blocks. On macOS, MLX blocks when the build has
+    /// MLX and the weights are local, else the whole model through Ollama (#117).
     #[default]
     Auto,
     /// candle blocks everywhere, macOS included (`--force-blocks`).
@@ -464,10 +464,58 @@ impl std::str::FromStr for ShardBackend {
 pub struct ShardConfig {
     #[serde(default)]
     pub backend: ShardBackend,
+    #[serde(default, skip_serializing_if = "forward_chain_is_default")]
+    pub forward_chain: ForwardChainConfig,
+    /// Most tokens a run generates unless it names a length. Read per run,
+    /// so a change applies to the next one. Read it through [`Self::max_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Serve synthetic blocks instead of a model (bed routing tests).
+    #[cfg(feature = "synthetic")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic: Option<crate::synthetic::SyntheticConfig>,
+}
+
+/// A run's length when neither the run nor `shard.max_tokens` names one.
+pub const DEFAULT_MAX_TOKENS: usize = 200;
+
+impl ShardConfig {
+    /// `shard.max_tokens`, or [`DEFAULT_MAX_TOKENS`] when unset or 0.
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+            .filter(|&n| n > 0)
+            .map_or(DEFAULT_MAX_TOKENS, |n| n as usize)
+    }
 }
 
 fn shard_config_is_default(s: &ShardConfig) -> bool {
     *s == ShardConfig::default()
+}
+
+/// Forward-chain routing: a token step travels server to server and only the
+/// last returns to the originator, instead of every hop returning to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForwardChainConfig {
+    /// Forward onward when another node's run asks. Off refuses, and that
+    /// run falls back to star.
+    pub serve: bool,
+    /// Start forward chains for this node's own runs (`shard run --route`
+    /// overrides). Off until the fleet has proved them.
+    pub originate: bool,
+}
+
+impl Default for ForwardChainConfig {
+    fn default() -> Self {
+        Self {
+            serve: true,
+            originate: false,
+        }
+    }
+}
+
+fn forward_chain_is_default(f: &ForwardChainConfig) -> bool {
+    *f == ForwardChainConfig::default()
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,9 +1181,12 @@ impl KwaaiNetConfig {
     /// Whether a block shard is mid-load: `shard serve` is alive but has not
     /// written its ready sentinel. Both this and "up, serving nothing" announce
     /// JOINING, and only the node can tell them apart — so it says which, and
-    /// the map stops implying progress that may never come.
+    /// the map stops implying progress that may never come. A Mac's shard
+    /// process serves a whole model and never writes the block sentinel.
     pub fn announce_shard_loading() -> bool {
-        !ShardManager::shard_is_ready() && ShardManager::new().is_running()
+        !ShardManager::shard_is_ready()
+            && !ShardManager::whole_model_is_ready()
+            && ShardManager::new().is_running()
     }
 
     /// Re-read config.yaml before a save so writes by other processes are kept;
@@ -1270,11 +1321,29 @@ impl KwaaiNetConfig {
     /// Reads `num_hidden_layers` from the model's `config.json` when the
     /// snapshot is available locally. Falls back to a name-based heuristic
     /// (32 / 40 / 80) when the model has not been downloaded yet.
+    ///
+    /// Read through [`kwaai_inference::hf_flat_config`]: a Gemma-4 nests
+    /// `num_hidden_layers` under `text_config`, so a top-level read saw
+    /// nothing and fell through to the heuristic — reporting **32** for a
+    /// 35-layer model. The node then advertised a block range three short of
+    /// the weights, and no amount of peer coverage could ever close it: blocks
+    /// 32-34 had no owner. Every nested-config model reported its layer count
+    /// wrong to the network.
     pub fn model_total_blocks(&self) -> i32 {
+        // The same shape `serve_config` serves, block or no block.
+        #[cfg(feature = "synthetic")]
+        if crate::synthetic::is_synthetic_model(&self.model) {
+            return self
+                .shard
+                .synthetic
+                .clone()
+                .unwrap_or_default()
+                .total_blocks as i32;
+        }
         if let Ok(model_dir) = crate::hf::resolve_snapshot(&self.model) {
             let config_path = model_dir.join("config.json");
             if let Ok(s) = std::fs::read_to_string(&config_path) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+                if let Ok(v) = kwaai_inference::hf_flat_config(&s) {
                     if let Some(n) = v["num_hidden_layers"].as_i64() {
                         return n as i32;
                     }
@@ -1333,6 +1402,18 @@ impl KwaaiNetConfig {
                 self.grpc_port = Some(value.parse().context("grpc_port must be a port number")?)
             }
             "shard.backend" => self.shard.backend = value.parse()?,
+            "shard.forward_chain.serve" => self.shard.forward_chain.serve = parse_bool(value)?,
+            "shard.forward_chain.originate" => {
+                self.shard.forward_chain.originate = parse_bool(value)?
+            }
+            "shard.max_tokens" => {
+                let n: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .context("shard.max_tokens must be a whole number of at least 1")?;
+                self.shard.max_tokens = Some(n)
+            }
             "use_gpu" => self.use_gpu = parse_bool(value)?,
             "log_level" => {
                 self.log_level = parse_log_level(value)
@@ -1630,6 +1711,22 @@ mod tests {
             blocks,
             ..KwaaiNetConfig::default()
         }
+    }
+
+    #[cfg(feature = "synthetic")]
+    #[test]
+    fn a_synthetic_model_counts_blocks_like_its_server() {
+        use crate::synthetic::{serve_config, MODEL_PREFIX};
+        // No `shard.synthetic` block: `--synthetic` serves the defaults, so the
+        // name heuristic (70b → 80) must not apply.
+        let mut c = cfg(0, 8, &format!("{MODEL_PREFIX}llama-70b"));
+        let served = serve_config(true, &c).unwrap().unwrap();
+        assert_eq!(c.model_total_blocks(), served.total_blocks as i32);
+        c.shard.synthetic = Some(crate::synthetic::SyntheticConfig {
+            total_blocks: 12,
+            ..Default::default()
+        });
+        assert_eq!(c.model_total_blocks(), 12);
     }
 
     /// PowerShell 5.1 `Set-Content -Encoding utf8` writes a BOM; unstripped, any
@@ -2139,6 +2236,27 @@ mod shard_backend_and_grpc_port_keys {
         let back: KwaaiNetConfig = serde_yaml::from_str(&y).expect("reload");
         assert_eq!(back.grpc_port, Some(0));
         assert_eq!(back.shard.backend, ShardBackend::Mlx);
+    }
+
+    #[test]
+    fn shard_max_tokens_defaults_sets_and_round_trips() {
+        let mut cfg = KwaaiNetConfig::default();
+        assert_eq!(cfg.shard.max_tokens(), DEFAULT_MAX_TOKENS);
+        let y = serde_yaml::to_string(&cfg).expect("serialise");
+        assert!(!y.contains("max_tokens"), "unset stays out of the file");
+
+        cfg.set_key("shard.max_tokens", "512")
+            .expect("512 is valid");
+        let y = serde_yaml::to_string(&cfg).expect("serialise");
+        let back: KwaaiNetConfig = serde_yaml::from_str(&y).expect("reload");
+        assert_eq!(back.shard.max_tokens(), 512);
+
+        for bad in ["0", "-1", "x"] {
+            assert!(cfg.set_key("shard.max_tokens", bad).is_err(), "{bad}");
+        }
+        // A hand-written 0 reads as the default rather than an empty answer.
+        let zero: KwaaiNetConfig = serde_yaml::from_str("shard:\n  max_tokens: 0\n").unwrap();
+        assert_eq!(zero.shard.max_tokens(), DEFAULT_MAX_TOKENS);
     }
 
     #[test]

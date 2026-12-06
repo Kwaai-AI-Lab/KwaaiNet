@@ -193,6 +193,24 @@ Run all tests: `cd core && cargo test`
 
 ---
 
+## Moving a node to another machine
+
+A `git clone` brings the code. It does not bring the node: the identity
+key, the config, the systemd units and the GitHub identity all live
+outside the repo, and each one fails silently when it is left behind.
+
+```bash
+bash scripts/portability/inventory.sh      # what state does this box hold?
+bash scripts/portability/github-setup.sh   # clone AND push access (--apply)
+bash scripts/portability/verify.sh         # did the move work?
+bash scripts/portability/handoff.sh --out BRIEF.md   # brief for the next move
+```
+
+Full playbook: [docs/PORTABILITY.md](docs/PORTABILITY.md). Tooling:
+[scripts/portability/README.md](scripts/portability/README.md).
+
+---
+
 ## Project map
 
 | Project | Crates | CLI files | Docs |
@@ -201,7 +219,7 @@ Run all tests: `cd core && cargo test`
 | **kwaai-network** | kwaai-p2p, kwaai-p2p-daemon (control-socket protocol), kwaai-hivemind-dht, kwaai-rpc | p2p_cmd.rs, node.rs | `projects/kwaai-network/` |
 | **kwaai-compute** | kwaai-inference, kwaai-compression, kwaai-distributed | shard_cmd.rs, block_rpc.rs | `projects/kwaai-compute/` |
 | **kwaai-storage** | kwaai-storage | vpk.rs | `projects/kwaai-storage/` |
-| **kwaai-knowledge** | kwaai-rag | rag_cmd.rs, rag_api.rs | `projects/kwaai-knowledge/` |
+| **kwaai-knowledge** | kwaai-rag, kwaai-provenance | rag_cmd.rs, rag_api.rs | `projects/kwaai-knowledge/` |
 | **kwaai-platform** | kwaai-cli, summit-server | main.rs, config.rs, updater.rs | `projects/kwaai-platform/` |
 
 **For domain work, see `projects/{project}/CLAUDE.md`** — each contains: scope, crate ownership, infrastructure details, build commands, current state, key files, and do-not list.

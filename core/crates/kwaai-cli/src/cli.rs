@@ -142,6 +142,15 @@ pub enum Command {
     /// View and manage the local peer reputation store (trust scores, observed performance)
     Reputation(ReputationArgs),
 
+    /// Ask a peer hive a question through its open-hives/0.1 doorbell
+    Ask(AskArgs),
+
+    /// Fetch and validate a peer hive's discovery manifest
+    Manifest(ManifestArgs),
+
+    /// Execute a script on a peer hive that publishes a run door (endpoints.run)
+    Run(RunArgs),
+
     /// Manage the local storage fabric (Eve role — host opaque vectors for Bob nodes on the network)
     Storage(StorageArgs),
 
@@ -254,10 +263,6 @@ pub struct StartArgs {
     /// Run in background (daemon mode)
     #[arg(long)]
     pub daemon: bool,
-
-    /// Allow concurrent instances (don't stop existing processes)
-    #[arg(long)]
-    pub concurrent: bool,
 }
 
 impl StartOverrides {
@@ -393,6 +398,7 @@ pub enum ConfigAction {
     /// Valid keys:
     ///   model, blocks, start_block, port, grpc_port, use_gpu, log_level,
     ///   shard.backend (auto | candle | mlx),
+    ///   shard.forward_chain.serve, shard.forward_chain.originate,
     ///   contribute.storage, contribute.shards, contribute.auto_update,
     ///   public_name, public_ip, announce_addr, no_relay,
     ///   announce_self, enable_upnp, enable_mdns, enable_quic, ipv6, only_global_ips,
@@ -913,16 +919,16 @@ pub struct ShardServeArgs {
     #[arg(long)]
     pub auto_rebalance: bool,
 
-    /// macOS only: serve transformer blocks anyway, despite Metal being slower
-    /// than CPU for decode. A Mac normally serves whole models through its
-    /// local Ollama instead — this forces the block path for testing or
-    /// benchmarking. Ignored on other platforms, which always serve blocks.
+    /// macOS only: serve candle blocks on CPU, which is slow there. By default an
+    /// Apple Silicon Mac serves MLX blocks when the weights are local, and any
+    /// other Mac the whole model through Ollama. For testing or benchmarking;
+    /// ignored on other platforms, which always serve blocks.
     /// For this run only; the daemon's own shard child reads `shard.backend`.
     #[arg(long)]
     pub force_blocks: bool,
 
-    /// Serve the blocks with MLX on Apple Silicon (needs a binary built with
-    /// `--features mlx`, and its `mlx.metallib` beside it). Implies --force-blocks.
+    /// Serve the blocks with MLX on Apple Silicon (release builds include it;
+    /// a source build needs `--features mlx`). Implies --force-blocks.
     /// For this run only; set `shard.backend: mlx` for the daemon's child.
     #[arg(long)]
     pub mlx: bool,
@@ -931,6 +937,13 @@ pub struct ShardServeArgs {
     /// Can also be set via the HF_TOKEN environment variable.
     #[arg(long, value_name = "TOKEN")]
     pub hf_token: Option<String>,
+
+    /// Serve synthetic blocks: no weights, validatable payloads. Shape comes
+    /// from `shard.synthetic` in config, else its defaults; `model` must start
+    /// with `kwaai-synthetic/`.
+    #[cfg(feature = "synthetic")]
+    #[arg(long)]
+    pub synthetic: bool,
 }
 
 impl ShardServeArgs {
@@ -959,11 +972,14 @@ pub struct ShardRunArgs {
     #[arg(long)]
     pub total_blocks: Option<usize>,
 
-    /// Maximum tokens to generate
-    #[arg(long, default_value = "200")]
-    pub max_tokens: usize,
+    /// Maximum tokens to generate (default: shard.max_tokens, else 200)
+    #[arg(long)]
+    pub max_tokens: Option<usize>,
 
-    /// Explicit session ID (randomly generated if not set)
+    /// Explicit session ID (randomly generated if not set). Servers keep a
+    /// session's KV for 600 s after its last step, so reusing an ID within
+    /// that window is refused and the run moves to a fresh ID, as it does
+    /// after any failed hop.
     #[arg(long)]
     pub session_id: Option<u64>,
 
@@ -1000,6 +1016,18 @@ pub struct ShardRunArgs {
     /// Print per-token timing stats after generation
     #[arg(long)]
     pub stats: bool,
+
+    /// How each decode step travels the path: `star` returns to this node
+    /// after every hop; `chain` goes hop to hop and returns once. Defaults
+    /// to `shard.forward_chain.originate`.
+    #[arg(long, value_enum)]
+    pub route: Option<crate::routing::RouteMode>,
+
+    /// Run against synthetic shard servers: prompt bytes become token ids, and
+    /// every step's payload is verified end to end instead of sampled.
+    #[cfg(feature = "synthetic")]
+    #[arg(long)]
+    pub synthetic: bool,
 
     /// Use an existing circuit instead of discovering the chain fresh.
     /// Create one with: kwaainet shard circuit create
@@ -1159,6 +1187,63 @@ pub enum ReputationAction {
         /// Full peer ID or unique prefix (≥ 12 chars)
         peer_id: String,
     },
+}
+
+// ---------------------------------------------------------------------------
+// cross-hive doorbell (open-hives/0.1) — mirrors hivv's `hivv ask`
+// ---------------------------------------------------------------------------
+
+#[derive(Args)]
+pub struct AskArgs {
+    /// Peer hive: a brand ("hivv"), a host ("hivv.org"), or a manifest URL
+    pub target: String,
+
+    /// The message for the peer hive
+    pub message: String,
+
+    /// Model id (default: first model the peer publishes)
+    #[arg(long, value_name = "ID")]
+    pub model: Option<String>,
+}
+
+#[derive(Args)]
+pub struct ManifestArgs {
+    /// Peer hive: a brand ("hivv"), a host ("hivv.org"), or a manifest URL
+    pub target: String,
+
+    /// Print the raw manifest JSON instead of the summary
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct RunArgs {
+    /// Hive that publishes a run door (endpoints.run), e.g. blnq.org
+    pub target: String,
+
+    /// Script file to execute on the hive
+    pub file: std::path::PathBuf,
+
+    /// Language id (default: inferred from the file extension)
+    #[arg(long, value_name = "ID")]
+    pub language: Option<String>,
+
+    /// Data for the script's standard input
+    #[arg(long, value_name = "TEXT")]
+    pub stdin: Option<String>,
+
+    /// Argument passed to the script (repeatable)
+    #[arg(long = "arg", value_name = "ARG")]
+    pub args: Vec<String>,
+
+    /// Make the run publicly visible in the hive's run list
+    #[arg(long)]
+    pub public: bool,
+
+    /// Seconds to wait in the poll phase (the safety review runs during
+    /// submit, before this countdown starts, and can take 120s)
+    #[arg(long, default_value_t = 300)]
+    pub timeout: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -2918,6 +3003,8 @@ mod start_flags_are_ephemeral {
             force_blocks: false,
             mlx: false,
             hf_token: None,
+            #[cfg(feature = "synthetic")]
+            synthetic: false,
         };
         assert_eq!(a.backend(&cfg), ShardBackend::Auto);
         cfg.shard.backend = ShardBackend::Mlx;

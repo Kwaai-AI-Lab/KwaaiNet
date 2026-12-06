@@ -3,7 +3,7 @@
 //! Uses Apple's MLX framework (via mlx-rs) for unified memory, lazy evaluation,
 //! and automatic kernel fusion.
 //!
-//! Feature-gated: only compiled with `--features mlx` on macOS.
+//! Compiled only with `--features mlx` on Apple Silicon (`cfg(mlx)`).
 
 use crate::error::{InferenceError, InferenceResult};
 use crate::tokenizer::BpeTokenizer;
@@ -124,12 +124,14 @@ struct MlxAttention {
 }
 impl MlxAttention {
     fn new(c: &MlxShardConfig) -> InferenceResult<Self> {
-        let (h, kv) = (c.hidden_dim as i32, (c.num_kv_heads * c.head_dim) as i32);
+        let h = c.hidden_dim as i32;
+        let q = (c.num_heads * c.head_dim) as i32;
+        let kv = (c.num_kv_heads * c.head_dim) as i32;
         Ok(Self {
-            q_proj: nn::Linear::new(h, h).map_err(load_err)?,
+            q_proj: nn::Linear::new(h, q).map_err(load_err)?,
             k_proj: nn::Linear::new(h, kv).map_err(load_err)?,
             v_proj: nn::Linear::new(h, kv).map_err(load_err)?,
-            o_proj: nn::Linear::new(h, h).map_err(load_err)?,
+            o_proj: nn::Linear::new(q, h).map_err(load_err)?,
             rope: {
                 let mut r = nn::Rope::new(c.head_dim as i32);
                 r.base = c.rope_theta as f32;
@@ -221,8 +223,8 @@ impl MlxAttention {
         // KV-cache append — the sequence is axis 2 in this layout, not axis 1.
         let (k, v): (Array, Array) = if let Some((ck, cv)) = kv.take() {
             (
-                mlx_rs::ops::concatenate_axis(&[&ck, &k], 2).map_err(err)?,
-                mlx_rs::ops::concatenate_axis(&[&cv, &v], 2).map_err(err)?,
+                mlx_rs::ops::concatenate(&[&ck, &k], 2).map_err(err)?,
+                mlx_rs::ops::concatenate(&[&cv, &v], 2).map_err(err)?,
             )
         } else {
             (k, v)
@@ -237,8 +239,8 @@ impl MlxAttention {
         } else {
             None
         };
-        let ao =
-            mlx_rs::fast::scaled_dot_product_attention(&q, &k, &v, scale, mask).map_err(err)?;
+        let ao = mlx_rs::fast::scaled_dot_product_attention(&q, &k, &v, scale, mask, None)
+            .map_err(err)?;
 
         // Merge heads → [b, seq, hidden]
         let ao = ao
@@ -313,10 +315,11 @@ impl MlxBlock {
         sp: usize,
     ) -> InferenceResult<Array> {
         // fast::rms_norm — optimized Metal kernel
-        let n = mlx_rs::fast::rms_norm(x, self.in_n.weight.as_ref(), self.in_n.eps).map_err(err)?;
+        let n = mlx_rs::fast::rms_norm(x, Some(self.in_n.weight.as_ref()), self.in_n.eps)
+            .map_err(err)?;
         let a = self.attn.forward(&n, kv, sp)?;
         let x = x.add(&a).map_err(err)?;
-        let n = mlx_rs::fast::rms_norm(&x, self.post_n.weight.as_ref(), self.post_n.eps)
+        let n = mlx_rs::fast::rms_norm(&x, Some(self.post_n.weight.as_ref()), self.post_n.eps)
             .map_err(err)?;
         // SwiGLU MLP with pre-transposed weights
         let g = nn::silu(&n.matmul(&self.gate_wt).map_err(err)?).map_err(err)?;
@@ -350,7 +353,7 @@ fn compiled_block_forward(inputs: &[Array]) -> Result<Vec<Array>, mlx_rs::error:
     let (b, s) = (x.shape()[0], x.shape()[1]);
 
     // Attention
-    let n = mlx_rs::fast::rms_norm(x, &inputs[3], eps)?;
+    let n = mlx_rs::fast::rms_norm(x, Some(&inputs[3]), eps)?;
     let q = n.matmul(&inputs[5])?.reshape(&[b, s, n_heads, head_dim])?;
     let k = n
         .matmul(&inputs[6])?
@@ -370,8 +373,8 @@ fn compiled_block_forward(inputs: &[Array]) -> Result<Vec<Array>, mlx_rs::error:
     let has_cache = kv_k.ndim() == 4;
     let (k, v) = if has_cache {
         (
-            mlx_rs::ops::concatenate_axis(&[kv_k, &k], 1)?,
-            mlx_rs::ops::concatenate_axis(&[kv_v, &v], 1)?,
+            mlx_rs::ops::concatenate(&[kv_k, &k], 1)?,
+            mlx_rs::ops::concatenate(&[kv_v, &v], 1)?,
         )
     } else {
         (k, v)
@@ -392,6 +395,7 @@ fn compiled_block_forward(inputs: &[Array]) -> Result<Vec<Array>, mlx_rs::error:
         } else {
             None
         },
+        None,
     )?;
     let ao = ao
         .transpose_axes(&[0, 2, 1, 3])?
@@ -399,7 +403,7 @@ fn compiled_block_forward(inputs: &[Array]) -> Result<Vec<Array>, mlx_rs::error:
     let x = x.add(&ao.matmul(&inputs[8])?)?;
 
     // MLP
-    let n = mlx_rs::fast::rms_norm(&x, &inputs[4], eps)?;
+    let n = mlx_rs::fast::rms_norm(&x, Some(&inputs[4]), eps)?;
     let g = mlx_rs::nn::silu(&n.matmul(&inputs[9])?)?;
     let x_out = x.add(&g.multiply(&n.matmul(&inputs[10])?)?.matmul(&inputs[11])?)?;
 
@@ -408,12 +412,15 @@ fn compiled_block_forward(inputs: &[Array]) -> Result<Vec<Array>, mlx_rs::error:
 
 struct MlxSession {
     kv: Vec<Option<(Array, Array)>>,
+    /// The position after the last step taken.
+    next_pos: usize,
     last_access: Instant,
 }
 impl MlxSession {
     fn new(n: usize) -> Self {
         Self {
             kv: vec![None; n],
+            next_pos: 0,
             last_access: Instant::now(),
         }
     }
@@ -457,6 +464,7 @@ impl MlxTransformerShard {
         start: usize,
         end: usize,
     ) -> InferenceResult<Self> {
+        ensure_metallib()?;
         #[derive(serde::Deserialize)]
         struct Hf {
             num_hidden_layers: usize,
@@ -472,14 +480,23 @@ impl MlxTransformerShard {
         fn dtheta() -> f64 {
             10000.0
         }
-        let hf: Hf = serde_json::from_str(&std::fs::read_to_string(cfg_path).map_err(load_err)?)
-            .map_err(load_err)?;
+        let cfg_json = std::fs::read_to_string(cfg_path).map_err(load_err)?;
+        // Flatten first: a Gemma-4 (and any other nested-config model) keeps
+        // every one of these fields under `text_config`, so deserialising the
+        // raw file failed outright with "missing field num_hidden_layers" —
+        // the MLX backend could not load any model the candle backend can.
+        let flat = crate::hf_flat_config(&cfg_json).map_err(load_err)?;
+        let hf: Hf = serde_json::from_value(flat).map_err(load_err)?;
         let c = MlxShardConfig {
             num_total_blocks: hf.num_hidden_layers,
             hidden_dim: hf.hidden_size,
             num_heads: hf.num_attention_heads,
             num_kv_heads: hf.num_key_value_heads.unwrap_or(hf.num_attention_heads),
-            head_dim: hf.hidden_size / hf.num_attention_heads,
+            head_dim: crate::shard::config_head_dim(
+                &cfg_json,
+                hf.hidden_size,
+                hf.num_attention_heads,
+            )?,
             intermediate_dim: hf.intermediate_size,
             vocab_size: hf.vocab_size,
             rope_theta: hf.rope_theta,
@@ -623,16 +640,21 @@ impl MlxTransformerShard {
     pub fn gc_sessions(&self) {
         self.sessions().gc()
     }
-    /// Take the session out of the table for the forward. A forward that fails
-    /// drops it: its KV cache is half-appended and cannot be resumed.
-    fn take_session(&self, sid: u64) -> MlxSession {
-        let mut sess = self
-            .sessions()
-            .lock()
+    /// Take the session out of the table for a step of `len` tokens at `sp`,
+    /// refusing one its KV already holds. A forward that fails drops it: its
+    /// KV cache is half-appended and cannot be resumed.
+    fn take_session(&self, sid: u64, sp: usize, len: usize) -> InferenceResult<MlxSession> {
+        let sessions = self.sessions();
+        let mut table = sessions.lock();
+        let mut sess = table
             .remove(&sid)
             .unwrap_or_else(|| MlxSession::new(self.blocks.len()));
+        if let Err(e) = crate::shard::advance_kv(&mut sess.next_pos, sp, len) {
+            table.insert(sid, sess);
+            return Err(e);
+        }
         sess.last_access = Instant::now();
-        sess
+        Ok(sess)
     }
     fn put_session(&self, sid: u64, sess: MlxSession) {
         self.sessions().lock().insert(sid, sess);
@@ -642,7 +664,7 @@ impl MlxTransformerShard {
         // decode step at offset 0. The uncompiled path is the default;
         // KWAAINET_MLX_COMPILE=1 opts back in for A/B timing.
         if std::env::var("KWAAINET_MLX_COMPILE").as_deref() != Ok("1") {
-            let mut sess = self.take_session(sid);
+            let mut sess = self.take_session(sid, sp, x.shape()[1] as usize)?;
             for (i, b) in self.blocks.iter_mut().enumerate() {
                 x = b.forward(&x, &mut sess.kv[i], sp)?;
             }
@@ -663,22 +685,16 @@ impl MlxTransformerShard {
             )
         });
 
-        // Create compiled forward (cached after first compilation)
-        type CompiledFn =
-            Box<dyn FnMut(&[Array]) -> Result<Vec<Array>, mlx_rs::error::Exception> + Send>;
-        static COMPILED_FN: std::sync::OnceLock<Mutex<CompiledFn>> = std::sync::OnceLock::new();
-        // shapeless=true: don't recompile when input shapes change (KV-cache grows each token)
-        let mut compiled = COMPILED_FN
-            .get_or_init(|| {
-                Mutex::new(Box::new(mlx_rs::transforms::compile::compile(
-                    compiled_block_forward,
-                    Some(true),
-                )))
-            })
-            .lock()
-            .unwrap();
+        // Compiled forward, cached per thread: mlx-rs's compiled closure is !Send.
+        type CompiledFn = Box<dyn FnMut(&[Array]) -> Result<Vec<Array>, mlx_rs::error::Exception>>;
+        thread_local! {
+            // shapeless=true: don't recompile when input shapes change (KV-cache grows each token)
+            static COMPILED_FN: std::cell::RefCell<CompiledFn> = std::cell::RefCell::new(Box::new(
+                mlx_rs::transforms::compile::compile(compiled_block_forward, Some(true)),
+            ));
+        }
 
-        let mut s = self.take_session(sid);
+        let mut s = self.take_session(sid, sp, x.shape()[1] as usize)?;
 
         let empty_kv = Array::from_slice::<f32>(&[0.0], &[1]);
 
@@ -702,7 +718,7 @@ impl MlxTransformerShard {
                 b.down_wt.clone(),
             ];
 
-            let out = compiled(&inputs).map_err(err)?;
+            let out = COMPILED_FN.with_borrow_mut(|f| f(&inputs)).map_err(err)?;
 
             x = out[0].clone();
             s.kv[i] = Some((out[1].clone(), out[2].clone()));
@@ -750,7 +766,7 @@ impl MlxTransformerShard {
         } else {
             x
         };
-        let xl = mlx_rs::fast::rms_norm(&xl, norm.weight.as_ref(), norm.eps).map_err(err)?;
+        let xl = mlx_rs::fast::rms_norm(&xl, Some(norm.weight.as_ref()), norm.eps).map_err(err)?;
         let logits = xl.matmul(lm_wt).map_err(err)?;
         logits.eval().map_err(err)?;
         Ok(logits)
@@ -778,7 +794,7 @@ impl MlxTransformerShard {
         } else {
             x
         };
-        let xl = mlx_rs::fast::rms_norm(&xl, norm.weight.as_ref(), norm.eps).map_err(err)?;
+        let xl = mlx_rs::fast::rms_norm(&xl, Some(norm.weight.as_ref()), norm.eps).map_err(err)?;
         let logits = xl.matmul(lm_wt).map_err(err)?;
         logits.eval().map_err(err)?;
         let th = t2.elapsed();
@@ -789,9 +805,121 @@ impl MlxTransformerShard {
 }
 
 pub fn mlx_available() -> bool {
+    if let Err(e) = ensure_metallib() {
+        tracing::warn!("MLX unavailable: {e}");
+        return false;
+    }
     let a = Array::from_slice::<f32>(&[1.0, 2.0, 3.0], &[3]);
-    let s: f32 = a.sum(None).expect("sum").item();
-    (s - 6.0).abs() < 0.01
+    let sum = a.sum(None).map_err(|e| e.to_string());
+    match sum.and_then(|s| s.try_item_exact::<f32>().map_err(|e| e.to_string())) {
+        Ok(s) => (s - 6.0).abs() < 0.01,
+        Err(e) => {
+            tracing::warn!("MLX unavailable: {e}");
+            false
+        }
+    }
+}
+
+/// MLX is built for macOS 14 and weak-linked, so the binary also starts on 11–13;
+/// there no MLX code may run.
+pub fn os_supported() -> Result<(), String> {
+    let mut buf = [0u8; 32];
+    let mut len = buf.len();
+    // SAFETY: buf/len describe a valid writable buffer; no new value is set.
+    let rc = unsafe {
+        sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let version = (rc == 0)
+        .then(|| {
+            String::from_utf8_lossy(&buf[..len])
+                .trim_end_matches('\0')
+                .to_owned()
+        })
+        .ok_or("cannot read the macOS version")?;
+    supports_macos(&version)
+}
+
+fn supports_macos(version: &str) -> Result<(), String> {
+    match version
+        .split('.')
+        .next()
+        .and_then(|m| m.parse::<u32>().ok())
+    {
+        Some(major) if major >= 14 => Ok(()),
+        _ => Err(format!(
+            "MLX needs macOS 14 or later; this Mac runs {version}"
+        )),
+    }
+}
+
+extern "C" {
+    fn sysctlbyname(
+        name: *const std::ffi::c_char,
+        oldp: *mut std::ffi::c_void,
+        oldlenp: *mut usize,
+        newp: *mut std::ffi::c_void,
+        newlen: usize,
+    ) -> std::ffi::c_int;
+}
+
+/// Point MLX at the kernels embedded in this binary, unpacked once to
+/// `$KWAAINET_HOME/mlx/`. Must run before the first MLX op; later calls are free.
+pub fn ensure_metallib() -> InferenceResult<()> {
+    os_supported().map_err(load_err)?;
+    #[cfg(mlx_embedded_metallib)]
+    {
+        static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        INSTALLED
+            .get_or_init(install_metallib)
+            .clone()
+            .map_err(load_err)
+    }
+    #[cfg(not(mlx_embedded_metallib))]
+    Ok(())
+}
+
+#[cfg(mlx_embedded_metallib)]
+fn install_metallib() -> Result<(), String> {
+    static METALLIB: &[u8] = include_bytes!(env!("KWAAI_MLX_METALLIB"));
+    const ID: &str = env!("KWAAI_MLX_METALLIB_ID");
+
+    let home = std::env::var_os("KWAAINET_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".kwaainet")))
+        .ok_or("neither KWAAINET_HOME nor HOME is set")?;
+    let dir = home.join("mlx");
+    let name = format!("mlx-{ID}.metallib");
+    let path = dir.join(&name);
+    let current = std::fs::metadata(&path).is_ok_and(|m| m.len() == METALLIB.len() as u64);
+    if !current {
+        let fail = |e: std::io::Error| format!("unpacking {}: {e}", path.display());
+        std::fs::create_dir_all(&dir).map_err(fail)?;
+        let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+        std::fs::write(&tmp, METALLIB).map_err(fail)?;
+        std::fs::rename(&tmp, &path).map_err(fail)?;
+        info!("MLX kernels unpacked to {}", path.display());
+    }
+    // ~140 MB each: drop other releases' kernels and unpacks abandoned mid-write.
+    for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let n = old.file_name();
+        let n = n.to_string_lossy();
+        let stale_tmp = n.starts_with(".mlx-")
+            && old
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 600));
+        if stale_tmp || (n.starts_with("mlx-") && n.ends_with(".metallib") && n != name.as_str()) {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    let path = path.to_str().ok_or("KWAAINET_HOME is not UTF-8")?;
+    mlx_rs::metal::set_metallib_path(path).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -800,6 +928,23 @@ mod tests {
     use mlx_rs::ops::indexing::IndexOp;
     use mlx_rs::Array;
     use std::time::Instant;
+
+    #[test]
+    fn mlx_runs_on_embedded_kernels() {
+        assert!(super::mlx_available());
+    }
+
+    #[test]
+    fn mlx_refuses_macos_before_14() {
+        for v in ["11.7.10", "12.7", "13.6.1", "", "garbage"] {
+            let e = super::supports_macos(v).unwrap_err();
+            assert!(e.contains("macOS 14"), "{v}: {e}");
+        }
+        for v in ["14.0", "15.5", "27.2"] {
+            assert!(super::supports_macos(v).is_ok(), "{v}");
+        }
+        assert!(super::os_supported().is_ok(), "this Mac runs 14+");
+    }
 
     #[test]
     fn test_mlx_raw_matmul_speed() {
@@ -1003,7 +1148,21 @@ mod tests {
     /// token by its head index and fails here at every position past 0.
     #[test]
     fn test_attention_matches_reference() {
-        let (hid, nh, nkv, hd, seq) = (8usize, 2usize, 1usize, 4usize, 3usize);
+        attention_matches_reference(8, 2, 1, 4);
+    }
+
+    /// Heads narrower than `hidden / heads`, as in Mistral Nemo (`head_dim`
+    /// 128, hidden 5120, 32 heads): `q_proj` is `[q_dim, hidden]` and `o_proj`
+    /// `[hidden, q_dim]` with `q_dim` 8 < hidden 10. A merge reshaped to
+    /// `hidden_dim` instead of `n_heads * head_dim` fails here.
+    #[test]
+    fn test_attention_matches_reference_explicit_head_dim() {
+        attention_matches_reference(10, 2, 1, 4);
+    }
+
+    fn attention_matches_reference(hid: usize, nh: usize, nkv: usize, hd: usize) {
+        let seq = 3usize;
+        let qd = nh * hd;
         let cfg = super::MlxShardConfig {
             num_total_blocks: 1,
             hidden_dim: hid,
@@ -1021,20 +1180,20 @@ mod tests {
                 .collect()
         };
         let (wq, wk, wv, wo) = (
-            w(hid, hid, 1),
+            w(qd, hid, 1),
             w(nkv * hd, hid, 2),
             w(nkv * hd, hid, 3),
-            w(hid, hid, 4),
+            w(hid, qd, 4),
         );
         let xs: Vec<f32> = (0..seq * hid)
             .map(|i| ((i * 5) % 7) as f32 / 7.0 - 0.3)
             .collect();
 
         let mut attn = super::MlxAttention::new(&cfg).unwrap();
-        *attn.q_proj.weight = Array::from_slice(&wq, &[hid as i32, hid as i32]);
+        *attn.q_proj.weight = Array::from_slice(&wq, &[qd as i32, hid as i32]);
         *attn.k_proj.weight = Array::from_slice(&wk, &[(nkv * hd) as i32, hid as i32]);
         *attn.v_proj.weight = Array::from_slice(&wv, &[(nkv * hd) as i32, hid as i32]);
-        *attn.o_proj.weight = Array::from_slice(&wo, &[hid as i32, hid as i32]);
+        *attn.o_proj.weight = Array::from_slice(&wo, &[hid as i32, qd as i32]);
         attn.pretranspose().unwrap();
         let x = Array::from_slice(&xs, &[1, seq as i32, hid as i32]);
         let mut kv = None;
@@ -1043,15 +1202,15 @@ mod tests {
         let got = y.as_slice::<f32>();
 
         // reference
-        let q = linear_ref(&xs, &wq, hid, hid);
+        let q = linear_ref(&xs, &wq, hid, qd);
         let k = linear_ref(&xs, &wk, hid, nkv * hd);
         let v = linear_ref(&xs, &wv, hid, nkv * hd);
         let scale = (hd as f32).sqrt().recip();
-        let mut ao = vec![0.0f32; seq * hid];
+        let mut ao = vec![0.0f32; seq * qd];
         for t in 0..seq {
             for h in 0..nh {
                 let g = h / (nh / nkv);
-                let qr = rope_ref(&q[t * hid + h * hd..t * hid + (h + 1) * hd], t, 10000.0);
+                let qr = rope_ref(&q[t * qd + h * hd..t * qd + (h + 1) * hd], t, 10000.0);
                 let kr: Vec<Vec<f32>> = (0..=t)
                     .map(|j| {
                         rope_ref(
@@ -1070,17 +1229,82 @@ mod tests {
                 let z: f32 = ex.iter().sum();
                 for (j, e) in ex.iter().enumerate() {
                     for d in 0..hd {
-                        ao[t * hid + h * hd + d] += e / z * v[j * nkv * hd + g * hd + d];
+                        ao[t * qd + h * hd + d] += e / z * v[j * nkv * hd + g * hd + d];
                     }
                 }
             }
         }
-        let want = linear_ref(&ao, &wo, hid, hid);
+        let want = linear_ref(&ao, &wo, qd, hid);
         assert_eq!(got.len(), want.len());
         for t in 0..seq {
             let (g, w) = (&got[t * hid..(t + 1) * hid], &want[t * hid..(t + 1) * hid]);
             for i in 0..hid {
                 assert!((g[i] - w[i]).abs() < 1e-3, "pos {t}: {g:?} vs {w:?}");
+            }
+        }
+    }
+
+    /// #301: a prompt sent as chunks gives the same output as one step. The
+    /// second chunk is several tokens against a longer cache (q_len 3 <
+    /// kv_len 5), so the causal mask must line up with the bottom-right of
+    /// the score matrix; aligned top-left, token 2 would see only key 0.
+    #[test]
+    fn test_chunked_prefill_matches_one_step() {
+        let (hid, nh, nkv, hd, seq, split) = (8usize, 2usize, 1usize, 4usize, 5usize, 2usize);
+        let qd = nh * hd;
+        let cfg = super::MlxShardConfig {
+            num_total_blocks: 1,
+            hidden_dim: hid,
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            intermediate_dim: 16,
+            vocab_size: 16,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        };
+        let w = |n_out: usize, n_in: usize, seed: usize| -> Vec<f32> {
+            (0..n_out * n_in)
+                .map(|i| ((i * 7 + seed * 3) % 11) as f32 / 11.0 - 0.5)
+                .collect()
+        };
+        let mut attn = super::MlxAttention::new(&cfg).unwrap();
+        *attn.q_proj.weight = Array::from_slice(&w(qd, hid, 1), &[qd as i32, hid as i32]);
+        *attn.k_proj.weight =
+            Array::from_slice(&w(nkv * hd, hid, 2), &[(nkv * hd) as i32, hid as i32]);
+        *attn.v_proj.weight =
+            Array::from_slice(&w(nkv * hd, hid, 3), &[(nkv * hd) as i32, hid as i32]);
+        *attn.o_proj.weight = Array::from_slice(&w(hid, qd, 4), &[hid as i32, qd as i32]);
+        attn.pretranspose().unwrap();
+        let xs: Vec<f32> = (0..seq * hid)
+            .map(|i| ((i * 5) % 7) as f32 / 7.0 - 0.3)
+            .collect();
+        let run = |attn: &mut super::MlxAttention,
+                   kv: &mut Option<(Array, Array)>,
+                   from: usize,
+                   to: usize| {
+            let x = Array::from_slice(
+                &xs[from * hid..to * hid],
+                &[1, (to - from) as i32, hid as i32],
+            );
+            let y = attn.forward(&x, kv, from).unwrap();
+            y.eval().unwrap();
+            y.as_slice::<f32>().to_vec()
+        };
+
+        let mut kv = None;
+        let whole = run(&mut attn, &mut kv, 0, seq);
+        let mut kv = None;
+        let mut chunked = run(&mut attn, &mut kv, 0, split);
+        chunked.extend(run(&mut attn, &mut kv, split, seq));
+
+        for t in 0..seq {
+            let (a, b) = (
+                &whole[t * hid..(t + 1) * hid],
+                &chunked[t * hid..(t + 1) * hid],
+            );
+            for i in 0..hid {
+                assert!((a[i] - b[i]).abs() < 1e-4, "pos {t}: {a:?} vs {b:?}");
             }
         }
     }
@@ -1101,7 +1325,7 @@ mod tests {
             ))
             .unwrap();
         c.eval().unwrap();
-        let v: f32 = c.reshape(&[4]).unwrap().index(0).item();
+        let v: f32 = c.reshape(&[4]).unwrap().index(0).item_cast();
         assert!((v - 22.0).abs() < 0.01);
         eprintln!("[OK] matmul {v}");
     }
@@ -1142,7 +1366,7 @@ mod tests {
         .unwrap()
         .sum(None)
         .unwrap()
-        .item();
+        .item_cast();
         assert!((s - 1.0).abs() < 0.01);
         eprintln!("[OK] softmax {s:.4}");
     }
@@ -1158,7 +1382,7 @@ mod tests {
     }
     #[test]
     fn test_mlx_concat() {
-        let c = mlx_rs::ops::concatenate_axis(
+        let c = mlx_rs::ops::concatenate(
             &[
                 &Array::from_slice::<f32>(&[1.0; 8], &[1, 2, 4]),
                 &Array::from_slice::<f32>(&[2.0; 4], &[1, 1, 4]),
@@ -1175,7 +1399,7 @@ mod tests {
             .add(Array::from_slice::<f32>(&[3.0, 4.0], &[2]))
             .unwrap();
         c.eval().unwrap();
-        let v: f32 = c.index(0).item();
+        let v: f32 = c.index(0).item_cast();
         assert!((v - 4.0).abs() < 0.01);
         eprintln!("[OK] eval {v}");
     }
@@ -1341,7 +1565,9 @@ mod tests {
         eprintln!("  forward_full ({} tokens)...", ids.len());
         let logits = shard.forward_full(1, &ids, 0).expect("forward");
         let flat = logits.reshape(&[-1]).unwrap();
-        let next: i32 = mlx_rs::ops::indexing::argmax(&flat, None).unwrap().item();
+        let next: i32 = mlx_rs::ops::indexing::argmax(&flat, None)
+            .unwrap()
+            .item_cast();
         let decoded = shard.tokenizer.decode(&[next as u32]).unwrap_or("?".into());
         eprintln!("[OK] forward_full — next='{decoded}' (id={next})");
     }
@@ -1414,7 +1640,9 @@ mod tests {
 
         // Sample first token
         let flat = logits.reshape(&[-1]).unwrap();
-        let mut next: i32 = mlx_rs::ops::indexing::argmax(&flat, None).unwrap().item();
+        let mut next: i32 = mlx_rs::ops::indexing::argmax(&flat, None)
+            .unwrap()
+            .item_cast();
         let first_tok = shard.tokenizer.decode(&[next as u32]).unwrap_or("?".into());
 
         // ── Decode (5 steps, timed) ──────────────────────────────────────
@@ -1427,7 +1655,9 @@ mod tests {
                 .forward_full(session, &[next as u32], sp)
                 .expect("decode");
             let flat = logits.reshape(&[-1]).unwrap();
-            next = mlx_rs::ops::indexing::argmax(&flat, None).unwrap().item();
+            next = mlx_rs::ops::indexing::argmax(&flat, None)
+                .unwrap()
+                .item_cast();
             sp += 1;
         }
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
