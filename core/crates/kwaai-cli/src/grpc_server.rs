@@ -65,6 +65,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::config::KwaaiNetConfig;
+use crate::config_handle::ConfigHandle;
 
 /// Default TCP loopback port, used when nothing asks for a specific one.
 pub const DEFAULT_GRPC_TCP_PORT: u16 = 8093;
@@ -105,7 +106,9 @@ struct InferenceState {
 }
 
 pub struct KwaaiNetService {
-    config: Arc<KwaaiNetConfig>,
+    /// The node's config snapshot. Every operation takes `current()` once
+    /// at its start and keeps it; config.yaml is never read here.
+    config: ConfigHandle,
     inference: Arc<Mutex<Option<Arc<Mutex<InferenceState>>>>>,
     /// The native swarm handle, filled in once the p2p node is up.
     ///
@@ -139,9 +142,10 @@ struct RagShared {
     /// storage layer was written against. Revisit if RAG ops on
     /// distinct KBs ever need to overlap.
     lock: Arc<Mutex<()>>,
-    /// Orders `rag_init`'s config write against `rag_status`'s read, so
-    /// status never parses a half-written file yet never waits on `lock`.
-    config_lock: Arc<Mutex<()>>,
+    /// The node's config snapshot. KB lookups read it; `rag_init` writes
+    /// through it (`ConfigHandle::persist_with`), so a new KB is visible to
+    /// the next op without a reload.
+    config: ConfigHandle,
     /// Opened local vector stores, cached per data dir for the daemon's
     /// lifetime.
     ///
@@ -158,9 +162,9 @@ struct RagShared {
 }
 
 impl KwaaiNetService {
-    pub fn new(config: KwaaiNetConfig) -> Self {
+    pub fn new(config: ConfigHandle) -> Self {
         Self {
-            config: Arc::new(config),
+            config: config.clone(),
             inference: Arc::new(Mutex::new(None)),
             net: Arc::new(RwLock::new(None)),
             dht: Arc::new(RwLock::new(None)),
@@ -168,7 +172,7 @@ impl KwaaiNetService {
             #[cfg(feature = "rag")]
             rag: RagShared {
                 lock: Arc::new(Mutex::new(())),
-                config_lock: Arc::new(Mutex::new(())),
+                config,
                 stores: Arc::new(Mutex::new(HashMap::new())),
                 upload_slots: Arc::new(tokio::sync::Semaphore::new(RAG_MAX_UPLOADS)),
             },
@@ -182,7 +186,7 @@ impl KwaaiNetService {
             return Ok(existing.clone());
         }
 
-        let cfg = self.config.clone();
+        let cfg = self.config.current();
         // `InferenceEngine::new` and `load_model` are sync + CPU-heavy, so do
         // the work on the blocking pool and not on the gRPC reactor thread.
         let state = tokio::task::spawn_blocking(move || build_inference_state(&cfg))
@@ -258,8 +262,10 @@ impl KwaaiNet for KwaaiNetService {
         let cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        // Clone the bits each per-frame task captures.
-        let cfg = self.config.clone();
+        // Clone the bits each per-frame task captures. Config is the handle,
+        // not a snapshot: a session can outlive any number of reloads, so
+        // each operation takes `current()` when its frame arrives.
+        let config = self.config.clone();
         let inference_slot = self.inference.clone();
         let net_slot = self.net.clone();
         let dht_slot = self.dht.clone();
@@ -312,6 +318,7 @@ impl KwaaiNet for KwaaiNetService {
                     }
 
                     client_frame::Body::Status(_) => {
+                        let cfg = config.current();
                         // peer_count is the routing-table size, matching the
                         // field's documented meaning. All three are 0 when the
                         // swarm is not up yet and there is no handle to ask.
@@ -319,7 +326,8 @@ impl KwaaiNet for KwaaiNetService {
                             match net_slot.read().await.clone() {
                                 Some(handle) => match handle.network_snapshot().await {
                                     Ok(snapshot) => {
-                                        let bootstraps = crate::peers_view::bootstrap_peer_ids();
+                                        let bootstraps =
+                                            crate::peers_view::bootstrap_peer_ids_from(&cfg);
                                         let (total, reachable) =
                                             bootstrap_health(&snapshot, &bootstraps);
                                         (snapshot.routing.len() as u32, total, reachable)
@@ -355,7 +363,7 @@ impl KwaaiNet for KwaaiNetService {
                         spawn_session_generate(
                             id,
                             req,
-                            cfg.clone(),
+                            config.current(),
                             inference_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
@@ -364,14 +372,21 @@ impl KwaaiNet for KwaaiNetService {
                     }
 
                     client_frame::Body::ShardRun(req) => {
-                        spawn_session_shard_run(id, req, out_tx.clone(), cancels.clone()).await;
+                        spawn_session_shard_run(
+                            id,
+                            req,
+                            config.current(),
+                            out_tx.clone(),
+                            cancels.clone(),
+                        )
+                        .await;
                     }
 
                     client_frame::Body::BlockCoverage(req) => {
                         spawn_session_block_coverage(
                             id,
                             req,
-                            cfg.clone(),
+                            config.current(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -382,7 +397,7 @@ impl KwaaiNet for KwaaiNetService {
                         spawn_session_storage_discovery(
                             id,
                             req,
-                            cfg.clone(),
+                            config.current(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -393,6 +408,7 @@ impl KwaaiNet for KwaaiNetService {
                         spawn_session_network(
                             id,
                             req,
+                            config.current(),
                             net_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
@@ -409,7 +425,7 @@ impl KwaaiNet for KwaaiNetService {
                             id,
                             req,
                             dht_slot.clone(),
-                            cfg.clone(),
+                            config.current(),
                             out_tx.clone(),
                         )
                         .await;
@@ -439,7 +455,7 @@ impl KwaaiNet for KwaaiNetService {
                     // that task (see `RagShared`). Upload pieces never wait.
                     #[cfg(feature = "rag")]
                     client_frame::Body::RagStatus(_) => {
-                        spawn_session_rag_status(id, out_tx.clone(), rag.config_lock.clone());
+                        spawn_session_rag_status(id, out_tx.clone(), rag.config.current());
                     }
 
                     #[cfg(feature = "rag")]
@@ -704,17 +720,17 @@ fn classify_shard_error(msg: &str) -> ErrorCode {
 // RAG session ops
 // ---------------------------------------------------------------------------
 //
-// Config freshness: the service holds an `Arc<KwaaiNetConfig>` captured at
-// startup, but `rag_init` *writes* config (it persists a new KB and calls
-// `cfg.save()`). If these handlers read the startup snapshot, an init would
-// be invisible to every later op in the same daemon process. So each handler
-// loads config from disk itself, exactly as the CLI does — the snapshot is
-// never consulted on the RAG path.
+// Config: every handler takes the node's snapshot (`RagShared::config`) once
+// at its start and never reads config.yaml. `rag_init` writes its KB through
+// the handle (`ConfigHandle::persist_with`: file and snapshot together), so
+// an init is visible to the next op. A KB created on disk by another process
+// (the CLI's `rag init`) is not, until the node's config is reloaded — see
+// docs/CONFIG_RELOAD.md.
 //
 // Blocking: MetaStore / StorageDb opens, vector-store calls, text extraction
 // and the BM25 build are sync and CPU/IO-heavy, so they run under
-// `spawn_blocking`. Two kinds stay on the reactor: config loads (one small
-// file) and the metadata/BM25 writes `ingest_text` makes inline.
+// `spawn_blocking`. The metadata/BM25 writes `ingest_text` makes inline stay
+// on the reactor.
 
 /// Default `top_k` when the client sends 0.
 #[cfg(feature = "rag")]
@@ -962,19 +978,17 @@ fn sweep_stale_spools(dir: &std::path::Path, older_than: std::time::Duration) ->
 /// schema from an older build) is reported with an empty doc list instead
 /// of failing the status of every other KB.
 ///
-/// Takes only the config lock, not the RAG lock: it only reads, and an
-/// ingest holds the RAG lock for minutes. SQLite (WAL) serves its reads
-/// alongside the ingest's writes.
+/// Takes no lock: it only reads, from the config snapshot, and an ingest
+/// holds the RAG lock for minutes. SQLite (WAL) serves its reads alongside
+/// the ingest's writes.
 #[cfg(feature = "rag")]
 fn spawn_session_rag_status(
     id: u64,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
-    config_lock: Arc<Mutex<()>>,
+    cfg: Arc<KwaaiNetConfig>,
 ) {
     tokio::spawn(async move {
-        let _guard = config_lock.lock().await;
-
-        let kbs = tokio::task::spawn_blocking(collect_rag_kbs).await;
+        let kbs = tokio::task::spawn_blocking(move || collect_rag_kbs(&cfg)).await;
 
         match kbs {
             Ok(Ok(kbs)) => {
@@ -1002,11 +1016,8 @@ fn spawn_session_rag_status(
 
 /// Sync half of `rag_status`. Runs on the blocking pool.
 #[cfg(feature = "rag")]
-fn collect_rag_kbs() -> Result<Vec<RagKb>> {
+fn collect_rag_kbs(cfg: &KwaaiNetConfig) -> Result<Vec<RagKb>> {
     use kwaai_rag::meta_store::MetaStore;
-
-    // Fresh from disk — see the module comment on config freshness.
-    let cfg = KwaaiNetConfig::load_or_create()?;
 
     let mut out = Vec::new();
     for name in cfg.rag_kb_names() {
@@ -1047,7 +1058,9 @@ fn spawn_session_rag_init(
 ) {
     tokio::spawn(async move {
         let _guard = rag.lock.lock().await;
-        let _config = rag.config_lock.lock().await;
+        // One snapshot for the whole init, taken under the RAG lock so a
+        // concurrent init's write-through is already in it.
+        let cfg = rag.config.current();
 
         let kb = match rag_kb_or_default(&req.kb) {
             Ok(kb) => kb,
@@ -1055,10 +1068,13 @@ fn spawn_session_rag_init(
         };
         let requested = req.embed_model.trim().to_string();
         let kb_for_args = kb.clone();
-        let args = tokio::task::spawn_blocking(move || rag_init_args(&kb_for_args, &requested))
-            .await
-            .context("rag init task panicked")
-            .and_then(|r| r);
+        let cfg_for_args = cfg.clone();
+        let args = tokio::task::spawn_blocking(move || {
+            rag_init_args(&cfg_for_args, &kb_for_args, &requested)
+        })
+        .await
+        .context("rag init task panicked")
+        .and_then(|r| r);
         let (embed_model, rag_dir) = match args {
             Ok(args) => args,
             Err(e) => return send_rag_error(id, &e, &out_tx).await,
@@ -1067,15 +1083,27 @@ fn spawn_session_rag_init(
         // init_kb is async (it awaits the Ollama probe and the tenant
         // create), so it is driven directly; its store opens, which replay
         // the corpus, run on the blocking pool inside it.
-        match crate::rag_cmd::init_kb(&kb, embed_model, rag_dir, |_| {}).await {
+        let handle = rag.config.clone();
+        let init = crate::rag_cmd::init_kb_with(
+            &kb,
+            embed_model,
+            rag_dir,
+            |_| {},
+            &cfg,
+            |edit| handle.persist_with(|c| edit(c)).map(|_| ()),
+        )
+        .await;
+        match init {
             Ok(outcome) => {
                 // A tenant init created is absent from a store cached before it.
                 rag.stores.lock().await.remove(&outcome.data_dir);
 
-                // Re-read so the reply reflects persisted state rather
-                // than what we think we just wrote.
+                // Read back from the snapshot the write-through produced, so
+                // the reply reflects what later ops will see.
                 let kb_for_task = kb.clone();
-                let built = tokio::task::spawn_blocking(move || single_rag_kb(&kb_for_task)).await;
+                let after = rag.config.current();
+                let built =
+                    tokio::task::spawn_blocking(move || single_rag_kb(&after, &kb_for_task)).await;
 
                 match built {
                     Ok(Ok(kb_msg)) => {
@@ -1110,10 +1138,13 @@ fn spawn_session_rag_init(
 /// dir, and its model unless the request names another and it holds no
 /// documents, whose vectors the new model could not be compared against.
 #[cfg(feature = "rag")]
-fn rag_init_args(kb: &str, requested: &str) -> Result<(String, Option<PathBuf>)> {
+fn rag_init_args(
+    cfg: &KwaaiNetConfig,
+    kb: &str,
+    requested: &str,
+) -> Result<(String, Option<PathBuf>)> {
     use kwaai_rag::meta_store::MetaStore;
 
-    let cfg = KwaaiNetConfig::load_or_create()?;
     let Some(existing) = cfg.get_rag_kb(kb) else {
         let model = if requested.is_empty() {
             crate::config::RagConfig::default().embed_model
@@ -1148,8 +1179,8 @@ fn rag_init_args(kb: &str, requested: &str) -> Result<(String, Option<PathBuf>)>
 
 /// Build one [`RagKb`] from persisted config. Sync; run on the blocking pool.
 #[cfg(feature = "rag")]
-fn single_rag_kb(kb: &str) -> Result<RagKb> {
-    collect_rag_kbs()?
+fn single_rag_kb(cfg: &KwaaiNetConfig, kb: &str) -> Result<RagKb> {
+    collect_rag_kbs(cfg)?
         .into_iter()
         .find(|k| k.name == kb)
         .with_context(|| format!("KB '{kb}' missing from config immediately after init"))
@@ -1360,7 +1391,7 @@ async fn run_rag_ingest(
     use std::pin::Pin;
 
     let kb = rag_kb_or_default(&req.kb)?;
-    let (rag_cfg, tenant_id) = crate::rag_cmd::load_rag_config_for(&kb)?;
+    let (rag_cfg, tenant_id) = crate::rag_cmd::rag_config_for(&rag.config.current(), &kb)?;
     reject_if_remote(&kb, &rag_cfg)?;
 
     let doc_name = req.doc_name.trim().to_string();
@@ -1671,7 +1702,7 @@ fn spawn_session_rag_query(
     tokio::spawn(async move {
         let _guard = rag.lock.lock().await;
 
-        match run_rag_query(req, rag.stores.clone()).await {
+        match run_rag_query(req, rag.config.current(), rag.stores.clone()).await {
             Ok(chunks) => {
                 let _ = out_tx
                     .send(Ok(ServerFrame {
@@ -1687,7 +1718,11 @@ fn spawn_session_rag_query(
 }
 
 #[cfg(feature = "rag")]
-async fn run_rag_query(req: RagQueryRequest, rag_stores: RagStores) -> Result<Vec<RagChunk>> {
+async fn run_rag_query(
+    req: RagQueryRequest,
+    cfg: Arc<KwaaiNetConfig>,
+    rag_stores: RagStores,
+) -> Result<Vec<RagChunk>> {
     use kwaai_rag::{
         embedder::EmbedClient,
         meta_store::MetaStore,
@@ -1700,7 +1735,7 @@ async fn run_rag_query(req: RagQueryRequest, rag_stores: RagStores) -> Result<Ve
         anyhow::bail!("rag_query requires non-empty query text");
     }
 
-    let (rag_cfg, tenant_id) = crate::rag_cmd::load_rag_config_for(&kb)?;
+    let (rag_cfg, tenant_id) = crate::rag_cmd::rag_config_for(&cfg, &kb)?;
     reject_if_remote(&kb, &rag_cfg)?;
 
     let data_dir = rag_cfg.data_dir();
@@ -1794,7 +1829,7 @@ fn spawn_session_rag_delete(
     tokio::spawn(async move {
         let _guard = rag.lock.lock().await;
 
-        match run_rag_delete(req, rag.stores.clone()).await {
+        match run_rag_delete(req, rag.config.current(), rag.stores.clone()).await {
             Ok(reply) => {
                 let _ = out_tx
                     .send(Ok(ServerFrame {
@@ -1820,7 +1855,11 @@ fn spawn_session_rag_delete(
 /// ignored: both are logged, and the vector store's is the one worth
 /// reclaiming, so it fails the op rather than reporting a clean delete.
 #[cfg(feature = "rag")]
-async fn run_rag_delete(req: RagDeleteRequest, rag_stores: RagStores) -> Result<RagDeleteReply> {
+async fn run_rag_delete(
+    req: RagDeleteRequest,
+    cfg: Arc<KwaaiNetConfig>,
+    rag_stores: RagStores,
+) -> Result<RagDeleteReply> {
     use kwaai_rag::meta_store::MetaStore;
 
     let kb = rag_kb_or_default(&req.kb)?;
@@ -1829,7 +1868,7 @@ async fn run_rag_delete(req: RagDeleteRequest, rag_stores: RagStores) -> Result<
         anyhow::bail!("rag_delete requires a document name");
     }
 
-    let (rag_cfg, tenant_id) = crate::rag_cmd::load_rag_config_for(&kb)?;
+    let (rag_cfg, tenant_id) = crate::rag_cmd::rag_config_for(&cfg, &kb)?;
     reject_if_remote(&kb, &rag_cfg)?;
 
     let data_dir = rag_cfg.data_dir();
@@ -2042,6 +2081,7 @@ fn shard_run_turns(req: &ShardRunRequest) -> Result<Vec<crate::shard_cmd::Turn>,
 async fn spawn_session_shard_run(
     id: u64,
     req: ShardRunRequest,
+    cfg: Arc<KwaaiNetConfig>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2067,8 +2107,8 @@ async fn spawn_session_shard_run(
     let opts = crate::shard_cmd::ShardRunOptions {
         turns,
         model: req.model,
-        // The length is the node's shard.max_tokens, which run_streaming
-        // reads per run; no circuit id travels on the wire yet.
+        // The length is shard.max_tokens from `cfg`, the snapshot this run
+        // took when its frame arrived; no circuit id travels on the wire yet.
         max_tokens: None,
         circuit_id: None,
         // Opt-in per request: the client asks for routing telemetry only when
@@ -2080,7 +2120,7 @@ async fn spawn_session_shard_run(
     tokio::spawn(async move {
         use futures::StreamExt as _;
 
-        let mut stream = Box::pin(crate::shard_cmd::run_streaming(opts));
+        let mut stream = Box::pin(crate::shard_cmd::run_streaming(opts, cfg));
 
         loop {
             tokio::select! {
@@ -2280,12 +2320,13 @@ async fn spawn_session_block_coverage(
             }
 
             if let Some((client, our_peer_id, bootstrap_peers)) = discovery.as_mut() {
-                let chain = crate::shard_cmd::discover_chain(
+                let chain = crate::shard_cmd::discover_chain_with(
                     client,
                     our_peer_id,
                     &dht_prefix,
                     total_blocks,
                     bootstrap_peers,
+                    cfg.decentralized_dht,
                 )
                 .await;
 
@@ -2857,6 +2898,7 @@ fn network_identity(u: &NetworkUpdate) -> NetworkIdentity {
 async fn spawn_session_network(
     id: u64,
     req: NetworkRequest,
+    cfg: Arc<KwaaiNetConfig>,
     net: Arc<RwLock<Option<NetworkHandle>>>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
@@ -2893,8 +2935,8 @@ async fn spawn_session_network(
             DEFAULT_NETWORK_INTERVAL_SECS
         };
 
-        let bootstraps = crate::peers_view::bootstrap_peer_ids();
-        let trusted_relays = crate::peers_view::trusted_relay_peer_ids();
+        let bootstraps = crate::peers_view::bootstrap_peer_ids_from(&cfg);
+        let trusted_relays = crate::peers_view::trusted_relay_peer_ids_from(&cfg);
 
         // The reachability event source. `changed()` fires only on a genuine
         // change — address churn and repeated identifies do not move it — so
@@ -3605,7 +3647,7 @@ fn resolve_tcp_port(requested: Option<u16>, configured: Option<u16>) -> (u16, bo
 /// `requested_port` is the `--grpc-port` flag; absent, [`GRPC_PORT_ENV`], the
 /// config's `grpc_port`, then [`DEFAULT_GRPC_TCP_PORT`] apply. Port 0 binds an
 /// ephemeral port and reports the real one in [`grpc_port_file`].
-pub fn spawn(config: KwaaiNetConfig, requested_port: Option<u16>) -> Result<GrpcServerHandle> {
+pub fn spawn(config: ConfigHandle, requested_port: Option<u16>) -> Result<GrpcServerHandle> {
     #[cfg(feature = "rag")]
     std::thread::spawn(|| {
         let swept = sweep_stale_spools(&std::env::temp_dir(), RAG_SPOOL_STALE_AFTER);
@@ -3613,7 +3655,7 @@ pub fn spawn(config: KwaaiNetConfig, requested_port: Option<u16>) -> Result<Grpc
             info!(files = swept, "removed stale RAG upload spool files");
         }
     });
-    let (tcp_port, explicit) = resolve_tcp_port(requested_port, config.grpc_port);
+    let (tcp_port, explicit) = resolve_tcp_port(requested_port, config.current().grpc_port);
     spawn_bound(config, tcp_port, explicit)
 }
 
@@ -3625,6 +3667,13 @@ pub fn spawn(config: KwaaiNetConfig, requested_port: Option<u16>) -> Result<Grpc
 /// nothing left to assert.
 #[cfg(test)]
 pub(crate) fn spawn_on_tcp_port(config: KwaaiNetConfig, tcp_port: u16) -> GrpcServerHandle {
+    let config = ConfigHandle::new(config, crate::cli::StartOverrides::default());
+    spawn_bound(config, tcp_port, true).expect("test gRPC server binds")
+}
+
+/// [`spawn_on_tcp_port`] with a handle the test keeps, to reload it.
+#[cfg(test)]
+pub(crate) fn spawn_on_tcp_port_with(config: ConfigHandle, tcp_port: u16) -> GrpcServerHandle {
     spawn_bound(config, tcp_port, true).expect("test gRPC server binds")
 }
 
@@ -3635,8 +3684,8 @@ pub(crate) fn spawn_on_tcp_port(config: KwaaiNetConfig, tcp_port: u16) -> GrpcSe
 /// that leniency predates this argument. But when a supervisor *asked* for a
 /// port, coming up without it strands it: a live pid, a written status file,
 /// and nothing listening. That case exits instead, so the caller can retry.
-fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<GrpcServerHandle> {
-    let ipv6 = config.ipv6();
+fn spawn_bound(config: ConfigHandle, tcp_port: u16, explicit: bool) -> Result<GrpcServerHandle> {
+    let ipv6 = config.current().ipv6();
     let (shutdown_tcp_tx, shutdown_tcp_rx) = tokio::sync::broadcast::channel::<()>(1);
     #[cfg(unix)]
     let (shutdown_unix_tx, shutdown_unix_rx) = oneshot::channel::<()>();
@@ -4066,12 +4115,21 @@ mod tests {
         let taken = squatter.local_addr().expect("squatter addr").port();
 
         assert!(
-            spawn_bound(KwaaiNetConfig::default(), taken, true).is_err(),
+            spawn_bound(
+                ConfigHandle::new(KwaaiNetConfig::default(), Default::default()),
+                taken,
+                true
+            )
+            .is_err(),
             "explicit port clash must abort"
         );
 
-        let lenient = spawn_bound(KwaaiNetConfig::default(), taken, false)
-            .expect("default-port clash must still come up");
+        let lenient = spawn_bound(
+            ConfigHandle::new(KwaaiNetConfig::default(), Default::default()),
+            taken,
+            false,
+        )
+        .expect("default-port clash must still come up");
         // No listener means no port file to mislead a client into dialling.
         assert!(!grpc_port_file().exists());
         drop(lenient);
@@ -4086,7 +4144,12 @@ mod tests {
         let _env = EnvGuard::set(tmp.path());
 
         // Port 0 exercises the ephemeral path the GUI's retry falls back on.
-        let handle = spawn_bound(KwaaiNetConfig::default(), 0, true).expect("ephemeral bind");
+        let handle = spawn_bound(
+            ConfigHandle::new(KwaaiNetConfig::default(), Default::default()),
+            0,
+            true,
+        )
+        .expect("ephemeral bind");
 
         let recorded = std::fs::read_to_string(grpc_port_file()).expect("port file written");
         let port: u16 = recorded.trim().parse().expect("port file holds a number");
@@ -4111,12 +4174,22 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create tempdir for fake HOME");
         let _env = EnvGuard::set(tmp.path());
 
-        let first = spawn_bound(KwaaiNetConfig::default(), 0, true).expect("bind");
+        let first = spawn_bound(
+            ConfigHandle::new(KwaaiNetConfig::default(), Default::default()),
+            0,
+            true,
+        )
+        .expect("bind");
         let a = kwaai_rpc::auth::read_token_file(&grpc_token_file()).expect("token written");
         drop(first);
         assert!(!grpc_token_file().exists(), "token removed on shutdown");
 
-        let second = spawn_bound(KwaaiNetConfig::default(), 0, true).expect("bind");
+        let second = spawn_bound(
+            ConfigHandle::new(KwaaiNetConfig::default(), Default::default()),
+            0,
+            true,
+        )
+        .expect("bind");
         let b = kwaai_rpc::auth::read_token_file(&grpc_token_file()).expect("token written");
         assert_ne!(a, b, "each start draws a new token");
         drop(second);
@@ -4134,7 +4207,12 @@ mod tests {
         let port = squatter.local_addr().unwrap().port();
         kwaai_rpc::auth::write_token_file(&grpc_token_file(), "live").unwrap();
 
-        assert!(spawn_bound(KwaaiNetConfig::default(), port, true).is_err());
+        assert!(spawn_bound(
+            ConfigHandle::new(KwaaiNetConfig::default(), Default::default()),
+            port,
+            true
+        )
+        .is_err());
         assert_eq!(
             kwaai_rpc::auth::read_token_file(&grpc_token_file()).unwrap(),
             "live"
@@ -4148,7 +4226,12 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create tempdir for fake HOME");
         let _env = EnvGuard::set(tmp.path());
 
-        let handle = spawn_bound(KwaaiNetConfig::default(), 0, true).expect("bind");
+        let handle = spawn_bound(
+            ConfigHandle::new(KwaaiNetConfig::default(), Default::default()),
+            0,
+            true,
+        )
+        .expect("bind");
         kwaai_rpc::auth::write_token_file(&grpc_token_file(), "other").unwrap();
         drop(handle);
         assert_eq!(
@@ -5067,6 +5150,135 @@ mod tests {
         });
     }
 
+    /// Send one ShardRun with `events` set and return the first `Resolved`
+    /// event's message, or the error message if the run fails first. Stops
+    /// at whichever comes first, so no p2p daemon is needed.
+    async fn first_shard_run_outcome(port: u16) -> Result<String, String> {
+        use futures::StreamExt as _;
+        use kwaai_rpc::v1::InferencePhase;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let mut client = authed_client(port).await;
+        let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(4);
+        tx.send(ClientFrame {
+            id: 1,
+            body: Some(client_frame::Body::ShardRun(ShardRunRequest {
+                events: true,
+                ..shard_run("hello", vec![])
+            })),
+        })
+        .await
+        .expect("send shard_run frame");
+        let mut inbound = client
+            .session(ReceiverStream::new(rx))
+            .await
+            .expect("open Session")
+            .into_inner();
+        let outcome = tokio::time::timeout(Duration::from_secs(45), async {
+            while let Some(Ok(frame)) = inbound.next().await {
+                match frame.body {
+                    Some(server_frame::Body::InferenceEvent(e))
+                        if e.phase == InferencePhase::Resolved as i32 =>
+                    {
+                        return Ok(e.message);
+                    }
+                    Some(server_frame::Body::Error(e)) => return Err(e.message),
+                    Some(server_frame::Body::Done(_)) => return Err("Done before Resolved".into()),
+                    _ => {}
+                }
+            }
+            Err("session ended before Resolved".to_string())
+        })
+        .await
+        .unwrap_or_else(|_| Err("timed out waiting for Resolved".to_string()));
+        drop(inbound);
+        drop(tx);
+        outcome
+    }
+
+    /// A corrupt config.yaml written while the node runs must not break the
+    /// next ShardRun: the run takes its config from the snapshot, which still
+    /// names the model it started with. Before the snapshot, the run re-read
+    /// the file and failed with "parsing .../config.yaml".
+    #[tokio::test]
+    async fn shard_run_ignores_a_corrupt_config_file() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+
+        let cfg = KwaaiNetConfig {
+            model: "snapshot-org/Snapshot-Model".into(),
+            ..Default::default()
+        };
+        cfg.save().expect("seed config");
+        let port = ephemeral_port();
+        let handle = spawn_on_tcp_port(cfg, port);
+        assert!(wait_for(Duration::from_secs(2), || tcp_accepting(port)).await);
+
+        let path = crate::config::config_file();
+        assert!(
+            path.starts_with(tmp.path()),
+            "config not sandboxed: {path:?}"
+        );
+        std::fs::write(&path, "model: [half-written\n  shard: {{{").expect("corrupt it");
+        // The probe is live: the file really does not parse.
+        assert!(KwaaiNetConfig::load_or_create().is_err());
+
+        let outcome = first_shard_run_outcome(port).await;
+        let msg = outcome.unwrap_or_else(|e| panic!("ShardRun failed before Resolved: {e}"));
+        assert!(
+            msg.contains("snapshot-org/Snapshot-Model"),
+            "Resolved should name the snapshot's model, got {msg:?}"
+        );
+
+        drop(handle);
+        wait_for_close(port).await.unwrap_or_else(|last| {
+            panic!("TCP listener still {last:?} {LISTENER_CLOSE_BUDGET:?} after handle drop")
+        });
+    }
+
+    /// A reload changes what the next ShardRun uses — no restart, no
+    /// per-run re-read — and an invalid file leaves it alone.
+    #[tokio::test]
+    async fn shard_run_sees_a_reload_and_not_a_rejected_one() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+
+        let first = KwaaiNetConfig {
+            model: "first-org/First-Model".into(),
+            ..Default::default()
+        };
+        first.save().expect("seed config");
+        let config = ConfigHandle::new(first.clone(), crate::cli::StartOverrides::default());
+        let port = ephemeral_port();
+        let handle = spawn_on_tcp_port_with(config.clone(), port);
+        assert!(wait_for(Duration::from_secs(2), || tcp_accepting(port)).await);
+
+        // Written but not reloaded: the node keeps the snapshot.
+        let second = KwaaiNetConfig {
+            model: "second-org/Second-Model".into(),
+            ..first.clone()
+        };
+        second.save().expect("edit config");
+        let msg = first_shard_run_outcome(port).await.expect("Resolved");
+        assert!(msg.contains("first-org/First-Model"), "{msg:?}");
+
+        config.reload().expect("valid file reloads");
+        let msg = first_shard_run_outcome(port).await.expect("Resolved");
+        assert!(msg.contains("second-org/Second-Model"), "{msg:?}");
+
+        std::fs::write(crate::config::config_file(), "garbage: [").expect("corrupt it");
+        assert!(config.reload().is_err(), "a corrupt file must be rejected");
+        let msg = first_shard_run_outcome(port).await.expect("Resolved");
+        assert!(msg.contains("second-org/Second-Model"), "{msg:?}");
+
+        drop(handle);
+        wait_for_close(port).await.unwrap_or_else(|last| {
+            panic!("TCP listener still {last:?} {LISTENER_CLOSE_BUDGET:?} after handle drop")
+        });
+    }
+
     fn turn(role: &str, content: &str) -> kwaai_rpc::v1::ChatTurn {
         kwaai_rpc::v1::ChatTurn {
             role: role.to_string(),
@@ -5292,7 +5504,10 @@ mod tests {
         /// talks to) a real daemon on the fixed port.
         async fn spawn_test_server() -> (GrpcServerHandle, u16) {
             let port = ephemeral_port();
-            let handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+            // The node's snapshot is what config.yaml holds when it starts,
+            // as for `run-node`: tests write their KBs first.
+            let cfg = KwaaiNetConfig::load_or_create().expect("load config");
+            let handle = spawn_on_tcp_port(cfg, port);
             // The TCP bind happens on a spawned task, so the listener is not
             // up yet when `spawn_on_tcp_port` returns. `round_trip` connects
             // immediately, and would see ConnectionRefused without this.
@@ -5342,6 +5557,57 @@ mod tests {
                 ),
                 other => panic!("expected a RagStatus frame first, got {other:?}"),
             }
+
+            drop(handle);
+        }
+
+        /// A corrupt config.yaml written while the node runs must not break
+        /// the next RAG op: the KB list comes from the snapshot. Before the
+        /// snapshot, every RAG op re-read the file and failed to parse it.
+        #[tokio::test]
+        async fn rag_ops_ignore_a_corrupt_config_file() {
+            let _serial = TEST_LOCK.lock().await;
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let _env = EnvGuard::set(tmp.path());
+            save_local_kb(tmp.path(), None);
+
+            let (handle, port) = spawn_test_server().await;
+            std::fs::write(crate::config::config_file(), "rag_kbs: {{{ half-written")
+                .expect("corrupt it");
+            assert!(
+                KwaaiNetConfig::load_or_create().is_err(),
+                "the probe must really be corrupt"
+            );
+
+            let bodies = round_trip(port, client_frame::Body::RagStatus(RagStatusRequest {})).await;
+            assert!(
+                matches!(bodies.last(), Some(server_frame::Body::Done(_))),
+                "rag_status should end in Done, got {bodies:?}"
+            );
+            match bodies.first() {
+                Some(server_frame::Body::RagStatus(u)) => assert!(
+                    u.kbs.iter().any(|k| k.name == "default"),
+                    "the snapshot's KB should be listed, got {:?}",
+                    u.kbs
+                ),
+                other => panic!("expected a RagStatus frame first, got {other:?}"),
+            }
+
+            // A per-KB op resolves its KB from the snapshot too: the unknown
+            // document is NOT_FOUND, not a config parse failure.
+            let bodies = round_trip(
+                port,
+                client_frame::Body::RagDelete(RagDeleteRequest {
+                    kb: "default".into(),
+                    doc_name: "never-ingested.txt".into(),
+                }),
+            )
+            .await;
+            let msg = expect_error(&bodies, ErrorCode::NotFound);
+            assert!(
+                msg.contains("never-ingested.txt") && !msg.contains("parsing"),
+                "should be the document's NOT_FOUND, got {msg:?}"
+            );
 
             drop(handle);
         }

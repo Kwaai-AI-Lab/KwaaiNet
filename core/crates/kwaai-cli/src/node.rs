@@ -58,7 +58,12 @@ pub async fn run_node(
     //
     // The native path also hands it the swarm once that exists, which is what
     // lets the Network op serve; see `attach_network`.
-    let grpc_handle = crate::grpc_server::spawn(config.clone(), grpc_port)?;
+    //
+    // `config_handle` is the node's config snapshot from here on: the gRPC
+    // service and the announce loop read it, and only an explicit, validated
+    // reload replaces it. Nothing below re-reads config.yaml.
+    let config_handle = crate::config_handle::ConfigHandle::new(config.clone(), overrides.clone());
+    let grpc_handle = crate::grpc_server::spawn(config_handle.clone(), grpc_port)?;
 
     // -----------------------------------------------------------------------
     // Persistent identity — load or generate the keypair so the PeerId is
@@ -152,6 +157,7 @@ pub async fn run_node(
     // The node's whole lifecycle lives in `node_native`.
     let node_result = crate::node_native::run_native_node(
         config,
+        &config_handle,
         &bootstrap_peers,
         &public_name,
         trust_attestations,
@@ -407,23 +413,21 @@ fn auto_update_off_for(
     }
 }
 
-/// Why this node will not update itself, or `None` when it will. Reads the
-/// config from disk, exactly as the announce tick does.
-pub(crate) fn auto_update_off() -> Option<AutoUpdateOff> {
+/// Why this node will not update itself, or `None` when it will. Takes the
+/// node's config snapshot, as the announce tick does.
+pub(crate) fn auto_update_off(config: &KwaaiNetConfig) -> Option<AutoUpdateOff> {
     auto_update_off_for(
         crate::updater::packaged_install(),
         no_auto_update_env(),
-        KwaaiNetConfig::load_or_create()
-            .ok()
-            .map(|c| c.contribute.auto_update),
+        Some(config.contribute.auto_update),
         crate::config::is_pre_release(),
     )
 }
 
 /// Say once, at startup, that this node will never update itself. Silence
 /// here means auto-update is live.
-pub(crate) fn log_auto_update_off() {
-    match auto_update_off() {
+pub(crate) fn log_auto_update_off(config: &KwaaiNetConfig) {
+    match auto_update_off(config) {
         Some(AutoUpdateOff::ByChoice(why)) => info!("Auto-update is off: {why}"),
         Some(AutoUpdateOff::Fault(why)) => warn!("Auto-update is off: {why}"),
         None => {}

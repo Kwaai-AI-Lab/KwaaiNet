@@ -1515,6 +1515,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
             &dht_prefix,
             total_blocks,
             &bootstrap_peers,
+            cfg.decentralized_dht,
         )
         .await;
         println!("  Circuit:      {}", circuit.id);
@@ -2490,7 +2491,14 @@ impl ProgressSink for ChannelProgressSink {
 /// - Opens its own `P2PClient` via `daemon_socket()` — matches the CLI and
 ///   avoids contending with `run_node`'s ownership of the daemon's primary
 ///   client. p2pd accepts concurrent IPC connections, so this is fine.
-pub fn run_streaming(opts: ShardRunOptions) -> impl futures::Stream<Item = ShardRunEvent> {
+///
+/// `cfg` is the daemon's config snapshot, taken once when the run starts: a
+/// reload while the run is in flight does not change it, and config.yaml is
+/// never read here.
+pub fn run_streaming(
+    opts: ShardRunOptions,
+    cfg: Arc<KwaaiNetConfig>,
+) -> impl futures::Stream<Item = ShardRunEvent> {
     // We run the actual generation on a dedicated task and pipe events back
     // through an mpsc channel. This avoids the awkwardness of `?`-across-
     // `yield` inside `async_stream::stream!` and means the worker can use
@@ -2504,7 +2512,7 @@ pub fn run_streaming(opts: ShardRunOptions) -> impl futures::Stream<Item = Shard
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ShardRunEvent>(256);
 
     tokio::spawn(async move {
-        let result = run_streaming_inner(opts, tx.clone()).await;
+        let result = run_streaming_inner(opts, &cfg, tx.clone()).await;
         match result {
             Ok(()) => {
                 let _ = tx.send(ShardRunEvent::Done).await;
@@ -2529,9 +2537,9 @@ pub fn run_streaming(opts: ShardRunOptions) -> impl futures::Stream<Item = Shard
 /// itself.
 async fn run_streaming_inner(
     opts: ShardRunOptions,
+    cfg: &KwaaiNetConfig,
     tx: tokio::sync::mpsc::Sender<ShardRunEvent>,
 ) -> Result<()> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
     let model_ref = opts.model.as_deref().unwrap_or(&cfg.model).to_string();
     let dht_prefix = if opts.model.is_some() && opts.model.as_deref() != Some(&cfg.model) {
         let base = model_ref.split('/').next_back().unwrap_or(&model_ref);
@@ -2554,7 +2562,7 @@ async fn run_streaming_inner(
             .msg(format!("{model_ref} · {total_blocks} blocks"))
     });
 
-    // An explicit length wins; otherwise shard.max_tokens, read per run.
+    // An explicit length wins; otherwise shard.max_tokens from the run's snapshot.
     let max_tokens = opts.max_tokens.unwrap_or_else(|| cfg.shard.max_tokens());
     // Sampling defaults also mirror ShardRunArgs.
     let sampling = crate::block_rpc::SamplingParams {
@@ -2597,6 +2605,7 @@ async fn run_streaming_inner(
             &dht_prefix,
             total_blocks,
             &bootstrap_peers,
+            cfg.decentralized_dht,
         )
         .await;
         emit_progress(sink, || {
@@ -2620,12 +2629,13 @@ async fn run_streaming_inner(
                     .dht_prefix(&dht_prefix)
                     .msg(format!("DHT lookup for {dht_prefix} (round {attempt})"))
             });
-            let found = discover_chain(
+            let found = discover_chain_with(
                 &mut client,
                 &our_peer_id,
                 &dht_prefix,
                 total_blocks,
                 &bootstrap_peers,
+                cfg.decentralized_dht,
             )
             .await;
             emit_progress(sink, || {
@@ -2688,7 +2698,7 @@ async fn run_streaming_inner(
     }
     let eos_id = tokenizer.eos_token_id().unwrap_or(2);
     let session_id: u64 = rand_session_id();
-    let mut router = Router::open(RouteMode::resolve(None, &cfg), &our_peer_id).await;
+    let mut router = Router::open(RouteMode::resolve(None, cfg), &our_peer_id).await;
 
     // Best-effort dial of every server in the chain (matches CLI).
     for entry in &chain {
@@ -3094,11 +3104,25 @@ pub struct BlockServerEntry {
 /// The seam for a full iterative beam search is [`crate::placement`]: when the
 /// network outgrows "ask everyone we know", the per-key ranking already exists
 /// and this function becomes the place that consults it.
+///
+/// Reads `decentralized_dht` from config.yaml; code the daemon runs calls
+/// [`resolve_query_peers_with`] with its snapshot's value instead.
 async fn resolve_query_peers(client: &mut P2PClient, configured: &[String]) -> Vec<String> {
-    match KwaaiNetConfig::load_or_create() {
-        Ok(c) if c.decentralized_dht => {}
-        // Flag off, or the config could not be read: behave exactly as before.
-        _ => return configured.to_vec(),
+    // The config could not be read: behave exactly as with the flag off.
+    let decentralized = KwaaiNetConfig::load_or_create()
+        .map(|c| c.decentralized_dht)
+        .unwrap_or(false);
+    resolve_query_peers_with(client, configured, decentralized).await
+}
+
+/// [`resolve_query_peers`] with `decentralized_dht` given.
+async fn resolve_query_peers_with(
+    client: &mut P2PClient,
+    configured: &[String],
+    decentralized_dht: bool,
+) -> Vec<String> {
+    if !decentralized_dht {
+        return configured.to_vec();
     }
 
     let mut out: Vec<String> = configured.to_vec();
@@ -3146,12 +3170,38 @@ async fn resolve_query_peers(client: &mut P2PClient, configured: &[String]) -> V
 /// configured bootstraps to every peer this node knows — see
 /// [`resolve_query_peers`]. Results are merged across peers either way, so a
 /// partial answer from any one peer is filled in by the others.
+///
+/// Reads `decentralized_dht` from config.yaml; code the daemon runs calls
+/// [`discover_chain_with`] with its snapshot's value instead.
 pub async fn discover_chain(
     client: &mut P2PClient,
     our_peer_id: &PeerId,
     dht_prefix: &str,
     total_blocks: usize,
     bootstrap_peers: &[String],
+) -> Vec<BlockServerEntry> {
+    let decentralized = KwaaiNetConfig::load_or_create()
+        .map(|c| c.decentralized_dht)
+        .unwrap_or(false);
+    discover_chain_with(
+        client,
+        our_peer_id,
+        dht_prefix,
+        total_blocks,
+        bootstrap_peers,
+        decentralized,
+    )
+    .await
+}
+
+/// [`discover_chain`] with `decentralized_dht` given.
+pub async fn discover_chain_with(
+    client: &mut P2PClient,
+    our_peer_id: &PeerId,
+    dht_prefix: &str,
+    total_blocks: usize,
+    bootstrap_peers: &[String],
+    decentralized_dht: bool,
 ) -> Vec<BlockServerEntry> {
     let our_dhtid = Sha1::new()
         .chain_update(our_peer_id.to_bytes())
@@ -3175,7 +3225,7 @@ pub async fn discover_chain(
 
     let mut servers: HashMap<String, Discovered> = HashMap::new();
 
-    let query_peers = resolve_query_peers(client, bootstrap_peers).await;
+    let query_peers = resolve_query_peers_with(client, bootstrap_peers, decentralized_dht).await;
 
     for addr in &query_peers {
         let Some(peer_str) = addr.split("/p2p/").nth(1) else {
@@ -3891,16 +3941,18 @@ pub async fn refresh_circuit_addrs(
     dht_prefix: &str,
     total_blocks: usize,
     bootstrap_peers: &[String],
+    decentralized_dht: bool,
 ) {
     if entries.iter().all(|e| !e.dial_addrs.is_empty()) {
         return;
     }
-    let live = discover_chain(
+    let live = discover_chain_with(
         client,
         our_peer_id,
         dht_prefix,
         total_blocks,
         bootstrap_peers,
+        decentralized_dht,
     )
     .await;
     fill_missing_addrs(entries, &live);

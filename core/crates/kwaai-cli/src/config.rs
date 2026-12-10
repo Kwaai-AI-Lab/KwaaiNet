@@ -77,6 +77,13 @@ fn dirs_home() -> PathBuf {
 // Config structs
 // ---------------------------------------------------------------------------
 
+/// The node's `config.yaml`.
+///
+/// A running node reads it once at start-up and holds it in a
+/// [`ConfigHandle`](crate::config_handle::ConfigHandle) snapshot, replaced
+/// only by an explicit, validated reload. Which keys a reload applies and
+/// which need a restart: `docs/CONFIG_RELOAD.md`. A new field must be added
+/// to that table and to `config_handle::KEY_APPLY` (a test checks both).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KwaaiNetConfig {
     #[serde(default = "default_model")]
@@ -1161,13 +1168,31 @@ impl KwaaiNetConfig {
     ///
     /// Lives beside the flag it reads, so every announce path agrees on what
     /// ONLINE means.
+    ///
+    /// Reads config.yaml for `announce_online_without_shard` — a test
+    /// convenience. The running node uses
+    /// [`announce_state_for`](Self::announce_state_for) with its snapshot.
+    #[cfg(test)]
     pub fn announce_state() -> i32 {
+        match Self::load_or_create() {
+            Ok(cfg) => cfg.announce_state_for(),
+            Err(_) => Self::announce_state_with(false),
+        }
+    }
+
+    /// [`announce_state`](Self::announce_state) against this config.
+    pub fn announce_state_for(&self) -> i32 {
+        Self::announce_state_with(self.announce_online_without_shard)
+    }
+
+    fn announce_state_with(online_without_shard: bool) -> i32 {
         if ShardManager::shard_is_ready() || ShardManager::whole_model_is_ready() {
             return 2;
         }
-        match Self::load_or_create() {
-            Ok(cfg) if cfg.announce_online_without_shard => 2,
-            _ => 1,
+        if online_without_shard {
+            2
+        } else {
+            1
         }
     }
 
@@ -1207,6 +1232,11 @@ impl KwaaiNetConfig {
     }
 
     /// Load config from `~/.kwaainet/config.yaml`, creating it with defaults if absent.
+    ///
+    /// For the CLI's own commands and `run-node`'s start-up only. Code the
+    /// running daemon executes takes its config from the
+    /// [`ConfigHandle`](crate::config_handle::ConfigHandle) snapshot instead;
+    /// `tests/daemon_config_reads.rs` enforces that.
     pub fn load_or_create() -> Result<Self> {
         let cfg_file = config_file();
         std::fs::create_dir_all(cfg_file.parent().unwrap())?;
@@ -1214,16 +1244,9 @@ impl KwaaiNetConfig {
         if cfg_file.exists() {
             let text = std::fs::read_to_string(&cfg_file)
                 .with_context(|| format!("reading {}", cfg_file.display()))?;
-            let mut cfg: KwaaiNetConfig =
-                from_yaml(&text).with_context(|| format!("parsing {}", cfg_file.display()))?;
-            // Map-derived fields are only valid for the model that was active when
-            // the map was consulted. If the configured model is an explicit HF path,
-            // clear them so node.rs derives the correct values from the model name.
-            if cfg.model.contains('/') {
-                cfg.model_dht_prefix = None;
-                cfg.model_repository = None;
-            }
-            if migrate_default_peers(&mut cfg.initial_peers) {
+            let (cfg, migrated) = Self::from_yaml_text(&text)
+                .with_context(|| format!("parsing {}", cfg_file.display()))?;
+            if migrated {
                 info!("initial_peers migrated to the /dnsaddr bootstrap list");
                 let _ = cfg.save();
             }
@@ -1237,17 +1260,54 @@ impl KwaaiNetConfig {
         }
     }
 
+    /// Parse config.yaml text the way [`load_or_create`](Self::load_or_create)
+    /// does, without touching the disk. The `bool` is whether `initial_peers`
+    /// was migrated in memory (the caller decides whether to persist it).
+    pub fn from_yaml_text(text: &str) -> Result<(Self, bool)> {
+        let mut cfg: KwaaiNetConfig = from_yaml(text)?;
+        // Map-derived fields are only valid for the model that was active when
+        // the map was consulted. If the configured model is an explicit HF path,
+        // clear them so node.rs derives the correct values from the model name.
+        if cfg.model.contains('/') {
+            cfg.model_dht_prefix = None;
+            cfg.model_repository = None;
+        }
+        let migrated = migrate_default_peers(&mut cfg.initial_peers);
+        Ok((cfg, migrated))
+    }
+
+    /// Sanity checks a config must pass before a running node adopts it on
+    /// reload. Only the keys a reload applies are checked, with the rules
+    /// `config set` uses for them; keys bound at start-up (`log_level`,
+    /// ports, `dht_replication`, ...) are not, since a reload cannot apply
+    /// them and start-up already tolerates what they hold.
+    pub fn validate(&self) -> Result<()> {
+        if self.model.trim().is_empty() {
+            anyhow::bail!("model must not be empty");
+        }
+        if self.shard.max_tokens == Some(0) {
+            anyhow::bail!("shard.max_tokens must be a whole number of at least 1");
+        }
+        Ok(())
+    }
+
     /// Persist the current config to disk, migrating legacy `rag:` to `rag_kbs` first.
     pub fn save(&self) -> Result<()> {
-        let cfg_file = config_file();
-        std::fs::create_dir_all(cfg_file.parent().unwrap())?;
+        self.save_to(&config_file())
+    }
+
+    /// [`save`](Self::save) to an explicit path.
+    pub fn save_to(&self, cfg_file: &std::path::Path) -> Result<()> {
+        if let Some(dir) = cfg_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         // Migrate legacy single-KB entry to rag_kbs before serializing.
         let mut out = self.clone();
         if let Some(legacy) = out.rag.take() {
             out.rag_kbs.entry("default".to_string()).or_insert(legacy);
         }
         let text = serde_yaml::to_string(&out).context("serializing config")?;
-        std::fs::write(&cfg_file, text)
+        std::fs::write(cfg_file, text)
             .with_context(|| format!("writing {}", cfg_file.display()))?;
         debug!("Saved config to {}", cfg_file.display());
         Ok(())

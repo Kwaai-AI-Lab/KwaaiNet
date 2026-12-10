@@ -57,6 +57,9 @@ Each page will label its primary audience at the top to make navigation easier.
   system. Start here before the RAG design docs.
 - `docker-images.md` *(planned)*
   Overview of official Docker images (bootstrap, node, etc.) and key env vars.
+- [`CONFIG_RELOAD.md`](CONFIG_RELOAD.md)
+  How a running node holds `config.yaml` (one snapshot, explicit validated
+  reload), and which keys a reload applies versus which need a restart.
 - `config-reference.md` *(planned)*
   Node configuration, CLI flags, and file layout under `~/.kwaainet/`.
 - `api-reference.md` *(planned)*

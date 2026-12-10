@@ -443,8 +443,14 @@ impl NativeNode {
 /// | 60 s relay keepalive | **gone** — libp2p-relay renews reservations at 3/4 TTL by itself |
 /// | Ollama recovery | same |
 /// | shutdown | same |
+///
+/// `config` is the start-up config, which binds what needs a restart to
+/// change (listeners, model announced, ...). `config_handle` is the live
+/// snapshot: the loop reads the reload-applied keys it uses from there, and
+/// picks up block-range changes through it on SIGHUP and each re-announce.
 pub async fn run_native_node(
     config: &KwaaiNetConfig,
+    config_handle: &crate::config_handle::ConfigHandle,
     bootstrap_peers: &[String],
     public_name: &str,
     trust_attestations: Vec<String>,
@@ -519,12 +525,14 @@ pub async fn run_native_node(
     // already serving comes up ONLINE instead of sitting at JOINING until the
     // first re-announce tick.
     crate::ollama::refresh_whole_model_ready(config.ollama_port).await;
+    let startup_announce_state = config_handle.current().announce_state_for();
     let (start_block, end_block) = announced_range(
         &config,
         ShardManager::shard_is_ready(),
-        KwaaiNetConfig::announce_state(),
+        startup_announce_state,
     );
-    let mut server_info = DHTServerInfo::new(
+    let mut server_info = DHTServerInfo::with_state(
+        startup_announce_state,
         start_block,
         end_block,
         public_name,
@@ -581,7 +589,7 @@ pub async fn run_native_node(
     // Say once why this node will never update itself. The gates are all
     // silent returns, which leaves a node that cannot update looking exactly
     // like one already on the latest release.
-    crate::node::log_auto_update_off();
+    crate::node::log_auto_update_off(&config_handle.current());
     let (update_tx, mut update_done) = tokio::sync::mpsc::channel::<String>(1);
     let mut update_thread: Option<std::thread::JoinHandle<()>> = None;
     // Deadline for the reachability-change settle window; None = no change pending.
@@ -601,8 +609,8 @@ pub async fn run_native_node(
             // signals a block-range change this way.
             _ = sighup.recv() => {
                 info!("SIGHUP received — re-reading config");
-                reload_block_range(&mut config);
-                refresh_server_info(&mut server_info, &config).await;
+                reload_block_range(&mut config, config_handle);
+                refresh_server_info(&mut server_info, &config, config_handle).await;
                 if config.announce_self {
                     if let Err(e) = node.announce(&ctx, &mut server_info, bootstrap_peers).await {
                         warn!("Re-announce after SIGHUP failed: {e:#}");
@@ -618,7 +626,7 @@ pub async fn run_native_node(
 
             // Periodic re-announcement.
             _ = &mut next_announce => {
-                reload_block_range(&mut config);
+                reload_block_range(&mut config, config_handle);
                 #[cfg(not(unix))]
                 {
                     let flag = crate::config::run_dir().join("reannounce.flag");
@@ -639,9 +647,8 @@ pub async fn run_native_node(
                 crate::node::refresh_vpk_info(&mut server_info, &config, public_name).await;
 
                 // Auto-update — installs a new binary when available (pre-v1.0).
-                let auto_update = KwaaiNetConfig::load_or_create()
-                    .map(|c| c.contribute_policy().auto_update)
-                    .unwrap_or(false);
+                // From the snapshot: a `config set` takes effect on reload.
+                let auto_update = config_handle.current().contribute_policy().auto_update;
                 // On its own thread: a slow download or a blocking install
                 // must not starve shutdown or the re-announce below.
                 if let Some(finished) = update_thread.take_if(|t| t.is_finished()) {
@@ -654,7 +661,7 @@ pub async fn run_native_node(
                 }
 
                 if config.announce_self {
-                    refresh_server_info(&mut server_info, &config).await;
+                    refresh_server_info(&mut server_info, &config, config_handle).await;
                     info!(
                         "Re-announcing to DHT (shard_ready={}, whole_model_ready={})...",
                         ShardManager::shard_is_ready(),
@@ -721,7 +728,7 @@ pub async fn run_native_node(
                 );
                 crate::node::refresh_throughput(&mut server_info, &config.model, dl_bps, using_relay);
                 server_info.using_relay = using_relay;
-                refresh_server_info(&mut server_info, &config).await;
+                refresh_server_info(&mut server_info, &config, config_handle).await;
                 match node.announce(&ctx, &mut server_info, bootstrap_peers).await {
                     // Only a successful publish consumes the epoch; on failure
                     // the next settle window or the 300 s tick retries it.
@@ -734,7 +741,7 @@ pub async fn run_native_node(
             // host is usable again without waiting out the 300 s tick.
             Some(()) = ollama_recovery_rx.recv(), if config.announce_self => {
                 info!("Ollama recovered — triggering immediate re-announce");
-                refresh_server_info(&mut server_info, &config).await;
+                refresh_server_info(&mut server_info, &config, config_handle).await;
                 if let Err(e) = node.announce(&ctx, &mut server_info, bootstrap_peers).await {
                     warn!("Re-announce after Ollama recovery failed: {e:#}");
                 }
@@ -852,24 +859,20 @@ fn configured_announce_addr(config: &KwaaiNetConfig) -> Option<String> {
     })
 }
 
-/// Re-read the on-disk config for a block-range change written by
-/// `shard serve` (via `signal_reannounce`) or `kwaainet config set`.
-fn reload_block_range(config: &mut KwaaiNetConfig) {
-    let Ok(fresh) = KwaaiNetConfig::load_or_create() else {
-        return;
-    };
-    if fresh.start_block == config.start_block && fresh.blocks == config.blocks {
-        return;
-    }
-    info!(
-        "Block range updated: [{}–{}) → [{}–{})",
-        config.start_block(),
-        config.effective_end_block(),
-        fresh.start_block(),
-        fresh.start_block() + fresh.blocks,
-    );
-    config.start_block = fresh.start_block;
-    config.blocks = fresh.blocks;
+/// Pick up a block-range change written to config.yaml by `shard serve`
+/// (via `signal_reannounce`) or `kwaainet config set`. The read goes
+/// through the snapshot's [`refresh_block_range`], which takes only these two
+/// keys and ignores a file that does not parse.
+///
+/// [`refresh_block_range`]: crate::config_handle::ConfigHandle::refresh_block_range
+fn reload_block_range(
+    config: &mut KwaaiNetConfig,
+    config_handle: &crate::config_handle::ConfigHandle,
+) {
+    config_handle.refresh_block_range();
+    let live = config_handle.current();
+    config.start_block = live.start_block;
+    config.blocks = live.blocks;
 }
 
 /// The block range this node announces, given the `state` it announces.
@@ -901,9 +904,13 @@ const STATE_ONLINE: i32 = 2;
 /// Whole-model readiness is re-derived here, not by the caller: on a Mac it is
 /// what separates ONLINE from JOINING, Ollama comes and goes under a long-running
 /// node, and an arm that skipped it re-announced from a stale sentinel.
-async fn refresh_server_info(server_info: &mut DHTServerInfo, config: &KwaaiNetConfig) {
+async fn refresh_server_info(
+    server_info: &mut DHTServerInfo,
+    config: &KwaaiNetConfig,
+    config_handle: &crate::config_handle::ConfigHandle,
+) {
     crate::ollama::refresh_whole_model_ready(config.ollama_port).await;
-    let state = KwaaiNetConfig::announce_state();
+    let state = config_handle.current().announce_state_for();
     let (start_block, end_block) = announced_range(config, ShardManager::shard_is_ready(), state);
     server_info.start_block = start_block;
     server_info.end_block = end_block;

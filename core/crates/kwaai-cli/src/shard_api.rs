@@ -835,6 +835,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
             &dht_prefix,
             total_blocks,
             &bootstrap_peers,
+            cfg.decentralized_dht,
         )
         .await;
         if entries.is_empty() {

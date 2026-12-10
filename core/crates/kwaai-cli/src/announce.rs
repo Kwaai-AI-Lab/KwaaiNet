@@ -222,6 +222,10 @@ pub struct DHTServerInfo {
 }
 
 impl DHTServerInfo {
+    /// The record with `state` from [`KwaaiNetConfig::announce_state`],
+    /// which reads config.yaml — a test convenience. The running node uses
+    /// [`with_state`](Self::with_state) with its snapshot.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         start: i32,
@@ -233,8 +237,34 @@ impl DHTServerInfo {
         vpk_info: Option<VpkInfo>,
         peer_id_b58: String,
     ) -> Self {
+        Self::with_state(
+            KwaaiNetConfig::announce_state(),
+            start,
+            end,
+            name,
+            relay,
+            throughput,
+            trust_attestations,
+            vpk_info,
+            peer_id_b58,
+        )
+    }
+
+    /// As [`new`](Self::new), with the announce `state` given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_state(
+        state: i32,
+        start: i32,
+        end: i32,
+        name: &str,
+        relay: bool,
+        throughput: f64,
+        trust_attestations: Vec<String>,
+        vpk_info: Option<VpkInfo>,
+        peer_id_b58: String,
+    ) -> Self {
         Self {
-            state: KwaaiNetConfig::announce_state(),
+            state,
             throughput,
             start_block: start,
             end_block: end,

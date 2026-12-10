@@ -10,6 +10,7 @@ mod chat_ui;
 mod circuit_breaker;
 mod cli;
 mod config;
+mod config_handle;
 mod daemon;
 mod dht_records;
 mod display;
