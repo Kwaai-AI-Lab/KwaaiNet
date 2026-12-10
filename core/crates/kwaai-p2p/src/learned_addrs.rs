@@ -157,6 +157,20 @@ impl LearnedAddrs {
         dropped
     }
 
+    /// Drop everything held for `peer`. Returns whether there was anything.
+    pub fn remove(&mut self, peer: &PeerId) -> bool {
+        let existed = self.peers.remove(peer).is_some();
+        if existed {
+            self.order.retain(|p| p != peer);
+        }
+        existed
+    }
+
+    /// The peers the map holds addresses for.
+    pub fn peers(&self) -> impl Iterator<Item = &PeerId> {
+        self.peers.keys()
+    }
+
     /// How many peers the map currently holds.
     pub fn len(&self) -> usize {
         self.peers.len()
