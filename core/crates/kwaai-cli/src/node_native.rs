@@ -647,7 +647,8 @@ pub async fn run_native_node(
                 crate::node::refresh_vpk_info(&mut server_info, &config, public_name).await;
 
                 // Auto-update — installs a new binary when available (pre-v1.0).
-                // From the snapshot: a `config set` takes effect on reload.
+                // From the snapshot, which `reload_block_range` above just
+                // refreshed from the file, as this tick always has.
                 let auto_update = config_handle.current().contribute_policy().auto_update;
                 // On its own thread: a slow download or a blocking install
                 // must not starve shutdown or the re-announce below.
@@ -859,17 +860,19 @@ fn configured_announce_addr(config: &KwaaiNetConfig) -> Option<String> {
     })
 }
 
-/// Pick up a block-range change written to config.yaml by `shard serve`
-/// (via `signal_reannounce`) or `kwaainet config set`. The read goes
-/// through the snapshot's [`refresh_block_range`], which takes only these two
-/// keys and ignores a file that does not parse.
+/// Pick up what the announce loop has always re-read from config.yaml on
+/// SIGHUP and each re-announce tick: the block range `shard serve` writes
+/// (then signals via `signal_reannounce`), `contribute.auto_update` and
+/// `announce_online_without_shard`. The read goes through the snapshot's
+/// [`refresh_announce_keys`], which takes only those keys and ignores a file
+/// that does not parse; the loop's own copy takes the range from it.
 ///
-/// [`refresh_block_range`]: crate::config_handle::ConfigHandle::refresh_block_range
+/// [`refresh_announce_keys`]: crate::config_handle::ConfigHandle::refresh_announce_keys
 fn reload_block_range(
     config: &mut KwaaiNetConfig,
     config_handle: &crate::config_handle::ConfigHandle,
 ) {
-    config_handle.refresh_block_range();
+    config_handle.refresh_announce_keys();
     let live = config_handle.current();
     config.start_block = live.start_block;
     config.blocks = live.blocks;

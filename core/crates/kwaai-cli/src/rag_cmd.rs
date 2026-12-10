@@ -399,8 +399,13 @@ pub(crate) async fn init_kb(
         &existing_cfg,
         |edit| {
             let mut cfg = KwaaiNetConfig::load_or_create()?;
+            let before = serde_yaml::to_string(&cfg)?;
             edit(&mut cfg)?;
-            cfg.save()
+            // A check-only edit leaves the file alone.
+            if serde_yaml::to_string(&cfg)? != before {
+                cfg.save()?;
+            }
+            Ok(())
         },
     )
     .await
@@ -410,9 +415,11 @@ pub(crate) async fn init_kb(
 pub(crate) type KbConfigEdit<'a> = &'a (dyn Fn(&mut KwaaiNetConfig) -> Result<()> + Send + Sync);
 
 /// [`init_kb`] against a config the caller supplies. `existing_cfg` decides
-/// whether the KB is already initialised; `persist` applies the resulting
-/// edit wherever the caller keeps config (the CLI: config.yaml; the daemon:
-/// `ConfigHandle::persist_with`, which writes the file and its snapshot).
+/// whether the KB is already initialised; `persist` applies an edit
+/// wherever the caller keeps config (the CLI: config.yaml; the daemon:
+/// `ConfigHandle::persist_with`, which writes the file and its snapshot). An
+/// edit that changes nothing must not rewrite anything: that is how the
+/// up-front conflict check below is made.
 #[cfg(feature = "storage")]
 pub(crate) async fn init_kb_with(
     name: &str,
@@ -420,9 +427,26 @@ pub(crate) async fn init_kb_with(
     rag_dir: Option<std::path::PathBuf>,
     progress: impl Fn(&str),
     existing_cfg: &KwaaiNetConfig,
-    persist: impl FnOnce(KbConfigEdit<'_>) -> Result<()>,
+    persist: impl Fn(KbConfigEdit<'_>) -> Result<()>,
 ) -> Result<InitOutcome> {
     crate::config::validate_kb_name(name)?;
+    let known = existing_cfg.get_rag_kb(name).is_some();
+    // `existing_cfg` does not know this KB but the file does: it was created
+    // since (by the CLI while the node runs, without a reload). Initialising
+    // it afresh would replace its entry and orphan its documents, so refuse
+    // now, before a tenant is created in its store.
+    let not_created_elsewhere = |cfg: &mut KwaaiNetConfig| -> Result<()> {
+        if !known && cfg.get_rag_kb(name).is_some() {
+            anyhow::bail!(
+                "KB '{name}' exists in config.yaml but not in the config this init read; \
+                 reload the node's config and retry"
+            );
+        }
+        Ok(())
+    };
+    if !known {
+        persist(&not_created_elsewhere)?;
+    }
     let data_dir = rag_dir
         .clone()
         .unwrap_or_else(|| RagConfig::default_data_dir_for(name));
@@ -459,7 +483,6 @@ pub(crate) async fn init_kb_with(
 
     // If already initialised, verify the tenant exists in the DB (idempotent).
     // If the DB was wiped or rebuilt from an old format, fall through to recreate.
-    let known = existing_cfg.get_rag_kb(name).is_some();
     if let Some(existing_rag) = existing_cfg.get_rag_kb(name) {
         if existing_rag.storage_url.as_deref() == Some("local") {
             if let Some(ref tid) = existing_rag.tenant_id {
@@ -523,15 +546,8 @@ pub(crate) async fn init_kb_with(
         rag_data_dir: rag_data_dir_str,
     };
     persist(&|cfg: &mut KwaaiNetConfig| {
-        // `existing_cfg` did not know this KB, but the file does: it was
-        // created since (by the CLI while the node runs, without a reload).
-        // Replacing it would orphan its documents.
-        if !known && cfg.get_rag_kb(name).is_some() {
-            anyhow::bail!(
-                "KB '{name}' exists in config.yaml but not in the config this init read; \
-                 reload the node's config and retry"
-            );
-        }
+        // Again at write time: the file can gain the KB during the probe.
+        not_created_elsewhere(cfg)?;
         cfg.set_rag_kb(name, kb_cfg.clone());
         Ok(())
     })?;
@@ -11505,5 +11521,49 @@ mod vocabulary_report_tests {
             !warn.1.contains("Publication"),
             "a kept type is not reported: {warn:?}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "storage"))]
+mod init_kb_conflict_tests {
+    use super::*;
+
+    /// A KB the file has but the caller's config does not (the CLI created
+    /// it while the node ran, no reload) is refused before anything touches
+    /// its store — not after a tenant has been created in it.
+    #[tokio::test]
+    async fn a_kb_created_elsewhere_is_refused_before_any_store_is_touched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kb_dir = tmp.path().join("kb-data");
+        let snapshot = KwaaiNetConfig::default();
+        let mut disk = KwaaiNetConfig::default();
+        disk.set_rag_kb("kb1", RagConfig::default());
+        let writes = std::sync::atomic::AtomicUsize::new(0);
+
+        let err = init_kb_with(
+            "kb1",
+            "nomic-embed-text".into(),
+            Some(kb_dir.clone()),
+            |_| {},
+            &snapshot,
+            |edit| {
+                let mut c = disk.clone();
+                edit(&mut c)?;
+                writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .err()
+        .expect("must refuse");
+        assert!(
+            format!("{err:#}").contains("reload the node's config"),
+            "refused for the wrong reason (did it reach the Ollama probe?): {err:#}"
+        );
+        assert!(
+            !kb_dir.exists(),
+            "the KB's store was touched before refusing"
+        );
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

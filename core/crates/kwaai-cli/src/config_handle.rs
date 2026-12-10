@@ -17,7 +17,7 @@
 //! (listeners, ports, identity, anything bound at start-up), is tabulated in
 //! `docs/CONFIG_RELOAD.md` and mirrored by [`key_apply`].
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
@@ -34,9 +34,9 @@ pub enum KeyApply {
     /// Bound at start-up; a reload records it but the node keeps the old
     /// value until it is restarted.
     Restart,
-    /// Re-read from config.yaml on SIGHUP and on each re-announce tick, as
-    /// before the snapshot existed (`start_block`, `blocks` — written by the
-    /// `shard serve` child and `config set`). Also applied by a reload.
+    /// Re-read from config.yaml by the announce loop on SIGHUP and on each
+    /// re-announce tick, as before the snapshot existed — see
+    /// [`ConfigHandle::refresh_announce_keys`]. Also applied by a reload.
     ReAnnounce,
 }
 
@@ -53,11 +53,11 @@ pub const KEY_APPLY: &[(&str, KeyApply)] = &[
     ("reputation", KeyApply::Reload),
     ("rag_kbs", KeyApply::Reload),
     ("rag", KeyApply::Reload),
-    ("contribute.auto_update", KeyApply::Reload),
-    ("announce_online_without_shard", KeyApply::Reload),
-    // Block range: the existing SIGHUP / re-announce path.
+    // The announce loop's own keys: the existing SIGHUP / re-announce path.
     ("start_block", KeyApply::ReAnnounce),
     ("blocks", KeyApply::ReAnnounce),
+    ("contribute.auto_update", KeyApply::ReAnnounce),
+    ("announce_online_without_shard", KeyApply::ReAnnounce),
     // Bound at start-up.
     ("start_block_auto", KeyApply::Restart),
     ("port", KeyApply::Restart),
@@ -70,6 +70,8 @@ pub const KEY_APPLY: &[(&str, KeyApply)] = &[
     ("announce_addr", KeyApply::Restart),
     ("identity_key", KeyApply::Restart),
     ("no_relay", KeyApply::Restart),
+    // The swarm's bootstraps are bound at start-up; ShardRun / BlockCoverage
+    // discovery and the Status / Network labels follow the snapshot.
     ("initial_peers", KeyApply::Restart),
     ("trusted_relays", KeyApply::Restart),
     ("force_private", KeyApply::Restart),
@@ -141,8 +143,8 @@ struct Inner {
     /// drops them. They are never written to the file.
     overrides: StartOverrides,
     current: RwLock<Arc<KwaaiNetConfig>>,
-    /// Serialises reload, write-through and block-range refresh so none of
-    /// them loses another's update.
+    /// Serialises reload, write-through and the announce-key refresh so none
+    /// of them loses another's update.
     writer: Mutex<()>,
 }
 
@@ -183,9 +185,10 @@ impl ConfigHandle {
             .clone()
     }
 
-    /// The config.yaml this handle reloads from.
-    #[allow(dead_code)] // read by the reload RPC (T4) and tests
-    pub fn path(&self) -> &Path {
+    /// The config.yaml this handle reloads from. Test-only: code in the
+    /// daemon has no business with the file itself.
+    #[cfg(test)]
+    pub fn path(&self) -> &std::path::Path {
         &self.inner.path
     }
 
@@ -232,7 +235,12 @@ impl ConfigHandle {
     pub(crate) fn reload(&self) -> Result<ReloadReport> {
         let _w = self.lock_writer();
         let mut next = self.read_validated()?;
+        let file_blocks = next.blocks;
         self.inner.overrides.apply_to(&mut next);
+        // The block range follows the file once the node re-reads it, even
+        // over `--blocks`, as `refresh_announce_keys` has always had it; a
+        // reload must not flip the range that the next tick flips back.
+        next.blocks = file_blocks;
         let report = diff(&self.current(), &next);
         self.swap(Arc::new(next));
         info!(
@@ -248,18 +256,24 @@ impl ConfigHandle {
     /// the snapshot.
     ///
     /// The file side is read-modify-write so edits made on disk since the
-    /// last reload (`config set`) are kept, not overwritten. The snapshot
-    /// side only gains `edit` — other pending file edits still wait for a
-    /// reload. If the file cannot be read or validated nothing is written
-    /// and the snapshot is unchanged.
+    /// last reload (`shard serve`'s block range, a hand or GUI edit) are
+    /// kept, not overwritten. The snapshot side only gains `edit` — other
+    /// pending file edits still wait for a reload. If the file cannot be read
+    /// or validated, or `edit` fails, nothing is written and the snapshot is
+    /// unchanged. An `edit` that leaves the file as it was does not rewrite
+    /// it, so a pure check (an `edit` that only returns `Err` or `Ok`) costs
+    /// no write.
     pub(crate) fn persist_with<F>(&self, edit: F) -> Result<Arc<KwaaiNetConfig>>
     where
         F: Fn(&mut KwaaiNetConfig) -> Result<()>,
     {
         let _w = self.lock_writer();
         let mut on_disk = self.read_validated()?;
+        let before = serde_yaml::to_string(&on_disk).context("serializing config")?;
         edit(&mut on_disk)?;
-        on_disk.save_to(&self.inner.path)?;
+        if serde_yaml::to_string(&on_disk).context("serializing config")? != before {
+            on_disk.save_to(&self.inner.path)?;
+        }
         let mut next = (*self.current()).clone();
         edit(&mut next)?;
         let next = Arc::new(next);
@@ -267,31 +281,42 @@ impl ConfigHandle {
         Ok(next)
     }
 
-    /// The existing SIGHUP / re-announce contract: `shard serve` (and
-    /// `config set`) write `start_block` / `blocks` to config.yaml and signal
-    /// the node, which picks them up. Only those two keys are taken from the
-    /// file; a file that does not read, parse and validate changes nothing.
+    /// The announce loop's pre-existing contract, kept as it was before the
+    /// snapshot: on SIGHUP and on each re-announce tick it picks up, from
+    /// config.yaml, exactly the keys it always re-read there —
+    /// `start_block` / `blocks` (written by `shard serve`, which then sends
+    /// SIGHUP), `contribute.auto_update` and `announce_online_without_shard`.
+    /// Nothing else is taken from the file. A file that does not read, parse
+    /// and validate changes nothing.
     ///
-    /// Returns the new snapshot when the range changed.
-    pub(crate) fn refresh_block_range(&self) -> Option<Arc<KwaaiNetConfig>> {
+    /// Returns the new snapshot when any of those keys changed.
+    pub(crate) fn refresh_announce_keys(&self) -> Option<Arc<KwaaiNetConfig>> {
         let _w = self.lock_writer();
         let fresh = self.read_validated().ok()?;
         let cur = self.current();
-        if fresh.start_block == cur.start_block && fresh.blocks == cur.blocks {
+        let same = fresh.start_block == cur.start_block
+            && fresh.blocks == cur.blocks
+            && fresh.contribute.auto_update == cur.contribute.auto_update
+            && fresh.announce_online_without_shard == cur.announce_online_without_shard;
+        if same {
             return None;
         }
-        info!(
-            "Block range updated: [{}–{}) → [{}–{})",
-            cur.start_block(),
-            cur.effective_end_block(),
-            fresh.start_block(),
-            fresh.start_block() + fresh.blocks,
-        );
+        if fresh.start_block != cur.start_block || fresh.blocks != cur.blocks {
+            info!(
+                "Block range updated: [{}–{}) → [{}–{})",
+                cur.start_block(),
+                cur.effective_end_block(),
+                fresh.start_block(),
+                fresh.start_block() + fresh.blocks,
+            );
+        }
         let mut next = (*cur).clone();
         next.start_block = fresh.start_block;
         // The file wins here even over a `--blocks` flag, exactly as the
         // SIGHUP path always behaved; `shard serve` owns the range it wrote.
         next.blocks = fresh.blocks;
+        next.contribute.auto_update = fresh.contribute.auto_update;
+        next.announce_online_without_shard = fresh.announce_online_without_shard;
         let next = Arc::new(next);
         self.swap(next.clone());
         Some(next)
@@ -382,6 +407,7 @@ fn flatten(prefix: &str, v: &serde_yaml::Value, out: &mut BTreeLeaves) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn write(path: &Path, text: &str) {
         std::fs::write(path, text).expect("write config");
@@ -463,13 +489,14 @@ mod tests {
     }
 
     #[test]
-    fn reload_keeps_the_run_node_flags() {
+    fn reload_keeps_the_run_node_flags_and_never_writes_them() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         KwaaiNetConfig::default().save_to(&path).unwrap();
         let overrides = StartOverrides {
             model: Some("flag/model".into()),
             port: Some(4242),
+            blocks: Some(3),
             ..Default::default()
         };
         let mut initial = KwaaiNetConfig::default();
@@ -478,17 +505,48 @@ mod tests {
         let report = h.reload().unwrap();
         assert_eq!(h.current().model, "flag/model");
         assert_eq!(h.current().port, 4242);
-        assert!(report.applied.is_empty() && report.restart_required.is_empty());
-        // And the flags never reach the file.
+        // The range follows the file on reload, as on SIGHUP.
+        assert_eq!(h.current().blocks, KwaaiNetConfig::default().blocks);
+        assert_eq!(report.applied, vec!["blocks".to_string()]);
+        assert!(report.restart_required.is_empty(), "{report:?}");
+        assert!(
+            h.refresh_announce_keys().is_none(),
+            "no flip back on the tick"
+        );
+
+        // The one path that writes the file must not carry the flags into it.
+        h.persist_with(|c| {
+            c.public_name = Some("daemon-wrote-this".into());
+            Ok(())
+        })
+        .unwrap();
         let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert!(!on_disk.contains("flag/model") && !on_disk.contains("4242"));
+        assert!(on_disk.contains("daemon-wrote-this"), "the write happened");
+        assert!(
+            !on_disk.contains("flag/model") && !on_disk.contains("4242"),
+            "a flag reached config.yaml:\n{on_disk}"
+        );
+        assert_eq!(h.current().model, "flag/model", "snapshot keeps the flag");
+    }
+
+    #[test]
+    fn a_check_only_edit_does_not_rewrite_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = handle_in(&dir);
+        // Hand-written text a rewrite would normalise away.
+        let text = "# operator comment\nmodel: old/model\n";
+        write(h.path(), text);
+        h.persist_with(|_| Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(h.path()).unwrap(), text);
+        assert!(h.persist_with(|_| anyhow::bail!("refused")).is_err());
+        assert_eq!(std::fs::read_to_string(h.path()).unwrap(), text);
     }
 
     #[test]
     fn persist_with_writes_through_without_clobbering_disk_edits() {
         let dir = tempfile::tempdir().unwrap();
         let h = handle_in(&dir);
-        // `config set` changed the file; the node has not reloaded.
+        // Another writer changed the file; the node has not reloaded.
         let mut disk = (*h.current()).clone();
         disk.shard.max_tokens = Some(7);
         disk.save_to(h.path()).unwrap();
@@ -514,20 +572,30 @@ mod tests {
     }
 
     #[test]
-    fn block_range_refresh_takes_only_the_range() {
+    fn the_announce_refresh_takes_only_its_own_keys() {
         let dir = tempfile::tempdir().unwrap();
         let h = handle_in(&dir);
-        let mut disk = (*h.current()).clone();
+        let cur = h.current();
+        let mut disk = (*cur).clone();
         disk.start_block = Some(8);
         disk.blocks = 4;
+        disk.contribute.auto_update = !cur.contribute.auto_update;
+        disk.announce_online_without_shard = !cur.announce_online_without_shard;
         disk.model = "someone/else".into();
+        disk.shard.max_tokens = Some(9);
         disk.save_to(h.path()).unwrap();
-        let next = h.refresh_block_range().expect("range changed");
+        let next = h.refresh_announce_keys().expect("keys changed");
         assert_eq!((next.start_block, next.blocks), (Some(8), 4));
-        assert_eq!(next.model, "old/model", "only the range is taken");
-        assert!(h.refresh_block_range().is_none(), "unchanged → None");
+        assert_eq!(next.contribute.auto_update, disk.contribute.auto_update);
+        assert_eq!(
+            next.announce_online_without_shard,
+            disk.announce_online_without_shard
+        );
+        assert_eq!(next.model, "old/model", "only the announce keys are taken");
+        assert_eq!(next.shard.max_tokens, None);
+        assert!(h.refresh_announce_keys().is_none(), "unchanged → None");
         write(h.path(), "garbage: [");
-        assert!(h.refresh_block_range().is_none());
+        assert!(h.refresh_announce_keys().is_none());
         assert_eq!(h.current().start_block, Some(8));
     }
 
@@ -597,12 +665,55 @@ mod tests {
     }
 
     #[test]
+    fn save_replaces_the_file_atomically_and_keeps_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-config.yaml");
+        let link = dir.path().join("config.yaml");
+        KwaaiNetConfig::default().save_to(&real).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(&real, &link).unwrap();
+
+        let cfg = KwaaiNetConfig {
+            model: "atomic/model".into(),
+            ..Default::default()
+        };
+        cfg.save_to(&link).unwrap();
+        let (back, _) =
+            KwaaiNetConfig::from_yaml_text(&std::fs::read_to_string(&link).unwrap()).unwrap();
+        assert_eq!(back.model, "atomic/model");
+        #[cfg(unix)]
+        {
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the symlink was replaced by a file"
+            );
+            assert!(std::fs::read_to_string(&real)
+                .unwrap()
+                .contains("atomic/model"));
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+    }
+
+    #[test]
     fn longest_prefix_wins() {
         assert_eq!(key_apply("shard.max_tokens"), Some(KeyApply::Reload));
         assert_eq!(key_apply("shard.backend"), Some(KeyApply::Restart));
         assert_eq!(key_apply("rag_kbs.foo.top_k"), Some(KeyApply::Reload));
         assert_eq!(key_apply("ragged"), None);
-        assert_eq!(key_apply("contribute.auto_update"), Some(KeyApply::Reload));
+        assert_eq!(
+            key_apply("contribute.auto_update"),
+            Some(KeyApply::ReAnnounce)
+        );
         assert_eq!(key_apply("contribute.storage"), Some(KeyApply::Restart));
     }
 }

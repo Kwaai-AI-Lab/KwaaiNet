@@ -109,6 +109,10 @@ pub struct KwaaiNetService {
     /// The node's config snapshot. Every operation takes `current()` once
     /// at its start and keeps it; config.yaml is never read here.
     config: ConfigHandle,
+    /// The model this node serves and announces, fixed at start-up. Status
+    /// reports it rather than the snapshot's `model`, which a reload can
+    /// change without the node serving anything different until restart.
+    serving_model: String,
     inference: Arc<Mutex<Option<Arc<Mutex<InferenceState>>>>>,
     /// The native swarm handle, filled in once the p2p node is up.
     ///
@@ -164,6 +168,7 @@ struct RagShared {
 impl KwaaiNetService {
     pub fn new(config: ConfigHandle) -> Self {
         Self {
+            serving_model: config.current().model.clone(),
             config: config.clone(),
             inference: Arc::new(Mutex::new(None)),
             net: Arc::new(RwLock::new(None)),
@@ -270,6 +275,7 @@ impl KwaaiNet for KwaaiNetService {
         let net_slot = self.net.clone();
         let dht_slot = self.dht.clone();
         let started_at = self.started_at;
+        let serving_model = self.serving_model.clone();
         #[cfg(feature = "rag")]
         let rag = self.rag.clone();
         #[cfg(feature = "rag")]
@@ -339,7 +345,7 @@ impl KwaaiNet for KwaaiNetService {
 
                         let reply = StatusReply {
                             server_time: now_rfc3339(),
-                            model: cfg.model.clone(),
+                            model: serving_model.clone(),
                             shard_ready: shard_ready_path_exists(),
                             peer_count,
                             uptime_secs: started_at.elapsed().as_secs(),

@@ -1307,7 +1307,7 @@ impl KwaaiNetConfig {
             out.rag_kbs.entry("default".to_string()).or_insert(legacy);
         }
         let text = serde_yaml::to_string(&out).context("serializing config")?;
-        std::fs::write(cfg_file, text)
+        write_atomically(cfg_file, text.as_bytes())
             .with_context(|| format!("writing {}", cfg_file.display()))?;
         debug!("Saved config to {}", cfg_file.display());
         Ok(())
@@ -1560,6 +1560,38 @@ impl KwaaiNetConfig {
         }
         Ok(())
     }
+}
+
+/// Replace `path` with `bytes` so a concurrent reader sees the old file or
+/// the new one, never a prefix: a sibling temp file, then a rename. A
+/// symlinked `path` is followed, so the link survives and its target is
+/// replaced.
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = target
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.yaml".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        // Keep the permissions an operator gave the original.
+        if let Ok(meta) = std::fs::metadata(&target) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Accepted `log_level` values, least to most verbose.

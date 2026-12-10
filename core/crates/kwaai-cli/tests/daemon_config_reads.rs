@@ -7,21 +7,25 @@
 //! graph of the `kwaainet` crate, walks it from every daemon entry point
 //! ([`DAEMON_ROOTS`]), and fails if the walk reaches a function that reads the
 //! config file. A *config reader* is recognised by what it does, not by name:
-//! any function whose body both names `config_file()` and opens it
-//! (`read_to_string`, `fs::read`, `File::open`). That covers
-//! `KwaaiNetConfig::load_or_create` and anything written after it.
+//!
+//! - any function whose body names `config_file()` at all — reading it, or
+//!   handing the path to some other function that reads it — which covers
+//!   `KwaaiNetConfig::load_or_create`, `peek_log_level` and anything written
+//!   after them; and
+//! - any function in `config_handle` that opens a file (`read_to_string`,
+//!   `fs::read`, `File::open`): the handle holds the path, so its own reader
+//!   never names `config_file()`.
 //!
 //! The graph deliberately over-approximates (a method call `.foo(` may resolve
 //! to every `foo` with a `self` receiver in the crate), so a false positive is
 //! possible and a false negative needs dynamic dispatch or a function passed
-//! by bare name. The traversal stops at [`ALLOWED_READERS`] — the snapshot's
-//! own reload and its write-through — which are the only sanctioned readers
-//! inside the daemon.
+//! by bare name. The traversal stops at [`ALLOWED_READERS`], the only
+//! sanctioned readers inside the daemon.
 //!
 //! The scanner checks itself: [`the_scanner_finds_a_planted_reader`] runs it
-//! on a synthetic crate where a daemon root reaches `load_or_create` through
-//! a method call and a qualified path, so a scanner that matches nothing fails
-//! instead of passing.
+//! on a synthetic crate with readers reached through a method call, a path
+//! handed to a helper, and a new `ConfigHandle` method that bypasses the
+//! allowed ones, so a scanner that matches nothing fails instead of passing.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -43,12 +47,20 @@ const ALLOWED_READERS: &[(&str, &str)] = &[
     // The explicit, validated reload.
     ("ConfigHandle", "reload"),
     // Write-through for the daemon's own config writer (RAG KB creation):
-    // read-modify-write of the file, so `config set` edits are kept.
+    // read-modify-write of the file, so other writers' edits are kept.
     ("ConfigHandle", "persist_with"),
-    // The pre-existing SIGHUP / re-announce contract: `start_block` and
-    // `blocks` only, as written by `shard serve`.
-    ("ConfigHandle", "refresh_block_range"),
+    // The announce loop's pre-existing SIGHUP / re-announce contract: the
+    // block range `shard serve` writes, and the two keys the tick re-read.
+    ("ConfigHandle", "refresh_announce_keys"),
+    // Names `config_file()` to record where the above read; reads nothing.
+    ("ConfigHandle", "new"),
 ];
+
+/// Functions that name `config_file()` only to *write* it, so are not
+/// readers: `(impl type, function)`. `KwaaiNetConfig::save` is here because
+/// every `.save()` call in the crate (reputation store, peer cache, ...)
+/// resolves to it under the name-based graph; counting it would flag each.
+const WRITE_ONLY: &[(&str, &str)] = &[("KwaaiNetConfig", "save")];
 
 #[test]
 fn nothing_the_daemon_runs_reads_config_yaml() {
@@ -78,13 +90,13 @@ fn nothing_the_daemon_runs_reads_config_yaml() {
             "daemon root {m}::{f} not found — update DAEMON_ROOTS"
         );
     }
-    for (t, f) in ALLOWED_READERS {
+    for (t, f) in ALLOWED_READERS.iter().chain(WRITE_ONLY) {
         assert!(
             graph
                 .fns
                 .iter()
                 .any(|d| d.impl_type.as_deref() == Some(*t) && d.name == *f),
-            "allowed reader {t}::{f} not found — update ALLOWED_READERS"
+            "{t}::{f} not found — update ALLOWED_READERS / WRITE_ONLY"
         );
     }
 
@@ -122,70 +134,79 @@ fn nothing_the_daemon_runs_reads_config_yaml() {
 
 #[test]
 fn the_scanner_finds_a_planted_reader() {
-    let files = vec![
-        (
-            "config".to_string(),
-            r#"
-            pub fn config_file() -> PathBuf { kwaainet_dir().join("config.yaml") }
-            impl KwaaiNetConfig {
-                pub fn load_or_create() -> Result<Self> {
-                    let t = std::fs::read_to_string(config_file())?; // "}"
-                    from_yaml(&t)
-                }
-                pub fn reloaded(&self) -> Self { Self::load_or_create().unwrap() }
-                pub fn save(&self) { std::fs::write(config_file(), "x"); }
+    let config = r#"
+        pub fn config_file() -> PathBuf { kwaainet_dir().join("config.yaml") }
+        impl KwaaiNetConfig {
+            pub fn load_or_create() -> Result<Self> {
+                let t = std::fs::read_to_string(config_file())?; // "}"
+                from_yaml(&t)
             }
-            impl ConfigHandle {
-                pub fn reload(&self) { let _ = KwaaiNetConfig::load_or_create(); }
-            }
-            "#
-            .to_string(),
-        ),
+            pub fn reloaded(&self) -> Self { Self::load_or_create().unwrap() }
+        }
+    "#;
+    let config_handle = r#"
+        impl ConfigHandle {
+            pub fn new() -> Self { Self { path: crate::config::config_file() } }
+            fn read_validated(&self) -> String { std::fs::read_to_string(&self.path).unwrap() }
+            pub fn reload(&self) { let _ = self.read_validated(); }
+            pub fn peek(&self) -> String { self.read_validated() }
+        }
+    "#;
+    let helper = r#"
+        pub fn via_method(c: &KwaaiNetConfig) { let _ = c.reloaded(); }
+        pub fn read_path(p: &Path) { let _ = std::fs::read_to_string(p); }
+        pub fn clean(c: &KwaaiNetConfig) { let s = 'x'; let _l: &'static str = "{"; }
+        #[cfg(test)]
+        mod tests { fn t() { let _ = KwaaiNetConfig::load_or_create(); } }
+    "#;
+    let grpc = r#"
+        fn a(h: &ConfigHandle) { h.reload(); crate::helper::clean(&c); }
+        fn b(c: &KwaaiNetConfig) { crate::helper::via_method(c); }
+        fn c() { let p = crate::config::config_file(); crate::helper::read_path(&p); }
+        fn d(h: &ConfigHandle) { let _ = h.peek(); }
+    "#;
+    let files = |grpc: &str| -> Vec<(String, String)> {
+        [
+            ("config", config),
+            ("config_handle", config_handle),
+            ("helper", helper),
+            ("grpc_server", grpc),
+        ]
+        .iter()
+        .map(|(m, t)| (m.to_string(), t.to_string()))
+        .collect()
+    };
+
+    let v = Graph::build(&files(grpc)).reachable_readers(&[("grpc_server", "*")], ALLOWED_READERS);
+    // Through a method call, a path handed to a helper, and a new handle
+    // method that skips the allowed ones.
+    let planted = [
+        ("grpc_server::b", "config::KwaaiNetConfig::load_or_create"),
+        ("grpc_server::c", "grpc_server::c"),
         (
-            "helper".to_string(),
-            r#"
-            pub fn via_method(c: &KwaaiNetConfig) { let _ = c.reloaded(); }
-            pub fn clean(c: &KwaaiNetConfig) { c.save(); let s = 'x'; let _l: &'static str = "{"; }
-            #[cfg(test)]
-            mod tests { fn t() { let _ = KwaaiNetConfig::load_or_create(); } }
-            "#
-            .to_string(),
-        ),
-        (
-            "grpc_server".to_string(),
-            r#"
-            fn a(h: &ConfigHandle) { h.reload(); crate::helper::clean(&c); }
-            fn b(c: &KwaaiNetConfig) { crate::helper::via_method(c); }
-            "#
-            .to_string(),
+            "grpc_server::d",
+            "config_handle::ConfigHandle::read_validated",
         ),
     ];
-    let graph = Graph::build(&files);
-    let v = graph.reachable_readers(&[("grpc_server", "*")], ALLOWED_READERS);
     assert_eq!(
         v.len(),
-        1,
-        "expected exactly one planted violation, got {v:#?}"
+        planted.len(),
+        "expected the planted violations, got {v:#?}"
     );
-    assert!(
-        v[0].contains("grpc_server::b") && v[0].contains("helper::via_method"),
-        "wrong chain: {}",
-        v[0]
-    );
-    // And `a` alone — reload is allowed, `clean` reads nothing — is clean.
-    let only_a = Graph::build(
-        &files[..2]
-            .iter()
-            .cloned()
-            .chain([(
-                "grpc_server".to_string(),
-                "fn a(h: &ConfigHandle) { h.reload(); crate::helper::clean(&c); }".to_string(),
-            )])
-            .collect::<Vec<_>>(),
-    );
-    assert!(only_a
-        .reachable_readers(&[("grpc_server", "*")], ALLOWED_READERS)
-        .is_empty());
+    for (root, reader) in planted {
+        assert!(
+            v.iter()
+                .any(|chain| chain.contains(root) && chain.ends_with(reader)),
+            "missed the reader planted in {root} ({reader}): {v:#?}"
+        );
+    }
+
+    // `a` alone — reload is allowed, `clean` reads nothing, the test module
+    // is not compiled into the daemon — is clean.
+    let a_only = "fn a(h: &ConfigHandle) { h.reload(); crate::helper::clean(&c); }";
+    let v =
+        Graph::build(&files(a_only)).reachable_readers(&[("grpc_server", "*")], ALLOWED_READERS);
+    assert!(v.is_empty(), "false positive: {v:#?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -529,10 +550,14 @@ impl Graph {
                     .min_by_key(|(s, e, _)| e - s)
                     .map(|(_, _, t)| t.clone());
                 let body_s: String = body.iter().collect();
-                let reads_config = body_s.contains("config_file(")
-                    && (body_s.contains("read_to_string(")
-                        || body_s.contains("fs::read(")
-                        || body_s.contains("File::open("));
+                let opens_a_file = body_s.contains("read_to_string(")
+                    || body_s.contains("fs::read(")
+                    || body_s.contains("File::open(");
+                let write_only = WRITE_ONLY
+                    .iter()
+                    .any(|(t, n)| impl_type.as_deref() == Some(*t) && name == *n && !opens_a_file);
+                let reads_config = (body_s.contains("config_file(") && !write_only)
+                    || (module == "config_handle" && opens_a_file);
                 let calls = extract_calls(body, &modules);
                 fns.push(FnDef {
                     module: module.clone(),
