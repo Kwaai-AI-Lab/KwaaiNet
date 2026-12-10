@@ -17,7 +17,7 @@ use libp2p::swarm::{
 };
 use libp2p::{mdns, multiaddr::Protocol, Multiaddr, PeerId};
 
-use crate::addresses::{is_circuit, strip_p2p, AddrPolicy};
+use crate::addresses::{is_circuit, strip_dest_p2p, strip_p2p, AddrPolicy};
 use crate::learned_addrs::LearnedAddrs;
 
 /// How long an interface scan is trusted before the next use re-reads it.
@@ -31,6 +31,10 @@ pub const LAN_RETRY_MIN: Duration = Duration::from_secs(10);
 
 /// Ceiling on the wait between LAN dials to one mDNS-found peer.
 pub const LAN_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// Failed LAN dials an mDNS-advertised address survives (about ten minutes of
+/// backoff) before it is dropped, so a forged mDNS answer is not dialed forever.
+pub const MAX_LAN_STRIKES: u32 = 6;
 
 /// Why we believe a peer shares our router: where a direct connection we
 /// dialed, and the noise handshake authenticated, actually landed.
@@ -232,6 +236,30 @@ pub fn admit(
     is_plain_unicast(ip) && subnets.contains(ip)
 }
 
+/// Which of `tabled`, a LAN peer's routing-table addresses, to take back out of
+/// kad: its private direct ones, never a pinned one, and none at all unless a
+/// public, DNS or circuit address stays, since removing the last drops the peer.
+/// Lenient mode keeps loopback for local fixtures.
+pub fn lan_scrub(
+    tabled: &[Multiaddr],
+    pinned: &[Multiaddr],
+    policy: &AddrPolicy,
+) -> Vec<Multiaddr> {
+    let private = |a: &Multiaddr| {
+        let bare = strip_dest_p2p(a);
+        !is_circuit(&bare)
+            && !pinned.iter().any(|p| strip_p2p(p) == strip_p2p(&bare))
+            && leading_ip(&bare)
+                .is_some_and(|ip| !is_public(ip, policy) && (policy.strict || !ip.is_loopback()))
+    };
+    let (scrub, keep): (Vec<Multiaddr>, Vec<Multiaddr>) = tabled.iter().cloned().partition(private);
+    if keep.is_empty() {
+        Vec::new()
+    } else {
+        scrub
+    }
+}
+
 /// LAN dial candidates per peer: what [`admit`] let through, and nothing else.
 /// Never read by kad, the learned-address store, or any announce path.
 ///
@@ -245,6 +273,8 @@ pub struct LanPeers {
     on_link: LearnedAddrs,
     /// When each on-link peer may next be dialed, and the delay after that.
     retry: HashMap<PeerId, (Instant, Duration)>,
+    /// Failed LAN dials per on-link address since the peer was last connected.
+    strikes: HashMap<PeerId, HashMap<Multiaddr, u32>>,
     refused: HashSet<PeerId>,
     refused_order: VecDeque<PeerId>,
 }
@@ -255,6 +285,7 @@ impl LanPeers {
             addrs: LearnedAddrs::new(local),
             on_link: LearnedAddrs::new(local),
             retry: HashMap::new(),
+            strikes: HashMap::new(),
             refused: HashSet::new(),
             refused_order: VecDeque::new(),
         }
@@ -282,6 +313,23 @@ impl LanPeers {
         self.addrs.get(peer)
     }
 
+    /// Whether any LAN address is held for `peer`.
+    pub fn contains(&self, peer: &PeerId) -> bool {
+        !self.addrs.get(peer).is_empty() || !self.on_link.get(peer).is_empty()
+    }
+
+    /// What to dial `peer` at: the advertised addresses first, then the rest.
+    /// The two stores are capped apart, so an advertised one may be in only one.
+    pub fn dial_addrs(&self, peer: &PeerId) -> Vec<Multiaddr> {
+        let mut out = self.on_link.get(peer).to_vec();
+        for addr in self.addrs.get(peer) {
+            if !out.contains(addr) {
+                out.push(addr.clone());
+            }
+        }
+        out
+    }
+
     /// Drop `failed` addresses of `peer`, except those mDNS still advertises:
     /// it will not report them again, so dropping one would end LAN dials to it.
     pub fn forget(&mut self, peer: &PeerId, failed: &[Multiaddr]) -> usize {
@@ -298,9 +346,38 @@ impl LanPeers {
     pub fn expire(&mut self, peer: &PeerId, gone: &[Multiaddr]) {
         self.on_link.forget(peer, gone);
         self.addrs.forget(peer, gone);
+        if let Some(strikes) = self.strikes.get_mut(peer) {
+            strikes.retain(|a, _| !gone.iter().any(|g| strip_p2p(g) == *a));
+        }
         if self.on_link.get(peer).is_empty() {
             self.retry.remove(peer);
+            self.strikes.remove(peer);
         }
+    }
+
+    /// A LAN dial to `peer` failed at `failed`: count a strike against each
+    /// advertised address and drop those at [`MAX_LAN_STRIKES`]. Returns how many went.
+    pub fn strike(&mut self, peer: &PeerId, failed: &[Multiaddr]) -> usize {
+        let advertised: Vec<Multiaddr> = self.on_link.get(peer).iter().map(strip_p2p).collect();
+        let strikes = self.strikes.entry(*peer).or_default();
+        let mut out = Vec::new();
+        for addr in failed
+            .iter()
+            .map(strip_p2p)
+            .filter(|a| advertised.contains(a))
+        {
+            let n = strikes.entry(addr.clone()).or_insert(0);
+            *n += 1;
+            if *n >= MAX_LAN_STRIKES {
+                out.push(addr);
+            }
+        }
+        // mDNS will not report these again, so this ends LAN dials to them.
+        self.expire(peer, &out);
+        let live: HashSet<PeerId> = self.on_link.peers().copied().collect();
+        self.strikes
+            .retain(|p, s| live.contains(p) && !s.is_empty());
+        out.len()
     }
 
     /// On-link peers whose next LAN dial is due at `now`.
@@ -325,6 +402,7 @@ impl LanPeers {
     /// `peer` is directly connected: should it drop, retry promptly again.
     pub fn reset_backoff(&mut self, peer: &PeerId) {
         self.retry.remove(peer);
+        self.strikes.remove(peer);
     }
 
     /// Drop `peer` and stop keeping addresses for it: it does not speak our kad.
@@ -332,6 +410,7 @@ impl LanPeers {
         self.addrs.remove(&peer);
         self.on_link.remove(&peer);
         self.retry.remove(&peer);
+        self.strikes.remove(&peer);
         if self.refused.insert(peer) {
             self.refused_order.push_back(peer);
             if self.refused_order.len() > MAX_REFUSED {
@@ -764,5 +843,132 @@ mod tests {
         }
         assert!(!lan.is_refused(&first), "oldest refusal evicted");
         assert_eq!(lan.refused.len(), MAX_REFUSED);
+    }
+
+    // -- keeping LAN addresses out of kad ---------------------------------
+
+    fn lenient() -> AddrPolicy {
+        AddrPolicy {
+            strict: false,
+            ipv6: true,
+        }
+    }
+
+    #[test]
+    fn the_scrub_never_removes_a_peers_last_address() {
+        let lan = ma("/ip4/192.168.1.31/tcp/8080");
+        let loopback = ma("/ip4/127.0.0.1/tcp/8080");
+        assert!(lan_scrub(std::slice::from_ref(&lan), &[], &strict()).is_empty());
+        assert!(lan_scrub(&[lan, loopback], &[], &strict()).is_empty());
+    }
+
+    #[test]
+    fn the_scrub_removes_private_addresses_beside_a_public_one() {
+        let lan = ma("/ip4/192.168.1.31/tcp/8080");
+        let public = ma("/ip4/203.0.114.9/tcp/8080");
+        let circuit = ma("/ip4/203.0.114.1/tcp/8000/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN/p2p-circuit");
+        assert_eq!(
+            lan_scrub(&[lan.clone(), public], &[], &strict()),
+            vec![lan.clone()]
+        );
+        assert_eq!(
+            lan_scrub(&[lan.clone(), circuit], &[], &strict()),
+            vec![lan]
+        );
+    }
+
+    #[test]
+    fn the_scrub_leaves_dns_addresses_and_counts_them_as_keepers() {
+        let dns = ma("/dns/bootstrap.example/tcp/8000");
+        let lan = ma("/ip4/192.168.1.31/tcp/8000");
+        assert_eq!(
+            lan_scrub(&[dns.clone(), lan.clone()], &[], &strict()),
+            vec![lan]
+        );
+        assert!(lan_scrub(&[dns], &[], &strict()).is_empty());
+    }
+
+    #[test]
+    fn the_scrub_leaves_pinned_addresses_and_lenient_loopback() {
+        let lan = ma("/ip4/192.168.1.31/tcp/8080");
+        let public = ma("/ip4/203.0.114.9/tcp/8080");
+        let pinned = [lan.clone().with(Protocol::P2p(PeerId::random()))];
+        assert!(lan_scrub(&[lan, public.clone()], &pinned, &strict()).is_empty());
+
+        let loopback = ma("/ip4/127.0.0.1/tcp/8080");
+        assert!(lan_scrub(&[loopback.clone(), public.clone()], &[], &lenient()).is_empty());
+        assert_eq!(
+            lan_scrub(&[loopback.clone(), public], &[], &strict()),
+            vec![loopback]
+        );
+    }
+
+    // -- bounding what mDNS can make us dial -------------------------------
+
+    #[test]
+    fn an_advertised_address_that_keeps_failing_is_dropped() {
+        let mut lan = LanPeers::new(PeerId::random());
+        let peer = PeerId::random();
+        let forged = ma("/ip4/192.168.1.99/tcp/22");
+        let real = ma("/ip4/192.168.1.31/tcp/8080");
+        lan.insert_on_link(peer, vec![forged.clone(), real.clone()]);
+
+        let failed = [forged.clone().with(Protocol::P2p(peer))];
+        for _ in 1..MAX_LAN_STRIKES {
+            assert_eq!(lan.strike(&peer, &failed), 0);
+        }
+        assert_eq!(lan.strike(&peer, &failed), 1);
+        assert_eq!(lan.dial_addrs(&peer), vec![real.clone()]);
+
+        // The last advertised address going takes the peer off the retry list.
+        for _ in 0..MAX_LAN_STRIKES {
+            lan.strike(&peer, std::slice::from_ref(&real));
+        }
+        assert!(!lan.contains(&peer));
+        assert!(lan.due(Instant::now()).is_empty());
+        assert!(lan.strikes.is_empty(), "nothing left behind");
+    }
+
+    #[test]
+    fn a_direct_connection_clears_the_strikes() {
+        let mut lan = LanPeers::new(PeerId::random());
+        let peer = PeerId::random();
+        let addr = ma("/ip4/192.168.1.31/tcp/8080");
+        lan.insert_on_link(peer, vec![addr.clone()]);
+        for _ in 1..MAX_LAN_STRIKES {
+            lan.strike(&peer, std::slice::from_ref(&addr));
+        }
+        lan.reset_backoff(&peer);
+        assert_eq!(lan.strike(&peer, std::slice::from_ref(&addr)), 0);
+        assert_eq!(lan.dial_addrs(&peer), vec![addr]);
+    }
+
+    #[test]
+    fn identify_addresses_take_no_strikes() {
+        let mut lan = LanPeers::new(PeerId::random());
+        let peer = PeerId::random();
+        let addr = ma("/ip4/192.168.1.31/tcp/9090");
+        lan.insert(peer, [addr.clone()]);
+        for _ in 0..MAX_LAN_STRIKES {
+            assert_eq!(lan.strike(&peer, std::slice::from_ref(&addr)), 0);
+        }
+        assert!(lan.strikes.is_empty());
+    }
+
+    #[test]
+    fn an_advertised_address_pushed_out_of_addrs_is_still_dialed() {
+        let mut lan = LanPeers::new(PeerId::random());
+        let peer = PeerId::random();
+        let advertised = ma("/ip4/192.168.1.31/tcp/8080");
+        lan.insert_on_link(peer, vec![advertised.clone()]);
+        lan.insert(
+            peer,
+            (0..crate::learned_addrs::MAX_ADDRS_PER_PEER as u16)
+                .map(|i| ma(&format!("/ip4/192.168.1.31/tcp/{}", 9000 + i))),
+        );
+        assert!(!lan.get(&peer).contains(&advertised), "pushed out of addrs");
+        let dial = lan.dial_addrs(&peer);
+        assert_eq!(dial.first(), Some(&advertised));
+        assert_eq!(dial.len(), crate::learned_addrs::MAX_ADDRS_PER_PEER + 1);
     }
 }

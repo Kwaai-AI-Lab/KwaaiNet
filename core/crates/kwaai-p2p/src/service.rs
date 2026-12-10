@@ -197,6 +197,9 @@ pub struct NetworkService {
     /// Private addresses of peers behind our own router, dialable for that peer
     /// only; see [`crate::lan`]. Never read by kad or any announce path.
     lan_peers: LanPeers,
+    /// Dials `dial_lan` started, so their failure is not taken for a routed
+    /// or relay dial's: they tried private addresses only.
+    lan_dials: HashSet<ConnectionId>,
     /// Our interfaces' subnets, which bound what `lan_peers` may hold.
     subnets: LocalSubnets,
     /// Distinct observers needed before an observed IP counts as ours.
@@ -634,6 +637,7 @@ impl NetworkService {
             autonat_dialbacks: PendingDialBacks::default(),
             learned_addrs: LearnedAddrs::new(local_peer_id),
             lan_peers: LanPeers::new(local_peer_id),
+            lan_dials: HashSet::new(),
             subnets: LocalSubnets::default(),
             min_observers: config.identify_min_confirmations,
             pinned_addrs: HashMap::new(),
@@ -1444,10 +1448,9 @@ impl NetworkService {
         let own = self.own_addrs();
         let mut addrs: Vec<Multiaddr> = self
             .lan_peers
-            .get(peer)
-            .iter()
+            .dial_addrs(peer)
+            .into_iter()
             .filter(|a| !own.is_ours(a) && uses_dialable_transport(a, self.dials_quic))
-            .cloned()
             .collect();
         for addr in rest {
             if !addrs.contains(&addr) {
@@ -2167,6 +2170,7 @@ impl NetworkService {
                 if let Some(reply) = self.pending_dials.remove(&connection_id) {
                     let _ = reply.send(Ok(peer_id));
                 }
+                self.lan_dials.remove(&connection_id);
                 // A connection beat a pending routed lookup (the peer dialed
                 // us, or another dial landed): flush now rather than making
                 // the parked requests wait out the DHT walk. The lookup's
@@ -2228,6 +2232,7 @@ impl NetworkService {
                 error,
             } => {
                 self.dial_stats.dial_failed(&error);
+                let lan_dial = self.lan_dials.remove(&connection_id);
                 // Must remove the pending entry here or `connect_peer` hangs.
                 if let Some(reply) = self.pending_dials.remove(&connection_id) {
                     let _ = reply.send(Err(dial_error(&error, peer_id)));
@@ -2277,6 +2282,9 @@ impl NetworkService {
                 // every dial is evidence about the address it used.
                 if let Some(peer) = peer_id {
                     let failed = failed_addresses(&error);
+                    if lan_dial {
+                        self.on_lan_dial_failed(peer, connection_id, &error, &failed);
+                    }
                     if !failed.is_empty() {
                         self.lan_peers.forget(&peer, &failed);
                         let dropped = self.learned_addrs.forget(&peer, &failed);
@@ -2288,7 +2296,7 @@ impl NetworkService {
 
                 // A routed dial's first failure buys one DHT walk. Must follow the
                 // WrongPeerId eviction above so that address is never stashed and restored.
-                if let Some(peer) = peer_id {
+                if let Some(peer) = peer_id.filter(|_| !lan_dial) {
                     if self.routed_dial_ended(&peer, connection_id)
                         && self.pending_routed.contains_key(&peer)
                     {
@@ -2314,7 +2322,7 @@ impl NetworkService {
                 }
 
                 // A relay we cannot reach will never give us a reservation.
-                if let Some(peer) = peer_id {
+                if let Some(peer) = peer_id.filter(|_| !lan_dial) {
                     let actions = self.relays.on_relay_dial_failed(peer, Instant::now());
                     self.apply_relay_actions(actions);
                 }
@@ -2804,20 +2812,15 @@ impl NetworkService {
         }
     }
 
-    /// Take private addresses back out of kad, which tables whatever an outbound
-    /// connection used and serves it in FIND_NODE. Lenient mode keeps loopback for local fixtures.
+    /// Take a LAN peer's private addresses back out of kad, which tables whatever
+    /// an outbound connection used and serves it in FIND_NODE.
     fn scrub_lan_from_table(&mut self, peer: PeerId) {
-        let policy = self.policy;
-        let tabled: Vec<Multiaddr> = self
-            .table_addrs(&peer)
-            .into_iter()
-            .filter(|a| {
-                let bare = strip_dest_p2p(a);
-                let loopback = lan::leading_ip(&bare).is_some_and(|ip| ip.is_loopback());
-                !is_circuit(&bare) && !policy.announceable(&bare) && (policy.strict || !loopback)
-            })
-            .collect();
-        for addr in tabled {
+        if !self.lan_peers.contains(&peer) {
+            return;
+        }
+        let tabled = self.table_addrs(&peer);
+        let pinned = self.pinned_addrs.get(&peer).map_or(&[][..], |(_, a)| a);
+        for addr in lan::lan_scrub(&tabled, pinned, &self.policy) {
             trace!(%peer, %addr, "keeping a private address out of the routing table");
             self.swarm.behaviour_mut().kad.remove_address(&peer, &addr);
         }
@@ -2851,10 +2854,12 @@ impl NetworkService {
         match event {
             mdns::Event::Discovered(found) => {
                 self.subnets.refresh(Instant::now());
+                let own = self.own_addrs();
                 let mut by_peer: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
                 for (peer, addr) in found {
                     let bare = strip_p2p(&addr);
-                    if uses_dialable_transport(&bare, self.dials_quic)
+                    if !own.is_ours(&bare)
+                        && uses_dialable_transport(&bare, self.dials_quic)
                         && lan::admit(&bare, Evidence::OnLink, &self.subnets, &self.policy)
                     {
                         by_peer.entry(peer).or_default().push(bare);
@@ -2895,11 +2900,13 @@ impl NetworkService {
         if self.has_direct_connection(&peer) || self.lan_peers.is_refused(&peer) {
             return;
         }
+        let own = self.own_addrs();
         let addrs: Vec<Multiaddr> = self
             .lan_peers
-            .get(&peer)
-            .iter()
-            .map(|a| a.clone().with(libp2p::multiaddr::Protocol::P2p(peer)))
+            .dial_addrs(&peer)
+            .into_iter()
+            .filter(|a| !own.is_ours(a))
+            .map(|a| a.with(libp2p::multiaddr::Protocol::P2p(peer)))
             .collect();
         if addrs.is_empty() {
             return;
@@ -2912,14 +2919,52 @@ impl NetworkService {
             .condition(PeerCondition::NotDialing)
             .allocate_new_port()
             .build();
+        let connection_id = opts.connection_id();
         match self.swarm.dial(opts) {
             // Backoff only for a dial that started: mDNS reports each address
             // in its own event, and the refused repeats must not stretch it.
             Ok(()) => {
+                self.lan_dials.insert(connection_id);
                 self.lan_peers.dialed(peer, Instant::now());
                 debug!(%peer, "dialing a peer on our LAN directly");
             }
             Err(e) => trace!(%peer, error = %e, "LAN dial not started"),
+        }
+    }
+
+    /// A `dial_lan` dial failed. Strike its advertised addresses (a different
+    /// peer answering drops one at once), and give requests parked behind it
+    /// a dial of their own: this one never tried the peer's public or circuit addresses.
+    fn on_lan_dial_failed(
+        &mut self,
+        peer: PeerId,
+        connection_id: ConnectionId,
+        error: &DialError,
+        failed: &[Multiaddr],
+    ) {
+        let dropped = match error {
+            DialError::WrongPeerId { address, .. } => {
+                self.lan_peers.expire(&peer, &[strip_p2p(address)]);
+                1
+            }
+            _ => self.lan_peers.strike(&peer, failed),
+        };
+        if dropped > 0 {
+            debug!(%peer, dropped, "LAN address keeps failing; no longer dialing it");
+        }
+        if self.routed_dial_ended(&peer, connection_id)
+            && self.pending_routed.contains_key(&peer)
+            && !self.dial_routed(peer)
+        {
+            let spent = self
+                .routed_attempts
+                .get(&peer)
+                .is_some_and(|attempt| attempt.lookup_spent);
+            if spent {
+                self.fail_routed(peer, dial_error(error, Some(peer)).to_string());
+            } else {
+                self.start_routed_lookup(peer);
+            }
         }
     }
 
@@ -3001,7 +3046,7 @@ impl NetworkService {
                 // addresses, held apart from kad so nothing serves them on.
                 if speaks_kad {
                     self.note_lan_addrs(peer_id, connection_id, &info.listen_addrs);
-                } else if !self.lan_peers.get(&peer_id).is_empty() {
+                } else if self.lan_peers.contains(&peer_id) {
                     debug!(peer = %peer_id, agent = %info.agent_version, "LAN peer does not speak our kad; no longer dialing it");
                     self.lan_peers.refuse(peer_id);
                 }

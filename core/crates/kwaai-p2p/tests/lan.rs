@@ -68,6 +68,27 @@ async fn tabled(handle: &NetworkHandle, peer: PeerId) -> Vec<Multiaddr> {
         .unwrap_or_default()
 }
 
+/// Table a non-private address for `peer` beside `private`, then wait for the
+/// scrub to take `private` out. Until then it is the peer's last address and stays.
+async fn scrubbed_once_not_alone(handle: &NetworkHandle, peer: PeerId, private: &Multiaddr) {
+    let table = tabled(handle, peer).await;
+    assert!(
+        table.iter().any(|a| bare(a) == *private),
+        "a lone private address must stay, or the peer leaves kad: {table:?}"
+    );
+    let keeper: Multiaddr = "/dns4/peer.invalid/tcp/4001".parse().unwrap();
+    handle
+        .add_kad_address(peer, keeper.clone())
+        .await
+        .expect("add kad address");
+    let table = eventually("the private address scrubbed", || async {
+        let t = tabled(handle, peer).await;
+        (!t.iter().any(|a| bare(a) == *private)).then_some(t)
+    })
+    .await;
+    assert!(table.iter().any(|a| bare(a) == keeper), "{table:?}");
+}
+
 fn bare(addr: &Multiaddr) -> Multiaddr {
     addr.iter()
         .filter(|p| !matches!(p, Protocol::P2p(_)))
@@ -113,8 +134,8 @@ async fn a_peer_on_this_host_is_dialable_on_the_address_we_did_not_dial() {
 }
 
 /// A dial on a LAN address puts it in kad's routing table, which serves it to
-/// every FIND_NODE. It has to come back out once identify places the peer on
-/// our LAN. Needs a private IPv4 interface on this host.
+/// every FIND_NODE. It comes back out once identify places the peer on our LAN
+/// and the peer has another address. Needs a private IPv4 interface on this host.
 #[tokio::test]
 async fn a_lan_address_kad_tabled_from_our_own_dial_is_taken_back_out() {
     let (bob, _bob_task, bob_id) = spawn_with(listening_on(&["/ip4/0.0.0.0/tcp/0"]));
@@ -137,8 +158,9 @@ async fn a_lan_address_kad_tabled_from_our_own_dial_is_taken_back_out() {
         eprintln!("skipping: this host has no private IPv4 interface");
         return;
     };
+    // Not `connect_peer`: that pins the address as an operator's, which the scrub keeps.
     alice
-        .connect_peer(&lan.clone().with(Protocol::P2p(bob_id)).to_string())
+        .connect_peer_with_addrs(bob_id, vec![lan.clone()])
         .await
         .expect("dial on our own LAN address");
 
@@ -149,11 +171,7 @@ async fn a_lan_address_kad_tabled_from_our_own_dial_is_taken_back_out() {
     .await;
     // Past identify; give kad's own ProtocolConfirmed insert time to land too.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let table = tabled(&alice, bob_id).await;
-    assert!(
-        !table.iter().any(|a| bare(a) == lan),
-        "a LAN address left in kad: {table:?}"
-    );
+    scrubbed_once_not_alone(&alice, bob_id, &lan).await;
 }
 
 /// Only a connection we dialed is evidence: an inbound one's source could be a
@@ -197,7 +215,7 @@ async fn an_inbound_connection_is_not_evidence() {
 }
 
 /// Under `only_global_ips: true` even a loopback address our own dial put in
-/// kad comes back out: served to a remote peer it reaches that peer itself.
+/// kad comes back out, beside another: served to a remote peer it reaches that peer itself.
 #[tokio::test]
 async fn strict_mode_keeps_a_dialed_loopback_address_out_of_kad() {
     let (bob, _bob_task, bob_id) = spawn_with(NetworkConfig::for_tests());
@@ -207,7 +225,7 @@ async fn strict_mode_keeps_a_dialed_loopback_address_out_of_kad() {
     });
     let dialed = listen_addrs(&bob, 1).await.remove(0);
     alice
-        .connect_peer(&dialed.clone().with(Protocol::P2p(bob_id)).to_string())
+        .connect_peer_with_addrs(bob_id, vec![dialed.clone()])
         .await
         .expect("loopback dial");
     eventually("identify from bob", || async {
@@ -216,11 +234,7 @@ async fn strict_mode_keeps_a_dialed_loopback_address_out_of_kad() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let table = tabled(&alice, bob_id).await;
-    assert!(
-        !table.iter().any(|a| bare(a) == dialed),
-        "loopback left in kad: {table:?}"
-    );
+    scrubbed_once_not_alone(&alice, bob_id, &dialed).await;
 }
 
 /// A peer claiming a private address on a LAN we are not on — here a declared
