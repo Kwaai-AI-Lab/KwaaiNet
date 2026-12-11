@@ -968,9 +968,25 @@ async fn main() -> Result<()> {
                         let current_bin = updater::current_exe_path()
                             .unwrap_or_else(|| std::path::PathBuf::from("kwaainet"));
 
+                        // The binary to relaunch on success: whatever `kwaainet`
+                        // resolves to on PATH — the installer's target — not
+                        // `current_exe()`. The two differ whenever this binary
+                        // is not the installed one (a dev build in target/, a
+                        // wrapper script), and respawning `current_exe()` then
+                        // relaunches the PRE-update binary while the message
+                        // below claims success. `respawn_after_update` in
+                        // node.rs already resolves this way; the manual update
+                        // path had never caught up.
                         #[cfg(not(windows))]
-                        let restart_daemon = |label: &str| {
-                            let _ = std::process::Command::new(&current_bin)
+                        let restart_bin = crate::node::find_in_path("kwaainet")
+                            .unwrap_or_else(|| current_bin.clone());
+
+                        // On a FAILED install the on-disk binary is untouched,
+                        // so the safe choice is the one this process is already
+                        // running — never a half-written PATH entry.
+                        #[cfg(not(windows))]
+                        let restart_daemon = |label: &str, bin: &std::path::Path| {
+                            let _ = std::process::Command::new(bin)
                                 .args(DaemonManager::relaunch_args())
                                 .stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
@@ -980,15 +996,30 @@ async fn main() -> Result<()> {
                         };
 
                         #[cfg(not(windows))]
+                        if restart_bin != current_bin {
+                            print_warning(&format!(
+                                "Installed to a different path than this binary:\n    \
+                                 running: {}\n    on PATH: {}\n    \
+                                 The daemon will be restarted from the PATH one.",
+                                current_bin.display(),
+                                restart_bin.display()
+                            ));
+                        }
+
+                        #[cfg(not(windows))]
                         match checker.install_update(&info.version).await {
                             Ok(()) => {
                                 println!();
                                 #[cfg(not(windows))]
                                 if daemon_was_running {
-                                    restart_daemon(&format!(
-                                        "✅ Updated to v{} — daemon restarted with new binary.",
-                                        info.version
-                                    ));
+                                    restart_daemon(
+                                        &format!(
+                                            "✅ Updated to v{} — daemon restarted with new binary ({}).",
+                                            info.version,
+                                            restart_bin.display()
+                                        ),
+                                        &restart_bin,
+                                    );
                                 } else {
                                     print_success(&format!(
                                         "Updated to v{}. Run 'kwaainet start --daemon' to start the node.",
@@ -1006,6 +1037,7 @@ async fn main() -> Result<()> {
                                 if daemon_was_running {
                                     restart_daemon(
                                         "Restarting daemon with existing binary — GPU inference preserved.",
+                                        &current_bin,
                                     );
                                 }
                             }
