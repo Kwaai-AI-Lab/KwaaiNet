@@ -5,8 +5,8 @@
 //! # What counts
 //!
 //! One token per kept step that ends a forward pass at the model's head: a
-//! [`ResponseType::Logits`](crate::block_rpc::ResponseType) or `TokenId` reply
-//! from the node holding the last block, to a request whose sampling
+//! sampled-token ([`ResponseType::TokenId`](crate::block_rpc::ResponseType))
+//! reply from the node holding the last block, to a request whose sampling
 //! parameters say the requester keeps the token (`SamplingParams::keep`). A
 //! middle hop replies with hidden states, and a prefill is sent in chunks of
 //! which only the last is kept, so each generated token is counted once, on
@@ -18,6 +18,10 @@
 //! local bypass, which samples on the client; whole-model serving through the
 //! llama.cpp fast path; and `mux://` / `p2p://` requests served by a local
 //! Ollama (follow-ups).
+//!
+//! Counted twice, rarely: a step whose reply is lost after the last node has
+//! counted it, then retried (or re-sent by star after a chain run falls back).
+//! It is the one way the total can read high rather than low.
 //!
 //! # Where the count lives
 //!
@@ -68,19 +72,38 @@ pub struct Counter {
     /// Serialises flushes: the periodic thread and the exit flush must not
     /// both read `flushed` and race their renames.
     flushing: Mutex<()>,
+    /// Set when the file exists but could not be read as a number. Writing
+    /// would replace a lifetime total we could not read with a count from
+    /// zero, so every flush refuses until someone repairs or removes the file.
+    unreadable: Option<String>,
 }
 
 impl Counter {
     /// Open the counter for `source` in `dir`, continuing from the total on disk.
-    /// A missing or unreadable file starts from zero.
+    /// A missing file starts from zero. A file that exists but cannot be read
+    /// as a number is left alone: counting continues in memory, and every
+    /// flush fails rather than overwrite it.
     pub fn open(dir: &Path, source: &str) -> Self {
         let path = dir.join(format!("{PREFIX}{source}"));
-        let start = read_count(&path).unwrap_or(0);
+        let (start, unreadable) = match std::fs::read_to_string(&path) {
+            Ok(text) => match text.trim().parse() {
+                Ok(n) => (n, None),
+                Err(_) => (0, Some(format!("{} is not a number", path.display()))),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+            Err(e) => (0, Some(format!("cannot read {}: {e}", path.display()))),
+        };
+        if let Some(why) = &unreadable {
+            tracing::warn!(
+                "served tokens: {why}; not saving the count until it is fixed or removed"
+            );
+        }
         Self {
             path,
             flushed: AtomicU64::new(start),
             pending: AtomicU64::new(0),
             flushing: Mutex::new(()),
+            unreadable,
         }
     }
 
@@ -98,6 +121,9 @@ impl Counter {
     /// On a failed write the pending count is kept for the next attempt.
     pub fn flush(&self) -> std::io::Result<()> {
         let _guard = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(why) = &self.unreadable {
+            return Err(std::io::Error::other(why.clone()));
+        }
         let n = self.pending.swap(0, Ordering::Relaxed);
         if n == 0 {
             return Ok(());
@@ -255,5 +281,23 @@ mod tests {
         c.add(4);
         assert!(c.flush().is_err());
         assert_eq!(c.value(), 4, "the count is not lost on a failed write");
+    }
+
+    /// A lifetime total we cannot read must not be replaced by a count from zero.
+    #[test]
+    fn an_unreadable_count_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("served_tokens.blocks");
+        std::fs::write(&file, "12345 garbled").unwrap();
+        let c = Counter::open(dir.path(), SOURCE_BLOCKS);
+        c.add(3);
+        assert!(c.flush().is_err(), "refuses to write");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "12345 garbled");
+        assert_eq!(c.value(), 3, "still counting in memory");
+
+        // A missing file is a fresh start, not an error.
+        let fresh = Counter::open(&dir.path().join("none"), SOURCE_BLOCKS);
+        fresh.add(1);
+        fresh.flush().unwrap();
     }
 }

@@ -648,15 +648,19 @@ pub async fn run_inference_request(
     })
 }
 
-/// Whether a reply generates one token for the requester: it ends a forward
-/// pass at the model's head (only the last-block node replies with logits or a
-/// sampled token) and the requester said it keeps the token. A prefill is sent
-/// in chunks, each sampled and all but the last discarded, so without `kept`
-/// every chunk would count. Each kept step reaches one last node once, so
-/// summing across the network counts each token once. A synthetic shard's
-/// final payload is a test packet, not a token.
+/// Whether a reply generates one token for the requester: a sampled token
+/// (`TokenId`) from the node at the model's head, on a step the requester said
+/// it keeps. Only the last-block node samples. A middle hop replies with hidden
+/// states. A `Logits` reply never counts: the last node returns raw logits only
+/// when the request carries no sampling parameters, and `keep` lives inside
+/// those, so such a request cannot say it keeps the token. A prefill is sent in
+/// chunks, each sampled and all but the last discarded, so without `kept` every
+/// chunk would count. Each kept step normally reaches one last node once, so
+/// summing across the network counts each token once (a retried step is the
+/// exception; see [`crate::served_tokens`]). A synthetic shard's final payload
+/// is a test packet, not a token.
 fn generates_a_token(response_type: ResponseType, synthetic: bool, kept: bool) -> bool {
-    kept && !synthetic && matches!(response_type, ResponseType::Logits | ResponseType::TokenId)
+    kept && !synthetic && response_type == ResponseType::TokenId
 }
 
 /// Turn a forward pass's output into the reply payload. Hidden states pass
@@ -690,7 +694,10 @@ mod tests {
     fn only_a_kept_reply_from_the_head_counts_as_a_generated_token() {
         use super::{generates_a_token, ResponseType};
         assert!(generates_a_token(ResponseType::TokenId, false, true));
-        assert!(generates_a_token(ResponseType::Logits, false, true));
+        assert!(
+            !generates_a_token(ResponseType::Logits, false, true),
+            "raw logits mean no sampling parameters, so no `keep` either"
+        );
         assert!(
             !generates_a_token(ResponseType::TokenId, false, false),
             "a discarded prefill chunk"
