@@ -542,6 +542,128 @@ fn cache_ttl_expired_count() {
     assert_eq!(cache.total_hits(), 0);
 }
 
+#[test]
+fn cache_get_valid_or_prune_deletes_persistently_across_reopen() {
+    let dir = TempDir::new().unwrap();
+    let emb = vec![1.0f32, 0.0, 0.0];
+    {
+        let mut cache = QueryCache::open(dir.path(), test_tid()).unwrap();
+        cache
+            .put(
+                "q".to_string(),
+                emb.clone(),
+                "[inference error: All 1 candidate(s) for block 0 failed]".to_string(),
+                vec![],
+            )
+            .unwrap();
+        assert!(cache
+            .get_valid_or_prune(&emb, |e| !e.answer.starts_with("[inference error:"))
+            .is_none());
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.total_hits(), 0);
+        assert!(cache.get(&emb).is_none());
+    }
+    let mut reopened = QueryCache::open(dir.path(), test_tid()).unwrap();
+    assert_eq!(reopened.entry_count(), 0);
+    assert!(reopened.get(&emb).is_none());
+}
+
+#[test]
+fn cache_get_valid_or_prune_skips_invalid_and_falls_back_to_valid_neighbor() {
+    let dir = TempDir::new().unwrap();
+    let q_emb = vec![1.0f32, 0.0, 0.0];
+    let valid_emb = vec![0.96f32, 0.28, 0.0]; // cosine ~0.96 >= 0.92, lower than exact 1.0
+    let mut cache = QueryCache::open(dir.path(), test_tid()).unwrap();
+
+    cache
+        .put(
+            "valid neighbor".to_string(),
+            valid_emb,
+            "Valid grounded answer.".to_string(),
+            vec![7],
+        )
+        .unwrap();
+    cache
+        .put(
+            "poisoned exact".to_string(),
+            q_emb.clone(),
+            "[inference error: All 1 candidate(s) for block 0 failed]".to_string(),
+            vec![],
+        )
+        .unwrap();
+    cache
+        .put(
+            "poisoned close".to_string(),
+            vec![0.99f32, 0.141, 0.0],
+            "(inference error: timeout)".to_string(),
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(cache.entry_count(), 3);
+
+    let hit = cache
+        .get_valid_or_prune(&q_emb, |e| {
+            !e.answer.starts_with('[') && !e.answer.starts_with('(')
+        })
+        .expect("should fall back to valid neighbor after pruning invalid ones");
+    assert_eq!(hit.answer, "Valid grounded answer.");
+    assert_eq!(hit.hit_count, 1);
+    assert_eq!(cache.entry_count(), 1);
+    assert_eq!(cache.total_hits(), 1);
+
+    // Reopen and confirm invalid entries stayed deleted and valid hit_count persisted.
+    let mut reopened = QueryCache::open(dir.path(), test_tid()).unwrap();
+    assert_eq!(reopened.entry_count(), 1);
+    assert_eq!(reopened.total_hits(), 1);
+    assert_eq!(
+        reopened.get(&q_emb).unwrap().answer,
+        "Valid grounded answer."
+    );
+}
+
+#[test]
+fn cache_remove_keeps_memory_and_sqlite_consistent_on_db_error() {
+    let dir = TempDir::new().unwrap();
+    let emb = vec![1.0f32, 0.0, 0.0];
+    let mut cache = QueryCache::open(dir.path(), test_tid()).unwrap();
+    cache
+        .put(
+            "q".to_string(),
+            emb.clone(),
+            "[inference error: boom]".to_string(),
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(cache.entry_count(), 1);
+
+    // Abort DELETE statements to simulate a persistent-storage failure.
+    let db_path = dir.path().join("query_cache.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER block_delete BEFORE DELETE ON entries
+         BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // get_valid_or_prune must fail-safe: return None, not loop infinitely, and keep entry_count == 1.
+    let res = cache.get_valid_or_prune(&emb, |_| false);
+    assert!(res.is_none());
+    assert_eq!(cache.entry_count(), 1);
+    assert_eq!(cache.total_hits(), 0);
+    drop(cache);
+
+    // Reopen and confirm the original entry remains persisted with unchanged hit count.
+    let mut reopened = QueryCache::open(dir.path(), test_tid()).unwrap();
+    assert_eq!(reopened.entry_count(), 1);
+    assert_eq!(reopened.total_hits(), 0);
+    let hit = reopened
+        .get(&emb)
+        .expect("original entry should remain persisted");
+    assert_eq!(hit.answer, "[inference error: boom]");
+    assert_eq!(hit.hit_count, 1);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // DocSchema
 // ─────────────────────────────────────────────────────────────────────────────
