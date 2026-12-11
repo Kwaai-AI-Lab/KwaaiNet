@@ -9,18 +9,19 @@
 //! * **Last node** (`end_block == num_total_blocks`): receives hidden states, runs its
 //!   blocks, applies the final RMSNorm + LM head, returns logits `[1, 1, vocab_size]`.
 //!
-//! KV-cache is managed per session (`session_id: u64`).  Sessions expire after 600 s of
-//! inactivity; call [`TransformerShard::gc_sessions`] periodically.
+//! KV-cache is managed per session (`session_id: u64`).  Sessions expire after
+//! [`KvLimits::idle_secs`] of inactivity; call [`TransformerShard::gc_sessions`] periodically.
 
 use crate::{
     error::{InferenceError, InferenceResult},
+    kv::{plan_step, KvLedger, KvLimits, KvPlan, KvSession, KvState, KvStep, KvTable},
     tokenizer::BpeTokenizer,
 };
 use candle_core::{DType, Device, Tensor};
 #[cfg(feature = "flash-attn")]
 use candle_flash_attn;
 use candle_nn::{Module, VarBuilder};
-use std::{collections::HashMap, path::Path, sync::Mutex, time::Instant};
+use std::{path::Path, sync::Mutex, time::Instant};
 use tracing::{debug, info};
 
 // ── Model hyperparameters ─────────────────────────────────────────────────────
@@ -510,50 +511,42 @@ impl ShardBlock {
 struct Session {
     /// One `Option<(k_cache, v_cache)>` per block in the shard.
     kv: Vec<Option<(Tensor, Tensor)>>,
-    /// The position after the last step taken.
-    next_pos: usize,
-    last_access: Instant,
+    ledger: KvLedger,
+}
+
+impl KvSession for Session {
+    fn ledger(&self) -> &KvLedger {
+        &self.ledger
+    }
 }
 
 impl Session {
-    fn new(num_blocks: usize) -> Self {
+    fn new(num_blocks: usize, ledger: KvLedger) -> Self {
         Self {
             kv: vec![None; num_blocks],
-            next_pos: 0,
-            last_access: Instant::now(),
+            ledger,
         }
     }
 
-    fn advance(&mut self, seq_pos: usize, seq_len: usize) -> InferenceResult<()> {
-        advance_kv(&mut self.next_pos, seq_pos, seq_len)
+    /// Cut every block's cache back to `len` positions (the sequence is axis 2).
+    /// All-or-nothing: a failure leaves the session as it was.
+    fn truncate(&mut self, len: usize) -> InferenceResult<()> {
+        let kv = self
+            .kv
+            .iter()
+            .map(|c| match c {
+                Some((k, v)) if len > 0 => Ok(Some((k.narrow(2, 0, len)?, v.narrow(2, 0, len)?))),
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>, candle_core::Error>>()
+            .map_err(InferenceError::from)?;
+        self.kv = kv;
+        self.ledger.rewind(len as u32);
+        Ok(())
     }
 }
 
-/// In the refusal of a step the session's KV already holds. A client that
-/// sees it knows this server ran the step, e.g. a resend after a lost reply.
-pub const STEP_ALREADY_IN_KV: &str = "is already in this session's KV";
-
-/// Take a step of `seq_len` tokens at `seq_pos`, refusing one the cache
-/// already holds (its KV would be appended twice) and, once the session holds
-/// anything, one past its end (every later real step would then be refused).
-pub(crate) fn advance_kv(
-    next_pos: &mut usize,
-    seq_pos: usize,
-    seq_len: usize,
-) -> InferenceResult<()> {
-    if seq_pos < *next_pos {
-        return Err(InferenceError::InferenceFailed(format!(
-            "step at position {seq_pos} {STEP_ALREADY_IN_KV} (next is {next_pos})"
-        )));
-    }
-    if *next_pos > 0 && seq_pos > *next_pos {
-        return Err(InferenceError::InferenceFailed(format!(
-            "step at position {seq_pos} is past the end of this session's KV (next is {next_pos})"
-        )));
-    }
-    *next_pos = seq_pos + seq_len;
-    Ok(())
-}
+pub use crate::kv::STEP_ALREADY_IN_KV;
 
 // ── TransformerShard ──────────────────────────────────────────────────────────
 
@@ -572,7 +565,7 @@ pub struct TransformerShard {
     pub start_block: usize,
     pub end_block: usize,
     pub cfg: ShardConfig,
-    sessions: Mutex<HashMap<u64, Session>>,
+    sessions: Mutex<KvTable<Session>>,
 }
 
 impl TransformerShard {
@@ -734,7 +727,7 @@ impl TransformerShard {
             start_block,
             end_block,
             cfg,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(KvTable::default()),
         })
     }
 
@@ -750,27 +743,36 @@ impl TransformerShard {
 
     // ── Session management ────────────────────────────────────────────────────
 
+    fn new_session(&self, session_id: u64) -> Session {
+        Session::new(
+            self.blocks.len(),
+            KvLedger::new(session_id, self.start_block as u32, self.end_block as u32),
+        )
+    }
+
     /// Open a new inference session (empty KV-cache for each block in this shard).
     pub fn open_session(&self, session_id: u64) {
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.insert(session_id, Session::new(self.blocks.len()));
+        let s = self.new_session(session_id);
+        self.sessions.lock().unwrap().insert(session_id, s);
         debug!("Opened session {session_id}");
     }
 
     /// Drop a session and free its KV-cache tensors.
     pub fn close_session(&self, session_id: u64) {
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.remove(&session_id);
+        self.sessions.lock().unwrap().remove(session_id);
         debug!("Closed session {session_id}");
     }
 
-    /// Evict sessions that have been idle for more than 600 seconds.
+    /// Set the idle timeout and session cap.
+    pub fn set_kv_limits(&self, limits: KvLimits) {
+        self.sessions.lock().unwrap().set_limits(limits);
+    }
+
+    /// Evict sessions idle past the limit.
     /// Call this periodically (e.g., every 30 s) from a background task.
     pub fn gc_sessions(&self) {
         let mut sessions = self.sessions.lock().unwrap();
-        let before = sessions.len();
-        sessions.retain(|_, s| s.last_access.elapsed().as_secs() < 600);
-        let evicted = before - sessions.len();
+        let evicted = sessions.gc();
         if evicted > 0 {
             info!(
                 "GC evicted {evicted} stale sessions ({} remaining)",
@@ -787,17 +789,50 @@ impl TransformerShard {
         mut x: Tensor,
         seq_pos: usize,
         session_id: u64,
-    ) -> InferenceResult<Tensor> {
+        step: &KvStep,
+    ) -> InferenceResult<(Tensor, KvState)> {
         let run_start = Instant::now();
+        let seq_len = x.dim(1)?;
         let mut sessions = self.sessions.lock().unwrap();
+        let plan = plan_step(
+            sessions.get(session_id).map(|s| &s.ledger),
+            seq_pos as u32,
+            seq_len as u32,
+            step.expect.as_ref(),
+        )
+        .map_err(|r| InferenceError::InferenceFailed(r.to_string()))?;
+        match plan {
+            KvPlan::Create => sessions.insert(session_id, self.new_session(session_id)),
+            KvPlan::Rewind(len) => {
+                if let Some(s) = sessions.get_mut(session_id) {
+                    s.truncate(len as usize)?;
+                }
+            }
+            KvPlan::Continue => {}
+        }
+        let limits = sessions.limits();
         let session = sessions
-            .entry(session_id)
-            .or_insert_with(|| Session::new(self.blocks.len()));
-        session.last_access = Instant::now();
-        session.advance(seq_pos, x.dim(1)?)?;
+            .get_mut(session_id)
+            .ok_or_else(|| InferenceError::InferenceFailed("session vanished".into()))?;
+        session
+            .ledger
+            .fold(seq_pos as u32, seq_len as u32, &step.input);
+        let state = session.ledger.state(&limits);
 
+        let mut failed = None;
         for (local_idx, block) in self.blocks.iter().enumerate() {
-            x = block.forward(&x, seq_pos, &mut session.kv[local_idx], &self.rope)?;
+            match block.forward(&x, seq_pos, &mut session.kv[local_idx], &self.rope) {
+                Ok(y) => x = y,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        // A half-appended cache cannot be resumed.
+        if let Some(e) = failed {
+            sessions.remove(session_id);
+            return Err(e);
         }
 
         // Release the session map before logging: the per-forward debug line
@@ -827,7 +862,7 @@ impl TransformerShard {
             "forward"
         );
 
-        Ok(x)
+        Ok((x, state))
     }
 
     // ── Public forward entry points ───────────────────────────────────────────
@@ -844,7 +879,8 @@ impl TransformerShard {
         session_id: u64,
         token_ids: &[u32],
         seq_pos: usize,
-    ) -> InferenceResult<Tensor> {
+        step: &KvStep,
+    ) -> InferenceResult<(Tensor, KvState)> {
         let emb = self.embedding.as_ref().ok_or_else(|| {
             InferenceError::InferenceFailed(
                 "forward_first() called on a shard that does not hold the embedding \
@@ -861,7 +897,7 @@ impl TransformerShard {
         // Embed → [1, seq_len, hidden_dim]
         let hidden = emb.forward(&tok).map_err(InferenceError::from)?;
 
-        self.run_blocks(hidden, seq_pos, session_id)
+        self.run_blocks(hidden, seq_pos, session_id, step)
     }
 
     /// **Middle node**: receive hidden states, run blocks, return hidden states.
@@ -874,8 +910,9 @@ impl TransformerShard {
         session_id: u64,
         hidden: Tensor,
         seq_pos: usize,
-    ) -> InferenceResult<Tensor> {
-        self.run_blocks(hidden, seq_pos, session_id)
+        step: &KvStep,
+    ) -> InferenceResult<(Tensor, KvState)> {
+        self.run_blocks(hidden, seq_pos, session_id, step)
     }
 
     /// **Single-node** (first AND last): embed token IDs, run all blocks, return logits.
@@ -888,6 +925,19 @@ impl TransformerShard {
         token_ids: &[u32],
         seq_pos: usize,
     ) -> InferenceResult<Tensor> {
+        self.forward_full_kv(session_id, token_ids, seq_pos, &KvStep::default())
+            .map(|(logits, _)| logits)
+    }
+
+    /// [`Self::forward_full`] with the step's KV expectation, returning the
+    /// session's state after it.
+    pub fn forward_full_kv(
+        &self,
+        session_id: u64,
+        token_ids: &[u32],
+        seq_pos: usize,
+        step: &KvStep,
+    ) -> InferenceResult<(Tensor, KvState)> {
         let emb = self.embedding.as_ref().ok_or_else(|| {
             InferenceError::InferenceFailed(
                 "forward_full() called on a shard without embedding".to_string(),
@@ -912,7 +962,7 @@ impl TransformerShard {
         let t_embed = t_start.elapsed();
 
         let t_blocks = Instant::now();
-        let x = self.run_blocks(hidden, seq_pos, session_id)?;
+        let (x, state) = self.run_blocks(hidden, seq_pos, session_id, step)?;
         let t_blocks = t_blocks.elapsed();
 
         let t_head = Instant::now();
@@ -934,7 +984,7 @@ impl TransformerShard {
             );
         }
 
-        Ok(logits)
+        Ok((logits, state))
     }
 
     /// **Last node**: receive hidden states, run blocks, apply norm + LM head, return logits.
@@ -945,7 +995,8 @@ impl TransformerShard {
         session_id: u64,
         hidden: Tensor,
         seq_pos: usize,
-    ) -> InferenceResult<Tensor> {
+        step: &KvStep,
+    ) -> InferenceResult<(Tensor, KvState)> {
         let norm = self.norm.as_ref().ok_or_else(|| {
             InferenceError::InferenceFailed(
                 "forward_last() called on a shard that is not the last node".to_string(),
@@ -957,7 +1008,7 @@ impl TransformerShard {
             )
         })?;
 
-        let x = self.run_blocks(hidden, seq_pos, session_id)?; // [1, seq_len, h]
+        let (x, state) = self.run_blocks(hidden, seq_pos, session_id, step)?; // [1, seq_len, h]
         let seq_len = x.dim(1).map_err(InferenceError::from)?;
 
         // Keep only the last-token hidden state for efficient logit computation
@@ -965,7 +1016,7 @@ impl TransformerShard {
         let x_last = norm.forward(&x_last).map_err(InferenceError::from)?;
         let logits = lm_head.forward(&x_last).map_err(InferenceError::from)?; // [1, 1, vocab]
 
-        Ok(logits)
+        Ok((logits, state))
     }
 }
 
@@ -974,34 +1025,6 @@ impl TransformerShard {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_step_the_kv_already_holds_is_refused() {
-        let mut s = Session::new(1);
-        s.advance(0, 5).unwrap();
-        s.advance(5, 1).unwrap();
-        let replay = s.advance(5, 1).unwrap_err().to_string();
-        assert!(
-            replay.contains(STEP_ALREADY_IN_KV),
-            "a replayed decode step: {replay}"
-        );
-        assert!(s.advance(0, 7).is_err(), "a replayed prefill");
-        s.advance(6, 1).unwrap();
-        // A gap in a new session is not a double-apply: a server that lost
-        // the session keeps serving it, as it always has.
-        Session::new(1).advance(9, 1).unwrap();
-    }
-
-    /// A step past the end of a session that holds KV would push its next
-    /// position ahead, so every later real step would be refused.
-    #[test]
-    fn a_step_past_the_end_of_the_kv_is_refused() {
-        let mut s = Session::new(1);
-        s.advance(0, 5).unwrap();
-        assert!(s.advance(1_000_000, 1).is_err(), "far past the end");
-        assert!(s.advance(6, 1).is_err(), "one past the end");
-        s.advance(5, 1).unwrap();
-    }
 
     #[test]
     fn rope_cache_shape() {
@@ -1409,6 +1432,46 @@ mod tests {
             .to_scalar::<f32>()
             .unwrap();
         assert!(diff < 1e-4, "chunked prefill differs by {diff}");
+    }
+
+    /// A rewound session holds exactly the shorter cache, and the step
+    /// replayed on it gives what it gave the first time.
+    #[cfg(not(feature = "flash-attn"))]
+    #[test]
+    fn truncate_shortens_the_cache_and_resumes_exactly() {
+        let device = Device::Cpu;
+        let (cfg, block) = test_block(&device);
+        let rope = RopeCache::new(&cfg, &device).unwrap();
+        let x = Tensor::randn(0f32, 1.0, (1, 5, cfg.hidden_dim), &device).unwrap();
+        let (a, b) = (x.narrow(1, 0, 3).unwrap(), x.narrow(1, 3, 2).unwrap());
+
+        let mut s = Session::new(1, KvLedger::new(1, 0, 1));
+        block.forward(&a, 0, &mut s.kv[0], &rope).unwrap();
+        s.ledger.fold(0, 3, &[1; 32]);
+        let at3 = s.ledger.digest();
+        let first = block.forward(&b, 3, &mut s.kv[0], &rope).unwrap();
+        s.ledger.fold(3, 2, &[2; 32]);
+        assert_eq!(s.kv[0].as_ref().unwrap().0.dim(2).unwrap(), 5);
+
+        s.truncate(3).unwrap();
+        let (k, v) = s.kv[0].as_ref().unwrap();
+        assert_eq!((k.dim(2).unwrap(), v.dim(2).unwrap()), (3, 3));
+        assert_eq!((s.ledger.next_pos(), s.ledger.digest()), (3, at3));
+
+        let again = block.forward(&b, 3, &mut s.kv[0], &rope).unwrap();
+        let diff = (first - again)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(diff < 1e-6, "replay after rewind differs by {diff}");
+
+        s.truncate(0).unwrap();
+        assert!(s.kv[0].is_none());
+        assert_eq!(s.ledger.next_pos(), 0);
     }
 
     /// One block with hidden 40, 4 heads of 8 (not 10), 2 KV heads: q_dim 32,

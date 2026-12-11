@@ -194,7 +194,7 @@ pub async fn finish_hop<U: Unary + ?Sized>(
                 start_block: blocks.0,
                 end_block: blocks.1,
                 fwd_ms,
-                kv: None,
+                kv: resp.kv,
             });
             match (resp.response_type, route.first()) {
                 (ResponseType::Logits | ResponseType::TokenId, _) => ChainOutcome::Done {
@@ -516,6 +516,46 @@ mod tests {
             } => assert_eq!((response_type, d), (ResponseType::TokenId, data)),
             o => panic!("{o:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn every_hop_reports_its_session_state_in_the_trace() {
+        let kv = kwaai_inference::kv::KvState {
+            len: 12,
+            digest: [9; 32],
+            expires_in_s: 600,
+        };
+        let with_kv = |t| {
+            computed(t).map(|mut r| {
+                r.kv = Some(kv);
+                r
+            })
+        };
+        let fake = Fake::accepting();
+        let req = request(vec![hop(NEXT, 16, 32)]);
+        finish_hop(
+            &fake,
+            ME,
+            (8, 16),
+            req,
+            with_kv(ResponseType::HiddenStates),
+            1.0,
+        )
+        .await;
+        let onward: ChainRequest = rmp_serde::from_slice(&fake.calls()[0].2).unwrap();
+        assert_eq!(onward.trace.last().unwrap().kv, Some(kv));
+
+        let fake = Fake::accepting();
+        finish_hop(
+            &fake,
+            ME,
+            (8, 16),
+            request(vec![]),
+            with_kv(ResponseType::Logits),
+            1.0,
+        )
+        .await;
+        assert_eq!(result_sent(&fake).trace[0].kv, Some(kv));
     }
 
     /// The server moves `inner` out to compute; `sample` must survive in the

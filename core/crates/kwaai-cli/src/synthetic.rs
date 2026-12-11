@@ -6,11 +6,13 @@
 //! header every hop validates and extends, and the originator checks end to
 //! end. Built only with `--features synthetic`.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
+use kwaai_inference::kv::{
+    plan_step, KvLedger, KvLimits, KvPlan, KvRefusal, KvSession, KvState, KvStep, KvTable,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::block_rpc::{bytes_to_token_ids, InferenceRequest, PayloadType};
@@ -23,13 +25,11 @@ const MAGIC: [u8; 8] = *b"KWSYN1\0\0";
 const VERSION: u16 = 1;
 /// No `next_token` yet: the packet has not reached the last block.
 const NO_TOKEN: u32 = u32::MAX;
-/// Hop flag: this server had no session for a step past prefill — the
-/// synthetic twin of a lost KV cache.
+/// Hop flag: a step past prefill ran on an empty session. This server
+/// refuses such a step with `KV_MISS` instead, so never sets it.
 pub const FLAG_KV_RESET: u8 = 1;
 /// `prompt_len` of a session that began past prefill: nothing to check.
 const PROMPT_LEN_UNKNOWN: u32 = u32::MAX;
-/// Same idle eviction as the real shards.
-const SESSION_IDLE: Duration = Duration::from_secs(600);
 
 /// `shard.synthetic` in config.yaml: present means `shard serve` serves
 /// synthetic blocks of this model shape.
@@ -268,9 +268,15 @@ impl<'a> Reader<'a> {
 // ── Server ───────────────────────────────────────────────────────────────────
 
 struct Session {
-    next_pos: u32,
+    ledger: KvLedger,
+    /// Length of the session's seq_pos-0 chunk; kept across turns.
     prompt_len: u32,
-    last_used: Instant,
+}
+
+impl KvSession for Session {
+    fn ledger(&self) -> &KvLedger {
+        &self.ledger
+    }
 }
 
 /// One synthetic block range. Its "KV cache" is just the next position each
@@ -280,7 +286,7 @@ pub struct SyntheticShard {
     start_block: u32,
     end_block: u32,
     cfg: SyntheticConfig,
-    sessions: Mutex<HashMap<u64, Session>>,
+    sessions: Mutex<KvTable<Session>>,
 }
 
 impl SyntheticShard {
@@ -290,7 +296,7 @@ impl SyntheticShard {
             start_block,
             end_block,
             cfg,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(KvTable::default()),
         }
     }
 
@@ -304,13 +310,21 @@ impl SyntheticShard {
         self.end_block >= self.cfg.total_blocks
     }
 
-    pub fn gc_sessions(&self) {
-        let mut s = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        s.retain(|_, v| v.last_used.elapsed() < SESSION_IDLE);
+    fn table(&self) -> std::sync::MutexGuard<'_, KvTable<Session>> {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Run one step: returns `(shape, data, is_logits)` like a real forward.
-    pub fn forward(&self, req: &InferenceRequest) -> Result<(Vec<u32>, Vec<u8>, bool)> {
+    pub fn gc_sessions(&self) {
+        self.table().gc();
+    }
+
+    pub fn set_kv_limits(&self, limits: KvLimits) {
+        self.table().set_limits(limits);
+    }
+
+    /// Run one step: returns `(shape, data, is_logits, kv)` like a real forward.
+    pub fn forward(&self, req: &InferenceRequest) -> Result<(Vec<u32>, Vec<u8>, bool, KvState)> {
+        let step = KvStep::new(req.expect_kv, &req.data);
         let started = Instant::now();
         let mut packet = match req.payload_type {
             PayloadType::TokenIds => {
@@ -366,7 +380,7 @@ impl SyntheticShard {
             }
         };
 
-        let flags = self.advance_session(&mut packet)?;
+        let kv = self.advance_session(&mut packet, &step)?;
 
         let delay = self.cfg.delay_ms_per_block as u64 * (self.end_block - self.start_block) as u64;
         if delay > 0 {
@@ -377,7 +391,7 @@ impl SyntheticShard {
             start_block: self.start_block,
             end_block: self.end_block,
             fwd_us: started.elapsed().as_micros().min(u32::MAX as u128) as u32,
-            flags,
+            flags: 0,
         });
 
         if self.is_last() {
@@ -387,55 +401,68 @@ impl SyntheticShard {
                 self.cfg.vocab,
             ));
             let data = packet.encode(self.cfg.vocab as usize * 2)?;
-            Ok((vec![1, 1, self.cfg.vocab], data, true))
+            Ok((vec![1, 1, self.cfg.vocab], data, true, kv))
         } else {
             let total = packet.seq_len as usize * self.cfg.hidden_dim as usize * 2;
             let data = packet.encode(total)?;
-            Ok((vec![1, packet.seq_len, self.cfg.hidden_dim], data, false))
+            Ok((
+                vec![1, packet.seq_len, self.cfg.hidden_dim],
+                data,
+                false,
+                kv,
+            ))
         }
     }
 
     /// Check the step against this session's fake KV and move it on.
-    fn advance_session(&self, packet: &mut Packet) -> Result<u8> {
-        // Checked before the session is touched, so a refused step leaves no trace.
-        let next_pos = packet
-            .seq_pos
-            .checked_add(packet.seq_len)
-            .with_context(|| {
-                format!(
-                    "seq_pos {} + seq_len {} overflows u32",
-                    packet.seq_pos, packet.seq_len
-                )
+    fn advance_session(&self, packet: &mut Packet, step: &KvStep) -> Result<KvState> {
+        let sid = packet.session_id;
+        let mut sessions = self.table();
+        // A prefill restarting a known id replaces its session.
+        let held = sessions
+            .get(sid)
+            .map(|s| &s.ledger)
+            .filter(|_| packet.seq_pos != 0 || step.expect.is_some());
+        // Planned before the session is touched, so a refused step leaves no trace.
+        let plan =
+            plan_step(held, packet.seq_pos, packet.seq_len, step.expect.as_ref()).map_err(|r| {
+                match r {
+                    KvRefusal::AlreadyHeld { next, .. } | KvRefusal::PastEnd { next, .. } => {
+                        anyhow::anyhow!(
+                            "out-of-order step: session {sid} expected seq_pos {next}, got {}",
+                            packet.seq_pos
+                        )
+                    }
+                    r => anyhow::anyhow!(r),
+                }
             })?;
-        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let mut flags = 0;
-        let fresh = !sessions.contains_key(&packet.session_id);
-        let s = sessions.entry(packet.session_id).or_insert(Session {
-            next_pos: 0,
-            prompt_len: 0,
-            last_used: Instant::now(),
-        });
-        if packet.seq_pos == 0 {
-            // Prefill, or a fresh prefill restarting a known id.
-            s.prompt_len = packet.seq_len;
-        } else if fresh {
-            flags |= FLAG_KV_RESET;
-            s.prompt_len = PROMPT_LEN_UNKNOWN;
-        } else {
-            ensure!(
-                packet.seq_pos == s.next_pos,
-                "out-of-order step: session {} expected seq_pos {}, got {}",
-                packet.session_id,
-                s.next_pos,
-                packet.seq_pos
-            );
+        match plan {
+            KvPlan::Create => sessions.insert(
+                sid,
+                Session {
+                    ledger: KvLedger::new(sid, self.start_block, self.end_block),
+                    prompt_len: 0,
+                },
+            ),
+            KvPlan::Rewind(len) => {
+                if let Some(s) = sessions.get_mut(sid) {
+                    s.ledger.rewind(len);
+                }
+            }
+            KvPlan::Continue => {}
         }
-        s.next_pos = next_pos;
-        s.last_used = Instant::now();
+        let limits = sessions.limits();
+        let Some(s) = sessions.get_mut(sid) else {
+            bail!("session {sid} vanished");
+        };
+        if packet.seq_pos == 0 {
+            s.prompt_len = packet.seq_len;
+        }
+        s.ledger.fold(packet.seq_pos, packet.seq_len, &step.input);
         if self.is_first() {
             packet.prompt_len = s.prompt_len;
         }
-        Ok(flags)
+        Ok(s.ledger.state(&limits))
     }
 }
 
@@ -446,6 +473,7 @@ pub struct Expected<'a> {
     pub session_id: u64,
     pub seq_pos: u32,
     pub token_ids: &'a [u32],
+    /// The session's original seq_pos-0 chunk length, also on a resumed turn.
     pub prompt_len: u32,
     pub total_blocks: u32,
     /// The pinned path as `(peer_id, start, end)`: hop i must be entry i.
@@ -548,6 +576,7 @@ pub fn verify_final(shape: &[u32], data: &[u8], exp: &Expected<'_>) -> Result<Ve
 mod tests {
     use super::*;
     use crate::block_rpc::token_ids_to_bytes;
+    use kwaai_inference::kv::{KvExpect, KV_MISMATCH, KV_MISS};
 
     fn cfg() -> SyntheticConfig {
         SyntheticConfig {
@@ -577,6 +606,17 @@ mod tests {
         seq_pos: u32,
         ids: &[u32],
     ) -> Result<(Vec<u32>, Vec<u8>)> {
+        step_kv(path, session, seq_pos, ids, &[]).map(|(shape, data, _)| (shape, data))
+    }
+
+    /// [`step`] with hop i expecting `expect[i]`; returns every hop's state.
+    fn step_kv(
+        path: &[SyntheticShard],
+        session: u64,
+        seq_pos: u32,
+        ids: &[u32],
+        expect: &[KvState],
+    ) -> Result<(Vec<u32>, Vec<u8>, Vec<KvState>)> {
         let (shape, data) = token_ids_to_bytes(ids);
         let mut req = InferenceRequest {
             session_id: session,
@@ -587,9 +627,15 @@ mod tests {
             sample: None,
             expect_kv: None,
         };
+        let mut states = Vec::new();
         for (i, s) in path.iter().enumerate() {
-            let (shape, data, is_logits) = s.forward(&req)?;
+            req.expect_kv = expect.get(i).map(|k| KvExpect {
+                len: k.len,
+                digest: k.digest,
+            });
+            let (shape, data, is_logits, kv) = s.forward(&req)?;
             assert_eq!(is_logits, i == path.len() - 1);
+            states.push(kv);
             req = InferenceRequest {
                 session_id: session,
                 seq_pos,
@@ -600,7 +646,7 @@ mod tests {
                 expect_kv: None,
             };
         }
-        Ok((req.shape, req.data))
+        Ok((req.shape, req.data, states))
     }
 
     fn expect<'a>(seq_pos: u32, ids: &'a [u32], path: &'a [(Vec<u8>, u32, u32)]) -> Expected<'a> {
@@ -690,19 +736,98 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_server_mid_session_flags_a_kv_reset() {
-        let pinned = pinned();
-        let prompt = [1, 2, 3, 4, 5];
-        step(&path(), 7, 0, &prompt).unwrap();
+    fn a_fresh_server_mid_session_is_a_kv_miss() {
+        step(&path(), 7, 0, &[1, 2, 3, 4, 5]).unwrap();
         // A rebuilt path: same ranges, servers that never saw the prefill.
         let rebuilt = path();
-        let (shape, data) = step(&rebuilt, 7, 5, &[9]).unwrap();
-        let v = verify_final(&shape, &data, &expect(5, &[9], &pinned)).unwrap();
-        assert_eq!(v.kv_resets, 3);
-        // The next step on that path is in order and carries no stale prompt_len.
-        let (shape, data) = step(&rebuilt, 7, 6, &[4]).unwrap();
-        let v = verify_final(&shape, &data, &expect(6, &[4], &pinned)).unwrap();
-        assert_eq!(v.kv_resets, 0);
+        let err = step(&rebuilt, 7, 5, &[9]).unwrap_err();
+        assert!(format!("{err:#}").contains(KV_MISS), "{err:#}");
+        // Nothing was created: the retry's fresh prefill is what starts it.
+        assert!(rebuilt[0].table().get(7).is_none());
+    }
+
+    /// Turn 1: prefill and two decode steps. Returns each hop's state after
+    /// the prefill and after the turn.
+    fn turn_one(
+        path: &[SyntheticShard],
+        pinned: &[(Vec<u8>, u32, u32)],
+    ) -> (Vec<KvState>, Vec<KvState>) {
+        let prompt = [10, 11, 12, 13, 14];
+        let (shape, data, prefilled) = step_kv(path, 7, 0, &prompt, &[]).unwrap();
+        let mut tok = verify_final(&shape, &data, &expect(0, &prompt, pinned))
+            .unwrap()
+            .next_token;
+        let mut last = prefilled.clone();
+        for pos in 5..7 {
+            let (shape, data, s) = step_kv(path, 7, pos, &[tok], &[]).unwrap();
+            tok = verify_final(&shape, &data, &expect(pos, &[tok], pinned))
+                .unwrap()
+                .next_token;
+            last = s;
+        }
+        assert!(last.iter().all(|s| s.len == 7 && s.expires_in_s == 600));
+        (prefilled, last)
+    }
+
+    #[test]
+    fn a_resumed_turn_sends_only_new_tokens_and_still_verifies() {
+        let (path, pinned) = (path(), pinned());
+        let (_, held) = turn_one(&path, &pinned);
+        let new = [20, 21, 22];
+        let (shape, data, after) = step_kv(&path, 7, 7, &new, &held).unwrap();
+        // prompt_len is still turn 1's, though only three tokens travelled.
+        verify_final(&shape, &data, &expect(7, &new, &pinned)).unwrap();
+        assert!(after.iter().all(|s| s.len == 10));
+    }
+
+    #[test]
+    fn a_turn_can_rewind_to_an_earlier_checkpoint() {
+        let (shards, pinned) = (path(), pinned());
+        let (prefilled, _) = turn_one(&shards, &pinned);
+        let new = [30, 31];
+        let (shape, data, after) = step_kv(&shards, 7, 5, &new, &prefilled).unwrap();
+        verify_final(&shape, &data, &expect(5, &new, &pinned)).unwrap();
+        assert!(after.iter().all(|s| s.len == 7));
+        // The first hop's input is token ids alone, so its digest matches a
+        // session that never took the dropped steps.
+        let fresh = path();
+        step(&fresh, 7, 0, &[10, 11, 12, 13, 14]).unwrap();
+        let (_, _, direct) = step_kv(&fresh, 7, 5, &new, &[]).unwrap();
+        assert_eq!(after[0].digest, direct[0].digest);
+    }
+
+    #[test]
+    fn a_refused_expectation_leaves_the_session_as_it_was() {
+        let (path, pinned) = (path(), pinned());
+        let (_, held) = turn_one(&path, &pinned);
+        let mut wrong = held.clone();
+        wrong[0].digest[0] ^= 1;
+        let err = step_kv(&path, 7, 7, &[1], &wrong).unwrap_err();
+        assert!(format!("{err:#}").contains(KV_MISMATCH), "{err:#}");
+        // No checkpoint inside the prefill chunk.
+        let mut inside = held.clone();
+        inside[0].len = 3;
+        let err = step_kv(&path, 7, 3, &[1], &inside).unwrap_err();
+        assert!(format!("{err:#}").contains(KV_MISMATCH), "{err:#}");
+        // The true state still resumes.
+        let (shape, data, _) = step_kv(&path, 7, 7, &[1], &held).unwrap();
+        verify_final(&shape, &data, &expect(7, &[1], &pinned)).unwrap();
+    }
+
+    #[test]
+    fn the_session_cap_evicts_the_least_recently_used() {
+        let shard = SyntheticShard::new(vec![0; 4], 0, 12, cfg());
+        shard.set_kv_limits(KvLimits {
+            idle_secs: 600,
+            max_sessions: 2,
+        });
+        for sid in 1..=3 {
+            step(std::slice::from_ref(&shard), sid, 0, &[1]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let err = step(std::slice::from_ref(&shard), 1, 1, &[2]).unwrap_err();
+        assert!(format!("{err:#}").contains(KV_MISS), "{err:#}");
+        step(std::slice::from_ref(&shard), 3, 1, &[2]).unwrap();
     }
 
     #[test]
@@ -718,7 +843,7 @@ mod tests {
             sample: None,
             expect_kv: None,
         };
-        let (_, data, _) = path[0].forward(&req).unwrap();
+        let (_, data, _, _) = path[0].forward(&req).unwrap();
         let mut p = Packet::decode(&data).unwrap();
         p.seq_len = 1 << 30;
         let lie = InferenceRequest {
@@ -747,7 +872,7 @@ mod tests {
             sample: None,
             expect_kv: None,
         };
-        let (shape, data, _) = path[0].forward(&req).unwrap();
+        let (shape, data, _, _) = path[0].forward(&req).unwrap();
         let skip = InferenceRequest {
             session_id: 7,
             seq_pos: 0,
