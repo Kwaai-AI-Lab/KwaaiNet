@@ -105,7 +105,6 @@ impl std::error::Error for ChainPositionError {}
 #[derive(Debug)]
 pub struct KvRefused {
     pub block: usize,
-    pub code: &'static str,
     pub(crate) message: String,
 }
 

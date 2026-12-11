@@ -9,8 +9,8 @@ use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 
 use super::hop::{
-    classify_hop_failure, hidden_states_request, hop_candidates, kv_refusal, ChainPositionError,
-    KvRefused, HOP_TIMEOUT_MARKER,
+    classify_hop_failure, hidden_states_request, hop_candidates, ChainPositionError, KvRefused,
+    HOP_TIMEOUT_MARKER,
 };
 use super::StepKv;
 use crate::block_rpc::{call_block_forward, InferenceRequest};
@@ -214,7 +214,6 @@ pub(super) async fn forward_from(
                         HopFailureKind::KvStale => {
                             return Err(KvRefused {
                                 block: pos,
-                                code: kv_refusal(&err_str).unwrap_or("KV_MISS"),
                                 message: format!(
                                     "{} at block {pos}: {err_str}",
                                     candidate.public_name

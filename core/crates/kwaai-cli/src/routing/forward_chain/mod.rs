@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use self::serve::send_chain;
 use self::wire::*;
-use super::hop::{hidden_states_request, ChainPositionError};
+use super::hop::{hidden_states_request, kv_refusal, ChainPositionError, KvRefused};
 use super::star::forward_from;
 use super::StepKv;
 use crate::block_rpc::{InferenceRequest, InferenceResponse, ResponseType};
@@ -277,8 +277,7 @@ impl ChainOriginator {
         }
     }
 
-    /// A hop that may have touched its KV: blacklist it and let the caller
-    /// rebuild the path, exactly as a failed star hop does.
+    /// A hop that may have touched its KV: see [`hop_error`].
     fn hop_failed(
         &mut self,
         chain: &[BlockServerEntry],
@@ -287,17 +286,43 @@ impl ChainOriginator {
         block: u32,
         msg: &str,
     ) -> anyhow::Error {
-        let name = name_of(chain, peer);
-        self.fall_back(format!("hop {name} at block {block} failed: {msg}"));
-        if let Ok(id) = PeerId::from_bytes(peer) {
-            failed_peers.insert(id);
+        let (e, why) = hop_error(chain, failed_peers, peer, block, msg);
+        if let Some(why) = why {
+            self.fall_back(why);
         }
-        ChainPositionError {
-            block: block as usize,
-            message: format!("forward chain: hop {name} at block {block} failed: {msg}"),
-        }
-        .into()
+        e
     }
+}
+
+/// A failed hop's error, and why the run leaves the chain. A hop refusing for
+/// its session state is [`KvRefused`], as in star; any other is blacklisted.
+fn hop_error(
+    chain: &[BlockServerEntry],
+    failed_peers: &mut HashSet<PeerId>,
+    peer: &[u8],
+    block: u32,
+    msg: &str,
+) -> (anyhow::Error, Option<String>) {
+    let name = name_of(chain, peer);
+    if kv_refusal(msg).is_some() {
+        let message = format!("{name} at block {block}: {msg}");
+        let e = KvRefused {
+            block: block as usize,
+            message,
+        };
+        return (e.into(), None);
+    }
+    if let Ok(id) = PeerId::from_bytes(peer) {
+        failed_peers.insert(id);
+    }
+    let e = ChainPositionError {
+        block: block as usize,
+        message: format!("forward chain: hop {name} at block {block} failed: {msg}"),
+    };
+    (
+        e.into(),
+        Some(format!("hop {name} at block {block} failed: {msg}")),
+    )
 }
 
 /// Where star resumes after a `Partial` that blames `next`: the reporter is
@@ -446,6 +471,21 @@ fn emit_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain hop refusing for its session is a cache fallback, not a blacklist.
+    #[test]
+    fn a_kv_refusing_chain_hop_is_not_blacklisted() {
+        let peer = PeerId::random();
+        let mut failed = HashSet::new();
+        let msg = format!("compute: {}", kwaai_inference::kv::KV_MISS);
+        let (e, why) = hop_error(&[], &mut failed, &peer.to_bytes(), 16, &msg);
+        assert!(failed.is_empty() && why.is_none());
+        assert_eq!(e.downcast_ref::<KvRefused>().map(|k| k.block), Some(16));
+
+        let (e, why) = hop_error(&[], &mut failed, &peer.to_bytes(), 16, "boom");
+        assert!(failed.contains(&peer) && why.is_some());
+        assert!(e.downcast_ref::<ChainPositionError>().is_some());
+    }
 
     /// Every traced hop's state reaches the originator's bookkeeping.
     #[test]
