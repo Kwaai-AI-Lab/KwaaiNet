@@ -177,6 +177,10 @@ pub struct InferenceRequest {
     /// request is named msgpack, and an unknown key is skipped on deserialise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<SamplingParams>,
+    /// The state the client expects this session to hold; set only on the
+    /// first step of a resumed turn. Absent, the bytes match older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_kv: Option<kwaai_inference::kv::KvExpect>,
 }
 
 /// Sent by a block server back to the coordinator.
@@ -190,6 +194,9 @@ pub struct InferenceResponse {
     pub data: Vec<u8>,
     /// Set when the server encountered an error.
     pub error: Option<String>,
+    /// The session's state after this step; older servers never send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv: Option<kwaai_inference::kv::KvState>,
 }
 
 // ── Tensor ↔ bytes helpers ────────────────────────────────────────────────────
@@ -461,6 +468,7 @@ pub fn make_block_rpc_handler(
                         shape: vec![],
                         data: vec![],
                         error: Some("node warming up — model loading in background".to_string()),
+                        kv: None,
                     };
                     rmp_serde::to_vec_named(&resp).map_err(|e| {
                         kwaai_p2p_daemon::error::Error::Protocol(format!(
@@ -482,6 +490,7 @@ pub fn make_block_rpc_handler(
                             shape: vec![],
                             data: vec![],
                             error: Some(e.to_string()),
+                            kv: None,
                         };
                         rmp_serde::to_vec_named(&resp).map_err(|e| {
                             kwaai_p2p_daemon::error::Error::Protocol(format!(
@@ -618,6 +627,7 @@ pub async fn run_inference_request(
         shape,
         data,
         error: None,
+        kv: None,
     })
 }
 
@@ -687,6 +697,7 @@ mod tests {
             shape: vec![1, 1, 4096],
             data: vec![0u8; 8192],
             sample: None,
+            expect_kv: None,
         };
         let bytes = rmp_serde::to_vec_named(&req).unwrap();
         let decoded: InferenceRequest = rmp_serde::from_slice(&bytes).unwrap();
@@ -704,6 +715,7 @@ mod tests {
             shape: vec![1, 32000],
             data: vec![0u8; 64000],
             error: None,
+            kv: None,
         };
         let bytes = rmp_serde::to_vec_named(&resp).unwrap();
         let decoded: InferenceResponse = rmp_serde::from_slice(&bytes).unwrap();
@@ -722,6 +734,7 @@ mod tests {
             shape: vec![],
             data: vec![],
             error: Some("session expired".to_string()),
+            kv: None,
         };
         let bytes = rmp_serde::to_vec_named(&resp).unwrap();
         let decoded: InferenceResponse = rmp_serde::from_slice(&bytes).unwrap();
@@ -846,6 +859,7 @@ mod tests {
             shape: vec![1, 1, 2],
             data: vec![0u8; 4],
             sample: Some(GREEDY),
+            expect_kv: None,
         };
         let bytes = rmp_serde::to_vec_named(&req).unwrap();
         let old: RequestBeforeSample = rmp_serde::from_slice(&bytes).unwrap();
@@ -862,6 +876,7 @@ mod tests {
             shape: vec![1],
             data: vec![1, 0, 0, 0],
             sample: None,
+            expect_kv: None,
         };
         let old = RequestBeforeSample {
             session_id: 7,
@@ -891,6 +906,7 @@ mod tests {
             shape: vec![1],
             data: vec![0; 4],
             sample: Some(p),
+            expect_kv: None,
         };
         let back: InferenceRequest =
             rmp_serde::from_slice(&rmp_serde::to_vec_named(&req).unwrap()).unwrap();
@@ -930,6 +946,7 @@ mod tests {
             shape,
             data,
             error: None,
+            kv: None,
         }
     }
 
@@ -982,6 +999,7 @@ mod tests {
             shape,
             data,
             sample: Some(GREEDY),
+            expect_kv: None,
         };
         let raw = rmp_serde::to_vec_named(&req).unwrap();
         let shard = Arc::new(LoadedShard::Synthetic(whole));

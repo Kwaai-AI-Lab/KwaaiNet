@@ -32,6 +32,9 @@ pub struct HopTrace {
     pub start_block: u32,
     pub end_block: u32,
     pub fwd_ms: f32,
+    /// This server's session state after the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv: Option<kwaai_inference::kv::KvState>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -145,6 +148,7 @@ mod tests {
                 shape: vec![1, 1, 4],
                 data: vec![1, 2, 3, 4, 5, 6, 7, 8],
                 sample: None,
+                expect_kv: None,
             },
             start_block: 0,
             route: vec![RouteHop {

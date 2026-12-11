@@ -105,6 +105,7 @@ pub(crate) fn hidden_states_request(
         shape,
         data,
         sample,
+        expect_kv: None,
     }
 }
 

@@ -1732,6 +1732,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
             // Sent on every chunk, including prefill chunks whose token is
             // discarded: a 4-byte reply beats [1, n, vocab] logits.
             sample: Some(sampling),
+            expect_kv: None,
         };
 
         // Forward through the pinned path.
@@ -2762,6 +2763,7 @@ async fn run_streaming_inner(
             // Sent on every chunk, including prefill chunks whose token is
             // discarded: a 4-byte reply beats [1, n, vocab] logits.
             sample: Some(sampling),
+            expect_kv: None,
         };
 
         let logits_bytes = match router
@@ -4247,6 +4249,7 @@ async fn run_via_local_bypass(
             data,
             // Local bypass: the logits never cross the network, so sample here.
             sample: None,
+            expect_kv: None,
         };
 
         let response = local_inference_call(port, &request).await?;
@@ -4427,6 +4430,7 @@ async fn start_local_inference_server(
                             error: Some(
                                 "node warming up — model loading in background".to_string(),
                             ),
+                            kv: None,
                         };
                         rmp_serde::to_vec_named(&err_resp).unwrap_or_default()
                     }
@@ -4442,6 +4446,7 @@ async fn start_local_inference_server(
                                     shape: vec![],
                                     data: vec![],
                                     error: Some(e.to_string()),
+                                    kv: None,
                                 };
                                 rmp_serde::to_vec_named(&err_resp).unwrap_or_default()
                             }

@@ -194,6 +194,7 @@ pub async fn finish_hop<U: Unary + ?Sized>(
                 start_block: blocks.0,
                 end_block: blocks.1,
                 fwd_ms,
+                kv: None,
             });
             match (resp.response_type, route.first()) {
                 (ResponseType::Logits | ResponseType::TokenId, _) => ChainOutcome::Done {
@@ -348,6 +349,7 @@ fn take_inner(mut req: ChainRequest) -> (InferenceRequest, ChainRequest) {
         shape: Vec::new(),
         data: Vec::new(),
         sample: req.inner.sample,
+        expect_kv: None,
     };
     let inner = std::mem::replace(&mut req.inner, husk);
     (inner, req)
@@ -430,6 +432,7 @@ mod tests {
                 shape: vec![1, 1, 2],
                 data: vec![0; 4],
                 sample: None,
+                expect_kv: None,
             },
             start_block: 8,
             route,
@@ -448,6 +451,7 @@ mod tests {
             shape: vec![1, 1, 2],
             data: vec![5; 4],
             error: None,
+            kv: None,
         })
     }
 
@@ -501,6 +505,7 @@ mod tests {
             shape,
             data: data.clone(),
             error: None,
+            kv: None,
         });
         finish_hop(&fake, ME, (8, 16), request(vec![]), sampled, 2.5).await;
         match result_sent(&fake).outcome {
@@ -753,6 +758,7 @@ mod tests {
             start_block: 0,
             end_block: 8,
             fwd_ms: 1.0,
+            kv: None,
         });
         assert!(check_route((8, 16), false, ME, stranger, &later).is_ok());
         assert!(check_route((8, 16), false, ME, &origin(), &later)

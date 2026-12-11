@@ -155,6 +155,7 @@ mod tests {
             shape,
             data,
             sample: None,
+            expect_kv: None,
         }
     }
 

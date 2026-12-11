@@ -585,6 +585,7 @@ mod tests {
             shape,
             data,
             sample: None,
+            expect_kv: None,
         };
         for (i, s) in path.iter().enumerate() {
             let (shape, data, is_logits) = s.forward(&req)?;
@@ -596,6 +597,7 @@ mod tests {
                 shape,
                 data,
                 sample: None,
+                expect_kv: None,
             };
         }
         Ok((req.shape, req.data))
@@ -714,6 +716,7 @@ mod tests {
             shape,
             data,
             sample: None,
+            expect_kv: None,
         };
         let (_, data, _) = path[0].forward(&req).unwrap();
         let mut p = Packet::decode(&data).unwrap();
@@ -725,6 +728,7 @@ mod tests {
             shape: vec![1, p.seq_len, cfg().hidden_dim],
             data: p.encode(data.len()).unwrap(),
             sample: None,
+            expect_kv: None,
         };
         let err = path[1].forward(&lie).unwrap_err();
         assert!(format!("{err:#}").contains("payload"), "{err:#}");
@@ -741,6 +745,7 @@ mod tests {
             shape,
             data,
             sample: None,
+            expect_kv: None,
         };
         let (shape, data, _) = path[0].forward(&req).unwrap();
         let skip = InferenceRequest {
@@ -750,6 +755,7 @@ mod tests {
             shape,
             data,
             sample: None,
+            expect_kv: None,
         };
         let err = path[2].forward(&skip).unwrap_err();
         assert!(format!("{err:#}").contains("hop gap"), "{err:#}");
@@ -793,6 +799,7 @@ mod tests {
             shape,
             data,
             sample: None,
+            expect_kv: None,
         };
         let err = path()[0].forward(&req).unwrap_err();
         assert!(format!("{err:#}").contains("overflow"), "{err:#}");

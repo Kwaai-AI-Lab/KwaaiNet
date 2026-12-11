@@ -329,6 +329,7 @@ fn done_reply(
         shape,
         data,
         error: None,
+        kv: None,
     }
 }
 
@@ -541,6 +542,7 @@ mod tests {
                 shape: vec![1, 1, 2],
                 data: vec![0; 4],
                 sample: Some(GREEDY),
+                expect_kv: None,
             },
             start_block: 16,
             route: vec![],
@@ -575,6 +577,7 @@ mod tests {
             shape,
             data,
             error: None,
+            kv: None,
         })
         .await;
         assert_eq!(resp.response_type, ResponseType::TokenId);
@@ -595,6 +598,7 @@ mod tests {
             shape,
             data,
             error: None,
+            kv: None,
         })
         .await;
         assert_eq!(resp.response_type, ResponseType::Logits);

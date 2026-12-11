@@ -286,6 +286,7 @@ async fn run_inference(
             // Sent on every chunk, including prefill chunks whose token is
             // discarded: a 4-byte reply beats [1, n, vocab] logits.
             sample: Some(sampling),
+            expect_kv: None,
         };
 
         let logits_bytes = match router
