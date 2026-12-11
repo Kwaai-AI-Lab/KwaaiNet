@@ -118,6 +118,7 @@ mod tests {
             temperature: 0.7,
             top_k: 40,
             top_p: 0.9,
+            keep: None,
         };
         let r = hidden_states_request(7, 3, vec![1, 1, 2], vec![0; 4], Some(p));
         assert_eq!((r.session_id, r.seq_pos), (7, 3));

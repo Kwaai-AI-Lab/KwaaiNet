@@ -918,12 +918,15 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
             ShardServeExit::Rebalance
         }
         _ = client.persistent_closed() => {
+            crate::served_tokens::flush();
             let _ = std::fs::remove_file(local_server_port_file());
             let _ = std::fs::remove_file(crate::daemon::ShardManager::ready_file());
             return Err(handlers_lost());
         }
     };
 
+    // Write out tokens counted since the last periodic flush.
+    crate::served_tokens::flush();
     let _ = std::fs::remove_file(local_server_port_file());
     let _ = std::fs::remove_file(crate::daemon::ShardManager::ready_file());
     println!();
@@ -1650,6 +1653,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
         temperature: args.temperature,
         top_k: args.top_k as u32,
         top_p: args.top_p,
+        keep: None,
     };
 
     println!("  Input tokens: {}", token_ids.len());
@@ -1730,8 +1734,9 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
             shape,
             data,
             // Sent on every chunk, including prefill chunks whose token is
-            // discarded: a 4-byte reply beats [1, n, vocab] logits.
-            sample: Some(sampling),
+            // discarded: a 4-byte reply beats [1, n, vocab] logits. `keep`
+            // tells the last node which tokens are real, for served-token counts.
+            sample: Some(sampling.keeping(cur.step_keeps_token())),
         };
 
         // Forward through the pinned path.
@@ -2561,6 +2566,7 @@ async fn run_streaming_inner(
         temperature: 1.0,
         top_k: 0,
         top_p: 1.0,
+        keep: None,
     };
 
     // p2pd connection — separate client from `run_node`'s; concurrent
@@ -2760,8 +2766,9 @@ async fn run_streaming_inner(
             shape,
             data,
             // Sent on every chunk, including prefill chunks whose token is
-            // discarded: a 4-byte reply beats [1, n, vocab] logits.
-            sample: Some(sampling),
+            // discarded: a 4-byte reply beats [1, n, vocab] logits. `keep`
+            // tells the last node which tokens are real, for served-token counts.
+            sample: Some(sampling.keeping(cur.step_keeps_token())),
         };
 
         let logits_bytes = match router
@@ -3035,9 +3042,47 @@ pub async fn cmd_shard_chain(args: ShardChainArgs) -> Result<()> {
     } else {
         print_success("Full model coverage — distributed inference ready");
     }
+
+    if args.records {
+        print_records(&chain);
+    }
     print_separator();
 
     Ok(())
+}
+
+/// `shard chain --records`: every field each server announced, as read from
+/// the DHT. Self-reported, like everything in a record: the DHT validates none.
+fn print_records(chain: &[BlockServerEntry]) {
+    println!();
+    println!("  Announced records (self-reported; the DHT validates none)");
+    for entry in chain {
+        println!();
+        println!(
+            "  {}  blocks {}–{}",
+            entry.peer_id.to_base58(),
+            entry.start_block,
+            entry.end_block
+        );
+        let Some(lines) = crate::announce::render_server_info(&entry.record) else {
+            println!("    (no record: this entry was not read from the DHT)");
+            continue;
+        };
+        let served = decode_server_info_ext(&entry.record).map_or(0, |f| f.tokens_served);
+        println!(
+            "    {:<18} {}",
+            "tokens served",
+            if served > 0 {
+                served.to_string()
+            } else {
+                "none announced".to_string()
+            }
+        );
+        for (key, value) in lines {
+            println!("    {key:<18} {value}");
+        }
+    }
+    println!();
 }
 
 // ── Chain discovery ───────────────────────────────────────────────────────────
@@ -3069,6 +3114,10 @@ pub struct BlockServerEntry {
     /// binary that predates the field, and for one whose record failed
     /// verification.
     pub dial_addrs: Vec<libp2p::Multiaddr>,
+    /// The announcement exactly as read from the DHT (`DHTServerInfo`
+    /// msgpack), for `shard chain --records`. Empty where an entry was not
+    /// read from the DHT (a persisted circuit, tests).
+    pub record: Vec<u8>,
 }
 
 /// The peers a DHT read should query, given the configured list.
@@ -3530,6 +3579,7 @@ fn decode_server_info_regular(bytes: &[u8]) -> Option<(String, BlockServerEntry)
             trust_score: None,
             lease_v1: info.lease_v1,
             dial_addrs: info.dial_addrs,
+            record: bytes.to_vec(),
         },
     ))
 }
@@ -3622,6 +3672,7 @@ fn decode_server_info_dictionary(bytes: &[u8], out: &mut HashMap<String, Discove
                 trust_score: None,
                 lease_v1: info.lease_v1,
                 dial_addrs: info.dial_addrs,
+                record: value_bytes.to_vec(),
             };
             merge_record(out, peer_id_b58.clone(), expiry, entry);
         }
@@ -3876,6 +3927,7 @@ impl SerializableEntry {
                 .iter()
                 .filter_map(|a| a.parse().ok())
                 .collect(),
+            record: Vec::new(),
         })
     }
 }
@@ -4690,6 +4742,12 @@ impl PrefillCursor {
         self.pending[..self.pending.len().min(self.chunk)].to_vec()
     }
 
+    /// Whether the token sampled after the next step is kept: true for a decode
+    /// step and for the last chunk of a prefill, false for an earlier chunk.
+    pub(crate) fn step_keeps_token(&self) -> bool {
+        self.pending.len() <= self.chunk
+    }
+
     /// Whether the next step is part of a (re-)prefill rather than a decode step.
     pub(crate) fn prefilling(&self) -> bool {
         !self.decoding
@@ -4962,6 +5020,7 @@ mod tests {
             trust_score: None,
             lease_v1: false,
             dial_addrs: Vec::new(),
+            record: Vec::new(),
         }
     }
 
@@ -5041,6 +5100,44 @@ mod tests {
         assert_eq!((cur.step(), cur.seq_pos), (vec![7], 2000));
         assert!(cur.advance(1));
         assert_eq!(cur.seq_pos, 2001);
+    }
+
+    /// Only the steps whose sampled token is used are marked kept: the last
+    /// prefill chunk and every decode step. That is what the last node counts
+    /// as served, so a chunked prefill counts one token, not one per chunk.
+    #[test]
+    fn only_the_last_prefill_chunk_and_decode_steps_keep_their_token() {
+        let mut cur = PrefillCursor::new((0..700).collect(), 42, 256);
+        let mut kept = Vec::new();
+        loop {
+            kept.push(cur.step_keeps_token());
+            if cur.advance(cur.step().len()) {
+                break;
+            }
+        }
+        assert_eq!(
+            kept,
+            vec![false, false, true],
+            "700 tokens in chunks of 256"
+        );
+        cur.push(7);
+        assert!(cur.step_keeps_token(), "a decode step");
+        assert!(cur.advance(1));
+
+        // A restart re-prefills prompt + generated; again only its last chunk counts.
+        cur.restart(&[7]).unwrap();
+        let mut kept = Vec::new();
+        loop {
+            kept.push(cur.step_keeps_token());
+            if cur.advance(cur.step().len()) {
+                break;
+            }
+        }
+        assert_eq!(kept, vec![false, false, true]);
+
+        // A prompt that fits one chunk keeps its single step's token.
+        let short = PrefillCursor::new(vec![1, 2, 3], 42, 256);
+        assert!(short.step_keeps_token());
     }
 
     /// A failure mid-prefill starts the prompt over from position 0 in a new
@@ -5343,6 +5440,7 @@ mod tests {
             trust_score: None,
             lease_v1: false,
             dial_addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+            record: Vec::new(),
         }
     }
 
@@ -5684,6 +5782,7 @@ mod tests {
             trust_score: None,
             lease_v1: false,
             dial_addrs: Vec::new(),
+            record: Vec::new(),
         };
 
         // Fully covered by two adjacent ranges.

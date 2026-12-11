@@ -157,6 +157,24 @@ pub struct SamplingParams {
     pub temperature: f32,
     pub top_k: u32,
     pub top_p: f32,
+    /// Set by the requester: `Some(true)` on a step whose sampled token it keeps
+    /// (every decode step, and the last chunk of a prefill), `Some(false)` on a
+    /// prefill chunk whose token it discards. The last node counts only kept
+    /// tokens as served ([`crate::served_tokens`]); it samples either way.
+    /// Absent from older requesters, whose tokens are then not counted, and
+    /// skipped by older servers: the request is named msgpack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
+}
+
+impl SamplingParams {
+    /// These parameters, marked with whether the requester keeps this step's token.
+    pub fn keeping(self, keep: bool) -> Self {
+        Self {
+            keep: Some(keep),
+            ..self
+        }
+    }
 }
 
 /// Sent by the coordinator to a block server.
@@ -523,6 +541,11 @@ pub async fn run_inference_request(
     let is_first = shard.is_first();
     let is_last = shard.is_last();
     let (start_blk, end_blk) = shard.blocks();
+    #[cfg(feature = "synthetic")]
+    let synthetic = matches!(&*shard, LoadedShard::Synthetic(_));
+    #[cfg(not(feature = "synthetic"))]
+    let synthetic = false;
+    let kept = req.sample.and_then(|s| s.keep) == Some(true);
 
     debug!(
         session = session_id,
@@ -612,6 +635,10 @@ pub async fn run_inference_request(
         .await
         .map_err(|e| anyhow::anyhow!("forward pass panicked: {e}"))??;
 
+    if generates_a_token(response_type, synthetic, kept) {
+        crate::served_tokens::record(1);
+    }
+
     Ok(InferenceResponse {
         session_id,
         response_type,
@@ -619,6 +646,21 @@ pub async fn run_inference_request(
         data,
         error: None,
     })
+}
+
+/// Whether a reply generates one token for the requester: a sampled token
+/// (`TokenId`) from the node at the model's head, on a step the requester said
+/// it keeps. Only the last-block node samples. A middle hop replies with hidden
+/// states. A `Logits` reply never counts: the last node returns raw logits only
+/// when the request carries no sampling parameters, and `keep` lives inside
+/// those, so such a request cannot say it keeps the token. A prefill is sent in
+/// chunks, each sampled and all but the last discarded, so without `kept` every
+/// chunk would count. Each kept step normally reaches one last node once, so
+/// summing across the network counts each token once (a retried step is the
+/// exception; see [`crate::served_tokens`]). A synthetic shard's final payload
+/// is a test packet, not a token.
+fn generates_a_token(response_type: ResponseType, synthetic: bool, kept: bool) -> bool {
+    kept && !synthetic && response_type == ResponseType::TokenId
 }
 
 /// Turn a forward pass's output into the reply payload. Hidden states pass
@@ -648,6 +690,53 @@ fn finish_reply(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_kept_reply_from_the_head_counts_as_a_generated_token() {
+        use super::{generates_a_token, ResponseType};
+        assert!(generates_a_token(ResponseType::TokenId, false, true));
+        assert!(
+            !generates_a_token(ResponseType::Logits, false, true),
+            "raw logits mean no sampling parameters, so no `keep` either"
+        );
+        assert!(
+            !generates_a_token(ResponseType::TokenId, false, false),
+            "a discarded prefill chunk"
+        );
+        assert!(
+            !generates_a_token(ResponseType::HiddenStates, false, true),
+            "a middle hop generates nothing"
+        );
+        assert!(
+            !generates_a_token(ResponseType::TokenId, true, true),
+            "synthetic shards never count"
+        );
+    }
+
+    #[test]
+    fn keep_is_optional_on_the_wire() {
+        use super::SamplingParams;
+        // An older requester sends no `keep`: it decodes as None, so nothing counts.
+        #[derive(serde::Serialize)]
+        struct Old {
+            temperature: f32,
+            top_k: u32,
+            top_p: f32,
+        }
+        let old = rmp_serde::to_vec_named(&Old {
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.9,
+        })
+        .unwrap();
+        let p: SamplingParams = rmp_serde::from_slice(&old).unwrap();
+        assert_eq!(p.keep, None);
+        // A newer requester's `keep` survives the round trip.
+        let kept = p.keeping(true);
+        let back: SamplingParams =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&kept).unwrap()).unwrap();
+        assert_eq!(back.keep, Some(true));
+    }
+
     use super::*;
 
     #[test]
@@ -822,6 +911,7 @@ mod tests {
         temperature: 1.0,
         top_k: 0,
         top_p: 1.0,
+        keep: None,
     };
 
     /// f16 logits `[1, rows, vocab]` whose last row peaks at `peak`, and every
@@ -883,6 +973,7 @@ mod tests {
             temperature: 0.7,
             top_k: 40,
             top_p: 0.9,
+            keep: None,
         };
         let req = InferenceRequest {
             session_id: 1,

@@ -1052,6 +1052,11 @@ pub struct ShardChainArgs {
     /// Number of blocks to scan (default: 32)
     #[arg(long, default_value = "32")]
     pub total_blocks: usize,
+
+    /// Also print each server's announced DHT record, every field it
+    /// published (including `tokens_served`), as read from the DHT.
+    #[arg(long)]
+    pub records: bool,
 }
 
 #[derive(Args)]

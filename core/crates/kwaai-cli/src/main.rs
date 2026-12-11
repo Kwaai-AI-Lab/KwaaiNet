@@ -43,6 +43,7 @@ mod reputation;
 mod reputation_cmd;
 mod routing;
 mod run_cmd;
+mod served_tokens;
 mod service;
 mod shard_api;
 mod shard_cmd;

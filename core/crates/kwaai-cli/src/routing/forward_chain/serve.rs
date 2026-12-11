@@ -523,6 +523,7 @@ mod tests {
             temperature: 0.7,
             top_k: 40,
             top_p: 0.9,
+            keep: None,
         };
         req.inner.sample = Some(p);
         let (_inner, req) = take_inner(req);
