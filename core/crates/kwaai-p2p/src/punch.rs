@@ -165,3 +165,23 @@ impl NetworkBehaviour for Behaviour {
         Poll::Ready(event)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// `after_dials` matches dcutr's error *text*, which no type pins. An
+    /// upgrade must re-check that text (`InnerError::AttemptsExceeded` in
+    /// dcutr's `behaviour.rs`) and then move this pin.
+    #[test]
+    fn after_dials_matches_the_dcutr_version_it_was_checked_against() {
+        let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
+        let version = lock
+            .split("[[package]]")
+            .find(|pkg| pkg.contains("name = \"libp2p-dcutr\""))
+            .and_then(|pkg| pkg.lines().find_map(|l| l.strip_prefix("version = ")))
+            .expect("libp2p-dcutr is in Cargo.lock");
+        assert_eq!(
+            version, "\"0.14.1\"",
+            "libp2p-dcutr changed: re-check the \"dial attempts\" text after_dials matches"
+        );
+    }
+}
