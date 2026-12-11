@@ -677,8 +677,17 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
         Err(e) => tracing::warn!("Could not start local bypass server: {e}"),
     }
 
+    let kv_limits = cfg.shard.kv_limits();
     if let Some(sc) = synthetic {
-        start_synthetic_shard(&mut client, &shard_cell, start_block, end_block, sc).await?;
+        start_synthetic_shard(
+            &mut client,
+            &shard_cell,
+            start_block,
+            end_block,
+            sc,
+            kv_limits,
+        )
+        .await?;
     } else {
         // ── Phase 2+3: download (if needed) + load in background task ─────────────
         let cell_bg = shard_cell.clone();
@@ -757,7 +766,7 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
                     shard.is_last()
                 ));
 
-                publish_shard(&cell_bg, shard).await;
+                publish_shard(&cell_bg, shard, kv_limits).await;
                 Ok(())
             }
             .await;
@@ -4151,7 +4160,12 @@ async fn cmd_circuit_close(args: CircuitCloseArgs) -> Result<()> {
 }
 
 /// Hand a loaded shard to the RPC handler and tell the daemon it is live.
-async fn publish_shard(cell: &ShardCell, shard: Arc<LoadedShard>) {
+async fn publish_shard(
+    cell: &ShardCell,
+    shard: Arc<LoadedShard>,
+    kv_limits: kwaai_inference::kv::KvLimits,
+) {
+    shard.set_kv_limits(kv_limits);
     *cell.write().await = Some(shard.clone());
 
     // Signal daemon that inference is live — daemon will re-announce
@@ -4182,6 +4196,7 @@ async fn start_synthetic_shard(
     start_block: usize,
     end_block: usize,
     sc: crate::synthetic::SyntheticConfig,
+    kv_limits: kwaai_inference::kv::KvLimits,
 ) -> Result<()> {
     let me = hex::decode(client.identify().await.context("identify")?)?;
     print_success(&format!(
@@ -4189,7 +4204,7 @@ async fn start_synthetic_shard(
         sc.total_blocks, sc.hidden_dim, sc.vocab
     ));
     let shard = crate::synthetic::SyntheticShard::new(me, start_block as u32, end_block as u32, sc);
-    publish_shard(cell, Arc::new(LoadedShard::Synthetic(shard))).await;
+    publish_shard(cell, Arc::new(LoadedShard::Synthetic(shard)), kv_limits).await;
     Ok(())
 }
 
@@ -4200,6 +4215,7 @@ async fn start_synthetic_shard(
     _: usize,
     _: usize,
     never: std::convert::Infallible,
+    _: kwaai_inference::kv::KvLimits,
 ) -> Result<()> {
     match never {}
 }
