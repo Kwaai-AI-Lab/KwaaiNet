@@ -458,7 +458,7 @@ pub struct Behaviour {
     addresses: PeerAddresses,
     /// Our own addresses, so we never dial ourselves — see issue #108.
     own_addrs: crate::addresses::OwnAddresses,
-    /// Per-connection busy tokens and relayed flags.
+    /// Per-connection busy tokens; see [`crate::conn_use`].
     conn_use: ConnUse,
 }
 
