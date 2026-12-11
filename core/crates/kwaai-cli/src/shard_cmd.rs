@@ -5131,6 +5131,60 @@ mod tests {
         assert_eq!(format_user_turn(vocab(&["[INST]"]), "Hi"), "Hi");
     }
 
+    /// What a resumed turn can reuse with a real tokenizer: the next turn's
+    /// tokens must start with everything the hops were fed (#339). Run with
+    /// `KWAAINET_CHAT_TOKENIZERS=<tokenizer.json>[:<tokenizer.json>…] cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs real tokenizer.json files"]
+    fn a_rendered_transcript_extends_what_the_hops_hold() {
+        use kwaai_inference::tokenizer::{BpeTokenizer, Tokenizer as _};
+        let paths = std::env::var("KWAAINET_CHAT_TOKENIZERS").expect("KWAAINET_CHAT_TOKENIZERS");
+        let answers = [
+            "The capital of France is Paris.",
+            "Rome.\n\nIt has been Italy's capital since 1871.",
+            "Here is a list:\n\n1. **Madrid** — Spain\n2. Lisbon, Portugal\n\n```python\nprint(\"hi\")\n```",
+            "  Leading spaces, a trailing newline.\n",
+        ];
+        for path in paths.split(':') {
+            let tok = BpeTokenizer::from_file(std::path::Path::new(path)).expect("tokenizer");
+            let has = |t: &str| tok.token_to_id(t).is_some();
+            let encode = |turns: &[Turn]| {
+                let mut ids = tok.encode(&format_chat(has, turns)).expect("encode");
+                ids.splice(0..0, tok.bos_token_id());
+                ids
+            };
+            let mut turns = vec![
+                Turn {
+                    role: Role::System,
+                    content: "Be brief.".into(),
+                },
+                Turn::user("What is the capital of France?"),
+            ];
+            for (i, answer) in answers.iter().enumerate() {
+                // The hops hold the prompt plus every sampled token but the last
+                // (the stop token is sampled, never fed).
+                let mut fed = encode(&turns);
+                let generated = tok.encode(answer).expect("encode answer");
+                fed.extend(&generated);
+                let text = tok.decode(&generated).expect("decode");
+                turns.push(Turn {
+                    role: Role::Assistant,
+                    content: text,
+                });
+                turns.push(Turn::user(format!("Question {}?", i + 2)));
+                let next = encode(&turns);
+                let lcp = next.iter().zip(&fed).take_while(|(a, b)| a == b).count();
+                assert_eq!(
+                    lcp,
+                    fed.len(),
+                    "{path}: turn {} reuses {lcp} of {} fed tokens",
+                    i + 2,
+                    fed.len()
+                );
+            }
+        }
+    }
+
     fn convo(turns: &[(&'static str, &'static str)]) -> Vec<Turn> {
         parse_conversation(turns.iter().copied()).expect("valid conversation")
     }
