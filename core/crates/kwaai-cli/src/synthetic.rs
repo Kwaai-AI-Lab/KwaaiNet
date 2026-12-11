@@ -814,11 +814,12 @@ mod tests {
         verify_final(&shape, &data, &expect(7, &[1], &pinned)).unwrap();
     }
 
+    /// With no idle grace (`idle_secs` 0) the cap evicts at once.
     #[test]
     fn the_session_cap_evicts_the_least_recently_used() {
         let shard = SyntheticShard::new(vec![0; 4], 0, 12, cfg());
         shard.set_kv_limits(KvLimits {
-            idle_secs: 600,
+            idle_secs: 0,
             max_sessions: 2,
         });
         for sid in 1..=3 {

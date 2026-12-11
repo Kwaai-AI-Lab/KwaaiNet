@@ -38,6 +38,9 @@ pub const DEFAULT_KV_IDLE_SECS: u64 = 600;
 /// `shard.kv_max_sessions` when unset.
 pub const DEFAULT_KV_MAX_SESSIONS: usize = 64;
 
+/// The least a session must have been idle before the cap may evict it.
+pub const EVICTION_GRACE_SECS: u64 = 300;
+
 /// How long an idle session lives, and how many a shard holds at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvLimits {
@@ -278,13 +281,22 @@ impl<S: KvSession> KvTable<S> {
         self.sessions.remove(&id)
     }
 
-    /// Insert, evicting the least recently used sessions to stay under the cap.
+    /// Insert, evicting the least recently used sessions to stay under the
+    /// cap. The cap is soft: only a session idle past the grace is evicted.
     pub fn insert(&mut self, id: u64, s: S) {
+        self.insert_at(id, s, Instant::now());
+    }
+
+    fn insert_at(&mut self, id: u64, s: S, now: Instant) {
+        // A hop sits idle while the others compute its run's step, and one
+        // prefill there has been measured at minutes: as long as a hop deadline.
+        let grace = Duration::from_secs(self.limits.idle_secs.min(EVICTION_GRACE_SECS));
         self.sessions.remove(&id);
         while self.sessions.len() >= self.limits.max_sessions.max(1) {
             let lru = self
                 .sessions
                 .iter()
+                .filter(|(_, s)| now.saturating_duration_since(s.ledger().last_access()) >= grace)
                 .min_by_key(|(_, s)| s.ledger().last_access())
                 .map(|(id, _)| *id);
             match lru {
@@ -435,14 +447,36 @@ mod tests {
         t.insert(2, S(KvLedger::new(2, 0, 1)));
         std::thread::sleep(Duration::from_millis(2));
         t.get_mut(1).unwrap().0.fold(0, 1, &[0; 32]);
-        t.insert(3, S(KvLedger::new(3, 0, 1)));
+        let later = Instant::now() + Duration::from_secs(EVICTION_GRACE_SECS);
+        t.insert_at(3, S(KvLedger::new(3, 0, 1)), later);
         assert_eq!(t.len(), 2);
         assert!(t.get(2).is_none(), "2 was least recently used");
         assert!(t.get(1).is_some() && t.get(3).is_some());
         // Re-inserting a held id does not evict another.
         let one = t.remove(1).unwrap();
-        t.insert(1, one);
+        t.insert_at(1, one, later);
         assert!(t.get(3).is_some());
+    }
+
+    /// A session whose run is still in flight is never evicted for room:
+    /// the newcomer is admitted over the cap instead.
+    #[test]
+    fn the_cap_evicts_only_sessions_idle_past_the_grace() {
+        let mut t = KvTable::default();
+        t.set_limits(KvLimits {
+            idle_secs: 600,
+            max_sessions: 2,
+        });
+        t.insert(1, S(KvLedger::new(1, 0, 1)));
+        t.insert(2, S(KvLedger::new(2, 0, 1)));
+        let now = Instant::now();
+        t.insert_at(3, S(KvLedger::new(3, 0, 1)), now);
+        assert_eq!(t.len(), 3, "every session is live");
+        let later = now + Duration::from_secs(EVICTION_GRACE_SECS + 1);
+        t.get_mut(3).unwrap().0.last_access = later;
+        t.insert_at(4, S(KvLedger::new(4, 0, 1)), later);
+        assert_eq!(t.len(), 2, "1 and 2 were idle past the grace");
+        assert!(t.get(3).is_some() && t.get(4).is_some());
     }
 
     #[test]
