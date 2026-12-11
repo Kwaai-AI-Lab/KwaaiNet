@@ -36,7 +36,7 @@ cudarc = { path = "patches/cudarc" }
 # Root package for examples
 [package]
 name = "kwaai-core"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 publish = false
 
@@ -113,7 +113,7 @@ name = "petals_dht"
 path = "examples/petals_dht.rs"
 
 [workspace.package]
-version = "0.7.5"
+version = "0.7.6"
 
 edition = "2021"
 authors = ["Kwaai AI Lab <dev@kwaai.ai>"]
