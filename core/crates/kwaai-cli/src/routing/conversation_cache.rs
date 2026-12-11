@@ -175,6 +175,9 @@ pub struct TurnLedger {
     hops: Vec<HopCache>,
     /// What each hop must prove on the next step; only a resume sets it.
     expect: Vec<(PeerId, usize, KvExpect)>,
+    /// Whether each hop's last checkpoint is a decode step this turn, which
+    /// the next decode step replaces.
+    decode_tail: bool,
     /// Cleared once any hop fails to report its state.
     cacheable: bool,
 }
@@ -197,6 +200,7 @@ impl TurnLedger {
             fed: Vec::new(),
             hops,
             expect: Vec::new(),
+            decode_tail: false,
             cacheable: true,
         }
     }
@@ -231,6 +235,7 @@ impl TurnLedger {
             fed,
             hops,
             expect,
+            decode_tail: false,
             cacheable: true,
         })
     }
@@ -256,14 +261,23 @@ impl TurnLedger {
         self.fed.len()
     }
 
-    /// Record that `sent` reached every hop at `seq_pos`, with what each
-    /// reported. A hop without a matching state makes the turn uncacheable.
-    pub fn record(&mut self, seq_pos: usize, sent: &[u32], reports: &[HopKv], now: Instant) {
+    /// Record that `sent`, sent at `sent_at`, reached every hop at `seq_pos`,
+    /// with what each reported. A hop without a matching state makes the turn
+    /// uncacheable. Checkpoints kept: prefill-chunk ends and the latest decode.
+    pub fn record(
+        &mut self,
+        seq_pos: usize,
+        sent: &[u32],
+        reports: &[HopKv],
+        sent_at: Instant,
+        decode: bool,
+    ) {
         if seq_pos != self.fed.len() {
             self.cacheable = false;
         }
         self.fed.extend_from_slice(sent);
         let end = self.fed.len() as u32;
+        let replace = self.decode_tail && decode;
         for h in &mut self.hops {
             let kv = reports
                 .iter()
@@ -271,12 +285,17 @@ impl TurnLedger {
                 .and_then(|r| r.kv);
             match kv {
                 Some(kv) if kv.len == end => {
+                    if replace {
+                        h.checkpoints.pop();
+                    }
                     h.checkpoints.push((kv.len, kv.digest));
-                    h.expires_at = Some(now + Duration::from_secs(kv.expires_in_s.into()));
+                    // Hops stamp their idle clock when the step reaches them.
+                    h.expires_at = Some(sent_at + Duration::from_secs(kv.expires_in_s.into()));
                 }
                 _ => self.cacheable = false,
             }
         }
+        self.decode_tail = decode;
     }
 
     /// The entry the next turn resumes from; `None` if it cannot.
@@ -305,8 +324,16 @@ pub fn unix_ms(at: Instant, now: Instant) -> i64 {
         .unwrap_or(0)
 }
 
-/// Entries by conversation id, each stamped with the tick it was stored at.
-type Lru = (u64, HashMap<String, (u64, ConvEntry)>);
+/// A conversation's place in the cache: when it was last touched, which
+/// turn may store into it, and what is stored.
+struct Slot {
+    tick: u64,
+    turn: u64,
+    entry: Option<ConvEntry>,
+}
+
+/// The tick counter, and slots by conversation id.
+type Lru = (u64, HashMap<String, Slot>);
 
 /// Every conversation this daemon remembers, LRU-capped.
 pub struct ConversationCache {
@@ -328,27 +355,54 @@ impl ConversationCache {
         }
     }
 
-    /// Remove and return `id`'s entry: a turn owns its session while it
-    /// runs, so a concurrent turn on the same conversation starts fresh.
-    pub fn take(&self, id: &str) -> Option<ConvEntry> {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.1.remove(id).map(|(_, e)| e)
-    }
-
-    pub fn put(&self, id: &str, entry: ConvEntry) {
+    /// Remove `id`'s entry and start a turn on it: a turn owns its session
+    /// while it runs. The ticket lets only the latest turn store back.
+    pub fn take(&self, id: &str) -> (u64, Option<ConvEntry>) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.0 += 1;
         let tick = g.0;
-        g.1.insert(id.to_string(), (tick, entry));
-        while g.1.len() > self.cap {
-            let Some(oldest) =
-                g.1.iter()
-                    .min_by_key(|(_, (t, _))| *t)
-                    .map(|(k, _)| k.clone())
+        let slot = g.1.entry(id.to_string()).or_insert(Slot {
+            tick,
+            turn: tick,
+            entry: None,
+        });
+        (slot.tick, slot.turn) = (tick, tick);
+        let entry = slot.entry.take();
+        Self::trim(&mut g.1, self.cap);
+        (tick, entry)
+    }
+
+    /// Store `entry` for `id`, unless a later turn has taken or stored it.
+    /// Tickets only grow, so the later turn is the larger ticket.
+    pub fn put(&self, id: &str, ticket: u64, entry: ConvEntry) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.0 += 1;
+        let tick = g.0;
+        let slot = g.1.entry(id.to_string()).or_insert(Slot {
+            tick,
+            turn: ticket,
+            entry: None,
+        });
+        if ticket < slot.turn {
+            return;
+        }
+        slot.turn = ticket;
+        slot.tick = tick;
+        slot.entry = Some(entry);
+        Self::trim(&mut g.1, self.cap);
+    }
+
+    /// Evict down to `cap`, slots holding no entry first.
+    fn trim(slots: &mut HashMap<String, Slot>, cap: usize) {
+        while slots.len() > cap {
+            let Some(oldest) = slots
+                .iter()
+                .min_by_key(|(_, s)| (s.entry.is_some(), s.tick))
+                .map(|(k, _)| k.clone())
             else {
                 break;
             };
-            g.1.remove(&oldest);
+            slots.remove(&oldest);
         }
     }
 
@@ -410,11 +464,11 @@ mod tests {
         let mut l = TurnLedger::fresh(9, path);
         for c in prompt.chunks(chunk) {
             let pos = l.fed_len();
-            l.record(pos, c, &reports(path, (pos + c.len()) as u32), now);
+            l.record(pos, c, &reports(path, (pos + c.len()) as u32), now, false);
         }
         for t in gen {
             let pos = l.fed_len();
-            l.record(pos, &[*t], &reports(path, pos as u32 + 1), now);
+            l.record(pos, &[*t], &reports(path, pos as u32 + 1), now, true);
         }
         l.into_entry("m", RouteMode::Star).unwrap()
     }
@@ -469,11 +523,11 @@ mod tests {
             (CacheState::Hit, Some(202), 202)
         );
 
-        // A regenerated answer diverges at 201: rewind to the checkpoint at 201.
+        // A regenerated answer diverges at 200: rewind to the prompt's end.
         let mut regen = e.fed.clone();
-        regen[201] = 9;
+        regen[200] = 9;
         let d = decide(Some(&e), "m", RouteMode::Star, &regen, now);
-        assert_eq!((d.state, d.resume_at), (CacheState::Partial, Some(201)));
+        assert_eq!((d.state, d.resume_at), (CacheState::Partial, Some(200)));
 
         let d = decide(Some(&e), "other", RouteMode::Star, &next, now);
         assert_eq!(d.state, CacheState::Miss);
@@ -497,17 +551,61 @@ mod tests {
         assert_eq!(d.state, CacheState::Expired);
     }
 
+    /// Decode steps keep only the latest checkpoint; prefill-chunk ends and
+    /// each earlier turn's end state stay, so every rewind target survives.
+    #[test]
+    fn checkpoints_thin_to_chunk_ends_and_turn_ends() {
+        let p = path();
+        let e = turn(
+            &p,
+            &(0..200).collect::<Vec<_>>(),
+            100,
+            &(500..600).collect::<Vec<_>>(),
+        );
+        let pos = |e: &ConvEntry| {
+            e.hops[1]
+                .checkpoints
+                .iter()
+                .map(|c| c.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pos(&e), [100, 200, 300]);
+        // A next turn: its prefill and decode thin the same way, around 300.
+        let mut l = TurnLedger::resumed(e, 300).unwrap();
+        l.record(300, &[1, 2], &reports(&p, 302), Instant::now(), false);
+        for i in 302..310 {
+            l.record(i, &[7], &reports(&p, i as u32 + 1), Instant::now(), true);
+        }
+        let e = l.into_entry("m", RouteMode::Star).unwrap();
+        assert_eq!(pos(&e), [100, 200, 300, 302, 310]);
+        // Cancelled mid-answer, the next turn rewinds to the confirmed end.
+        let mut next = e.fed.clone();
+        next.push(5);
+        assert_eq!(e.resume_point(&next), 310);
+    }
+
+    /// Expiry runs from when the step was sent: that is when hops stamp it.
+    #[test]
+    fn expiry_runs_from_the_send() {
+        let p = path();
+        let mut l = TurnLedger::fresh(1, &p);
+        let sent = Instant::now();
+        l.record(0, &[1], &reports(&p, 1), sent, false);
+        let e = l.into_entry("m", RouteMode::Star).unwrap();
+        assert_eq!(e.expires_at(), Some(sent + Duration::from_secs(600)));
+    }
+
     #[test]
     fn a_hop_without_kv_makes_the_turn_uncacheable() {
         let p = path();
         let mut l = TurnLedger::fresh(1, &p);
         let mut r = reports(&p, 3);
         r[1].kv = None;
-        l.record(0, &[1, 2, 3], &r, Instant::now());
+        l.record(0, &[1, 2, 3], &r, Instant::now(), false);
         assert!(l.into_entry("m", RouteMode::Star).is_none());
         // A length the hop did not hold is the same.
         let mut l = TurnLedger::fresh(1, &p);
-        l.record(0, &[1, 2, 3], &reports(&p, 4), Instant::now());
+        l.record(0, &[1, 2, 3], &reports(&p, 4), Instant::now(), false);
         assert!(l.into_entry("m", RouteMode::Star).is_none());
     }
 
@@ -519,18 +617,18 @@ mod tests {
             TurnLedger::resumed(e.clone(), 150).is_none(),
             "no checkpoint at 150"
         );
-        let mut l = TurnLedger::resumed(e, 201).unwrap();
-        assert_eq!(l.fed_len(), 201);
+        let mut l = TurnLedger::resumed(e, 200).unwrap();
+        assert_eq!(l.fed_len(), 200);
         assert!(l
             .hops
             .iter()
-            .all(|h| h.checkpoints.last().unwrap().0 == 201));
+            .all(|h| h.checkpoints.last().unwrap().0 == 200));
         // Each hop is held to its own digest, on the first step only.
         let kv = l.step_kv();
         assert_eq!(kv.expect.len(), 2);
         for e in &p {
             let ex = kv.expect_for(&e.peer_id, e.start_block).unwrap();
-            assert_eq!((ex.len, ex.digest), (201, digest(&e.peer_id, 201)));
+            assert_eq!((ex.len, ex.digest), (200, digest(&e.peer_id, 200)));
         }
         assert!(kv.expect_for(&p[0].peer_id, 16).is_none(), "wrong range");
         assert!(l.step_kv().expect.is_empty());
@@ -542,15 +640,33 @@ mod tests {
         let p = path();
         let e = turn(&p, &[1, 2, 3], 3, &[]);
         let c = ConversationCache::with_capacity(2);
-        c.put("a", e.clone());
-        c.put("b", e.clone());
-        c.put("a", e.clone()); // refreshes a
-        c.put("c", e.clone());
+        let put = |id| c.put(id, c.take(id).0, e.clone());
+        put("a");
+        put("b");
+        put("a"); // refreshes a
+        put("c");
         assert_eq!(c.len(), 2);
-        assert!(c.take("b").is_none());
-        assert!(c.take("a").is_some());
-        assert!(c.take("a").is_none(), "take removes");
-        assert!(c.take("c").is_some());
+        assert!(c.take("b").1.is_none());
+        assert!(c.take("a").1.is_some());
+        assert!(c.take("a").1.is_none(), "take removes");
+        assert!(c.take("c").1.is_some());
+    }
+
+    /// A cancelled turn finishing late never stores over the turn after it.
+    #[test]
+    fn only_the_latest_turn_stores() {
+        let p = path();
+        let old = turn(&p, &[1, 2, 3], 3, &[]);
+        let new = turn(&p, &[4, 5, 6, 7], 4, &[]);
+        let c = ConversationCache::default();
+        let (t1, _) = c.take("c");
+        let (t2, _) = c.take("c");
+        c.put("c", t1, old.clone());
+        assert!(c.take("c").1.is_none(), "t1 was superseded");
+        let (t3, _) = c.take("c");
+        c.put("c", t3, new.clone());
+        c.put("c", t2, old);
+        assert_eq!(c.take("c").1.unwrap().fed, new.fed);
     }
 
     /// A server session honouring the #339 contract: a checkpoint per step,
@@ -623,7 +739,13 @@ mod tests {
                 let r = h.step(cur.seq_pos as u32, &step, ex)?;
                 kv.reported.push(r);
             }
-            ledger.record(cur.seq_pos, &step, &kv.reported, Instant::now());
+            ledger.record(
+                cur.seq_pos,
+                &step,
+                &kv.reported,
+                Instant::now(),
+                !cur.prefilling(),
+            );
             sent += step.len();
             if cur.advance(step.len()) {
                 match sampled.next() {
@@ -649,13 +771,13 @@ mod tests {
         let cache = ConversationCache::default();
         let prompt: Vec<u32> = (0..200).collect();
         let turn = |tokens: &[u32]| {
-            let e = cache.take("c");
+            let (ticket, e) = cache.take("c");
             let d = decide(e.as_ref(), "m", RouteMode::Star, tokens, Instant::now());
-            (d, e)
+            (d, e, ticket)
         };
 
         // Turn 1: nothing cached, the whole prompt goes out in chunks.
-        let (d, _) = turn(&prompt);
+        let (d, _, ticket) = turn(&prompt);
         assert_eq!(d.state, CacheState::None);
         let mut cur = PrefillCursor::new(prompt.clone(), 7, 64);
         let mut ledger = TurnLedger::fresh(7, &p);
@@ -663,12 +785,16 @@ mod tests {
             drive(&mut hops, &mut cur, &mut ledger, &[900, 901, 902]).unwrap(),
             202
         );
-        cache.put("c", ledger.into_entry("m", RouteMode::Star).unwrap());
+        cache.put(
+            "c",
+            ticket,
+            ledger.into_entry("m", RouteMode::Star).unwrap(),
+        );
 
         // Turn 2: the transcript plus a new message; only the new part goes out.
         let mut t2 = prompt.clone();
         t2.extend([900, 901, 902, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        let (d, e) = turn(&t2);
+        let (d, e, ticket) = turn(&t2);
         assert_eq!((d.state, d.resume_at), (CacheState::Hit, Some(202)));
         let mut ledger = TurnLedger::resumed(e.unwrap(), 202).unwrap();
         let mut cur = PrefillCursor::resume(t2.clone(), ledger.session_id, 202, 64);
@@ -677,21 +803,29 @@ mod tests {
             12
         );
         assert!(hops.iter().all(|h| h.next_pos() == 214));
-        cache.put("c", ledger.into_entry("m", RouteMode::Star).unwrap());
+        cache.put(
+            "c",
+            ticket,
+            ledger.into_entry("m", RouteMode::Star).unwrap(),
+        );
 
         // Regenerate turn 2's answer: a token must go out, so every hop
         // rewinds from 214 to the last checkpoint before 213.
-        let (d, e) = turn(&t2);
+        let (d, e, ticket) = turn(&t2);
         assert_eq!((d.state, d.resume_at), (CacheState::Partial, Some(202)));
         let mut ledger = TurnLedger::resumed(e.unwrap(), 202).unwrap();
         let mut cur = PrefillCursor::resume(t2.clone(), ledger.session_id, 202, 64);
         assert_eq!(drive(&mut hops, &mut cur, &mut ledger, &[800]).unwrap(), 11);
         assert!(hops.iter().all(|h| h.next_pos() == 213));
-        cache.put("c", ledger.into_entry("m", RouteMode::Star).unwrap());
+        cache.put(
+            "c",
+            ticket,
+            ledger.into_entry("m", RouteMode::Star).unwrap(),
+        );
 
         // A hop that restarted refuses, and the refusal reads as a cache fallback.
         hops[1].checkpoints.clear();
-        let (d, e) = turn(&t2);
+        let (d, e, _) = turn(&t2);
         assert_eq!(d.state, CacheState::Partial);
         let at = d.resume_at.unwrap();
         let mut ledger = TurnLedger::resumed(e.unwrap(), at).unwrap();

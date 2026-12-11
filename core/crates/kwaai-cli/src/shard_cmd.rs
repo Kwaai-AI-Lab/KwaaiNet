@@ -2647,7 +2647,7 @@ async fn run_streaming_inner(
                 InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
                     .msg(format!("{why} — discovering a new path"))
             });
-            turn.miss(why);
+            let _ = turn.fallback(why, token_ids.len());
         }
     }
     let resumed = turn.resume.is_some();
@@ -2684,14 +2684,22 @@ async fn run_streaming_inner(
                 if resumed { ", cached session" } else { "" }
             ))
     });
-    if let Some(r) = turn.report(token_ids.len()) {
+    if let Some(r) = turn.report() {
         let _ = tx.send(ShardRunEvent::Cache(r)).await;
     }
 
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut token_started = std::time::Instant::now();
+    // Whether a step has landed on the current session this turn.
+    let mut confirmed = false;
 
     loop {
+        // A cancelled run stores what it confirmed now, not at its next token,
+        // so a regenerate sent straight after finds it.
+        if tx.is_closed() {
+            let _ = turn.finish(ledger);
+            return Ok(());
+        }
         // While prefilling, a step is one chunk of the prompt (#301); a token
         // is sampled only once the whole prompt is in every hop's KV.
         let step = cur.step();
@@ -2717,6 +2725,7 @@ async fn run_streaming_inner(
         };
         // Only a resumed turn's first step proves each hop's state.
         let mut kv = ledger.step_kv();
+        let sent_at = std::time::Instant::now();
 
         let logits_bytes = match router
             .forward_kv(
@@ -2737,30 +2746,39 @@ async fn run_streaming_inner(
             .await
         {
             Ok(r) => {
-                ledger.record(step_pos, &step, &kv.reported, std::time::Instant::now());
+                let decode = !token_ctx.is_prefill;
+                ledger.record(step_pos, &step, &kv.reported, sent_at, decode);
+                confirmed = true;
                 r
             }
             Err(e) => {
                 // A stale cached session is the cache's failure, not the hops'.
-                let stale = e.downcast_ref::<KvRefused>().map(|k| k.code);
-                let uncounted = stale.is_some() && turn.miss(format!("{e:#}"));
-                if stale.is_none() {
-                    turn.rebuilt(&e);
+                let refill = token_ids.len() + generated_ids.len();
+                let stale = e.downcast_ref::<KvRefused>().is_some();
+                let why = stale_reason(confirmed, &e);
+                let fallback = if stale {
+                    turn.fallback(why.clone(), refill)
+                } else {
+                    turn.rebuilt(&e, refill)
+                };
+                let uncounted = stale && fallback.is_some();
+                if let Some(r) = fallback {
+                    let _ = tx.send(ShardRunEvent::Cache(r)).await;
                 }
+                confirmed = false;
                 // Rebuild the path and re-prefill in a fresh session, matching
                 // cmd_shard_run's recovery behaviour.
                 emit_progress(sink, || {
-                    let what = if uncounted {
-                        "cached session stale: "
+                    let cause = if uncounted {
+                        why.clone()
                     } else {
-                        ""
+                        format!("{e:#}")
                     };
                     let mut ev = InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
                         .token(token_ctx)
                         .attempt(path_attempt + 1)
                         .msg(format!(
-                            "{what}{e:#} — rebuilding path and re-prefilling {} token(s) in a new session",
-                            token_ids.len() + generated_ids.len()
+                            "{cause} — rebuilding path and re-prefilling {refill} token(s) in a new session"
                         ));
                     ev.block_start = e
                         .downcast_ref::<ChainPositionError>()
@@ -2802,7 +2820,7 @@ async fn run_streaming_inner(
         if let Ok(piece) = tokenizer.decode(&[next_id]) {
             // If the consumer has dropped, stop generating — they're gone.
             if tx.send(ShardRunEvent::Token(piece)).await.is_err() {
-                let _ = turn.finish(ledger, token_ids.len());
+                let _ = turn.finish(ledger);
                 return Ok(());
             }
         }
@@ -2838,7 +2856,7 @@ async fn run_streaming_inner(
         token_started = std::time::Instant::now();
     }
 
-    if let Some(r) = turn.finish(ledger, token_ids.len()) {
+    if let Some(r) = turn.finish(ledger) {
         let _ = tx.send(ShardRunEvent::Cache(r)).await;
     }
     Ok(())
@@ -3013,11 +3031,14 @@ struct Resume {
 /// and the entry stored for the next turn.
 struct CacheTurn<'a> {
     conversation: Option<(&'a str, &'a ConversationCache)>,
+    /// From [`ConversationCache::take`]: lets only this conversation's latest turn store.
+    ticket: u64,
     model: String,
     mode: RouteMode,
     state: CacheState,
     cached_tokens: usize,
     reused: usize,
+    prefill_tokens: usize,
     expires_at: Option<std::time::Instant>,
     miss_reason: Option<String>,
     resume: Option<Resume>,
@@ -3032,7 +3053,7 @@ impl<'a> CacheTurn<'a> {
         mode: RouteMode,
         tokens: &[u32],
     ) -> Self {
-        let entry = conversation.and_then(|(id, c)| c.take(id));
+        let (ticket, entry) = conversation.map_or((0, None), |(id, c)| c.take(id));
         let d = decide(
             entry.as_ref(),
             model,
@@ -3045,48 +3066,55 @@ impl<'a> CacheTurn<'a> {
             let ledger = TurnLedger::resumed(e, at)?;
             Some(Resume { ledger, at })
         });
+        let reused = resume.as_ref().map_or(0, |r| r.at);
         let mut turn = Self {
             conversation,
+            ticket,
             model: model.to_string(),
             mode,
             state: d.state,
             cached_tokens: d.cached_tokens,
-            reused: resume.as_ref().map_or(0, |r| r.at),
+            reused,
+            prefill_tokens: tokens.len() - reused,
             expires_at,
             miss_reason: d.miss_reason,
             resume,
             fell_back: false,
         };
         if d.resume_at.is_some() && turn.resume.is_none() {
-            turn.miss("no checkpoint to resume from".into());
+            let _ = turn.fallback("no checkpoint to resume from".into(), tokens.len());
         }
         turn
     }
 
-    /// The cached session cannot be used: start fresh. Returns whether this
-    /// is the turn's one cache fallback.
-    fn miss(&mut self, why: String) -> bool {
+    /// The cached session cannot be used: start fresh, prefilling `refill`
+    /// tokens. `Some` (the report saying so) only for the turn's one fallback.
+    fn fallback(&mut self, why: String, refill: usize) -> Option<CacheReport> {
         if self.fell_back || !matches!(self.state, CacheState::Hit | CacheState::Partial) {
-            return false;
+            return None;
         }
         self.fell_back = true;
-        self.state = CacheState::Miss;
-        self.reused = 0;
         self.resume = None;
-        self.miss_reason = Some(why);
-        true
+        self.missed(why, refill)
     }
 
     /// A hop failed and the path was rebuilt: nothing cached survives it.
-    fn rebuilt(&mut self, e: &anyhow::Error) {
-        if self.reused > 0 {
-            self.state = CacheState::Miss;
-            self.reused = 0;
-            self.miss_reason = Some(format!("path rebuilt: {e:#}"));
+    fn rebuilt(&mut self, e: &anyhow::Error, refill: usize) -> Option<CacheReport> {
+        if self.reused == 0 {
+            return None;
         }
+        self.missed(format!("path rebuilt: {e:#}"), refill)
     }
 
-    fn report(&self, tokens: usize) -> Option<CacheReport> {
+    fn missed(&mut self, why: String, refill: usize) -> Option<CacheReport> {
+        self.state = CacheState::Miss;
+        self.reused = 0;
+        self.prefill_tokens = refill;
+        self.miss_reason = Some(why);
+        self.report()
+    }
+
+    fn report(&self) -> Option<CacheReport> {
         let (id, _) = self.conversation?;
         let now = std::time::Instant::now();
         Some(CacheReport {
@@ -3094,22 +3122,32 @@ impl<'a> CacheTurn<'a> {
             state: self.state,
             cached_tokens: self.cached_tokens as u32,
             reused_tokens: self.reused as u32,
-            prefill_tokens: tokens.saturating_sub(self.reused) as u32,
+            prefill_tokens: self.prefill_tokens as u32,
             expires_at_unix_ms: self.expires_at.map(|t| unix_ms(t, now)),
             miss_reason: self.miss_reason.clone(),
         })
     }
 
     /// Store what the turn confirmed and report it, with the new expiry.
-    fn finish(&mut self, ledger: TurnLedger, tokens: usize) -> Option<CacheReport> {
+    fn finish(&mut self, ledger: TurnLedger) -> Option<CacheReport> {
         let (id, cache) = self.conversation?;
         let entry = ledger.into_entry(&self.model, self.mode);
         self.cached_tokens = entry.as_ref().map_or(0, |e| e.fed.len());
         self.expires_at = entry.as_ref().and_then(|e| e.expires_at());
         if let Some(e) = entry {
-            cache.put(id, e);
+            cache.put(id, self.ticket, e);
         }
-        self.report(tokens)
+        self.report()
+    }
+}
+
+/// Why a turn leaves its session for a hop's KV refusal: stale before any
+/// step landed, lost once one had (an eviction mid-turn).
+fn stale_reason(confirmed: bool, e: &anyhow::Error) -> String {
+    if confirmed {
+        format!("session lost mid-turn: {e:#}")
+    } else {
+        format!("cached session stale: {e:#}")
     }
 }
 
@@ -5422,6 +5460,50 @@ mod tests {
             cur.restart(&[]).unwrap();
         }
         assert!(cur.restart(&[]).is_err());
+    }
+
+    /// A resumed turn that falls back says so once, as a MISS that now
+    /// prefills everything; later failures are ordinary restarts.
+    #[test]
+    fn a_fallback_reports_a_miss_with_the_full_prefill_once() {
+        use crate::routing::conversation_cache::{CacheState, ConversationCache, TurnLedger};
+        use crate::routing::HopKv;
+        let path = vec![server(PeerId::random(), 0, 32)];
+        let fed: Vec<u32> = (0..100).collect();
+        let mut l = TurnLedger::fresh(5, &path);
+        let kv = kwaai_inference::kv::KvState {
+            len: 100,
+            digest: [1; 32],
+            expires_in_s: 600,
+        };
+        let r = [HopKv {
+            peer_id: path[0].peer_id,
+            start_block: 0,
+            kv: Some(kv),
+        }];
+        l.record(0, &fed, &r, std::time::Instant::now(), false);
+        let cache = ConversationCache::default();
+        let (ticket, _) = cache.take("c");
+        cache.put("c", ticket, l.into_entry("m", RouteMode::Star).unwrap());
+
+        let mut tokens = fed.clone();
+        tokens.push(7);
+        let mut turn = CacheTurn::begin(Some(("c", &cache)), "m", RouteMode::Star, &tokens);
+        let first = turn.report().unwrap();
+        assert_eq!(
+            (first.state, first.reused_tokens, first.prefill_tokens),
+            (CacheState::Hit, 100, 1)
+        );
+        let why = stale_reason(true, &anyhow::anyhow!("KV_MISS"));
+        assert!(why.starts_with("session lost mid-turn"), "{why}");
+        let r = turn.fallback(why.clone(), 103).unwrap();
+        assert_eq!(
+            (r.state, r.reused_tokens, r.prefill_tokens),
+            (CacheState::Miss, 0, 103)
+        );
+        assert_eq!(r.miss_reason, Some(why));
+        assert!(turn.fallback("again".into(), 103).is_none());
+        assert!(stale_reason(false, &anyhow::anyhow!("x")).starts_with("cached session stale"));
     }
 
     /// The cap counts restarts without a sampled token, so independent

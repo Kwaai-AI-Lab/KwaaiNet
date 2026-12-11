@@ -232,9 +232,10 @@ message ServerFrame {
         DhtRecordsReply dht_records = 26;
 
         // What a shard_run with a conversation_id did with the daemon's
-        // conversation cache. Sent twice on the op id: when the cache
-        // decision is made, before prefill, and just before Done. Never
-        // sent without a conversation_id. Tags 27-28 are reserved by
+        // conversation cache. Sent on the op id when the cache decision is
+        // made (before prefill), again if a reused session falls back to a
+        // full prefill (state MISS), and just before Done. Never sent
+        // without a conversation_id. Tags 27-28 are reserved by
         // parked branches.
         ConversationCache conversation_cache = 29;
     }
