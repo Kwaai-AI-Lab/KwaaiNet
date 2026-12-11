@@ -612,6 +612,7 @@ mod tests {
             trust_score: None,
             lease_v1: false,
             dial_addrs: Vec::new(),
+            record: Vec::new(),
         }
     }
 

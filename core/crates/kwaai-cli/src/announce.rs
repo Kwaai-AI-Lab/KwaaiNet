@@ -411,10 +411,54 @@ pub struct ServerInfoFields {
     pub dial_addrs: Vec<Multiaddr>,
     /// Lifetime tokens generated; 0 when the key is absent (a peer
     /// that has served none, or one built before the field existed). Decoded
-    /// beside the encoder so the two stay one format; nothing in this binary
-    /// reads it yet (map.kwaai.ai is the consumer).
-    #[allow(dead_code)]
+    /// beside the encoder so the two stay one format. Shown by
+    /// `shard chain --records`; map.kwaai.ai is the consumer that sums it.
     pub tokens_served: u64,
+}
+
+/// An announcement as `key: value` lines, every field the peer published,
+/// including keys this binary does not know. Binary values (the signed address
+/// record) show as their length. `None` when the bytes are not a ServerInfo
+/// record. For `shard chain --records`.
+pub fn render_server_info(bytes: &[u8]) -> Option<Vec<(String, String)>> {
+    let val = rmpv::decode::read_value(&mut &bytes[..]).ok()?;
+    let rmpv::Value::Ext(64, inner_bytes) = &val else {
+        return None;
+    };
+    let inner = rmpv::decode::read_value(&mut &inner_bytes[..]).ok()?;
+    let arr = inner.as_array().filter(|a| a.len() >= 3)?;
+    let mut lines = vec![
+        ("state".to_string(), render_value(&arr[0])),
+        ("throughput".to_string(), render_value(&arr[1])),
+    ];
+    for (k, v) in arr[2].as_map()? {
+        let key = k
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| render_value(k));
+        lines.push((key, render_value(v)));
+    }
+    Some(lines)
+}
+
+fn render_value(v: &rmpv::Value) -> String {
+    match v {
+        rmpv::Value::Binary(b) => format!("<{} bytes>", b.len()),
+        rmpv::Value::Ext(t, b) => format!("<ext {t}, {} bytes>", b.len()),
+        rmpv::Value::String(s) => s.as_str().unwrap_or("<invalid utf-8>").to_string(),
+        rmpv::Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(render_value).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        rmpv::Value::Map(entries) => {
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| format!("{}: {}", render_value(k), render_value(v)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        other => other.to_string(),
+    }
 }
 
 pub fn decode_server_info_ext(bytes: &[u8]) -> Option<ServerInfoFields> {
@@ -1521,6 +1565,24 @@ mod tests {
                 .tokens_served,
             5_000_000_000
         );
+    }
+
+    #[test]
+    fn render_server_info_shows_every_field_and_binary_as_a_length() {
+        let mut info = server_info(None);
+        info.tokens_served = 1234;
+        info.signed_addrs = vec![0; 37];
+        let lines = render_server_info(&info.to_msgpack().expect("encodes")).expect("renders");
+        let get = |k: &str| {
+            lines
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("state"), Some("2"));
+        assert_eq!(get("tokens_served"), Some("1234"));
+        assert_eq!(get("addrs_signed"), Some("<37 bytes>"));
+        assert!(render_server_info(b"not a record").is_none());
     }
 
     /// A departing node's last record still carries what it served, so a reader

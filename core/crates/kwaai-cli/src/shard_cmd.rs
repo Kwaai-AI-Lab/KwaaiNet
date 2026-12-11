@@ -3042,9 +3042,47 @@ pub async fn cmd_shard_chain(args: ShardChainArgs) -> Result<()> {
     } else {
         print_success("Full model coverage — distributed inference ready");
     }
+
+    if args.records {
+        print_records(&chain);
+    }
     print_separator();
 
     Ok(())
+}
+
+/// `shard chain --records`: every field each server announced, as read from
+/// the DHT. Self-reported, like everything in a record: the DHT validates none.
+fn print_records(chain: &[BlockServerEntry]) {
+    println!();
+    println!("  Announced records (self-reported; the DHT validates none)");
+    for entry in chain {
+        println!();
+        println!(
+            "  {}  blocks {}–{}",
+            entry.peer_id.to_base58(),
+            entry.start_block,
+            entry.end_block
+        );
+        let Some(lines) = crate::announce::render_server_info(&entry.record) else {
+            println!("    (no record: this entry was not read from the DHT)");
+            continue;
+        };
+        let served = decode_server_info_ext(&entry.record).map_or(0, |f| f.tokens_served);
+        println!(
+            "    {:<18} {}",
+            "tokens served",
+            if served > 0 {
+                served.to_string()
+            } else {
+                "none announced".to_string()
+            }
+        );
+        for (key, value) in lines {
+            println!("    {key:<18} {value}");
+        }
+    }
+    println!();
 }
 
 // ── Chain discovery ───────────────────────────────────────────────────────────
@@ -3076,6 +3114,10 @@ pub struct BlockServerEntry {
     /// binary that predates the field, and for one whose record failed
     /// verification.
     pub dial_addrs: Vec<libp2p::Multiaddr>,
+    /// The announcement exactly as read from the DHT (`DHTServerInfo`
+    /// msgpack), for `shard chain --records`. Empty where an entry was not
+    /// read from the DHT (a persisted circuit, tests).
+    pub record: Vec<u8>,
 }
 
 /// The peers a DHT read should query, given the configured list.
@@ -3537,6 +3579,7 @@ fn decode_server_info_regular(bytes: &[u8]) -> Option<(String, BlockServerEntry)
             trust_score: None,
             lease_v1: info.lease_v1,
             dial_addrs: info.dial_addrs,
+            record: bytes.to_vec(),
         },
     ))
 }
@@ -3629,6 +3672,7 @@ fn decode_server_info_dictionary(bytes: &[u8], out: &mut HashMap<String, Discove
                 trust_score: None,
                 lease_v1: info.lease_v1,
                 dial_addrs: info.dial_addrs,
+                record: value_bytes.to_vec(),
             };
             merge_record(out, peer_id_b58.clone(), expiry, entry);
         }
@@ -3883,6 +3927,7 @@ impl SerializableEntry {
                 .iter()
                 .filter_map(|a| a.parse().ok())
                 .collect(),
+            record: Vec::new(),
         })
     }
 }
@@ -4975,6 +5020,7 @@ mod tests {
             trust_score: None,
             lease_v1: false,
             dial_addrs: Vec::new(),
+            record: Vec::new(),
         }
     }
 
@@ -5394,6 +5440,7 @@ mod tests {
             trust_score: None,
             lease_v1: false,
             dial_addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+            record: Vec::new(),
         }
     }
 
@@ -5735,6 +5782,7 @@ mod tests {
             trust_score: None,
             lease_v1: false,
             dial_addrs: Vec::new(),
+            record: Vec::new(),
         };
 
         // Fully covered by two adjacent ranges.
