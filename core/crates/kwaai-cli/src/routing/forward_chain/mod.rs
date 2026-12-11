@@ -22,6 +22,7 @@ use self::serve::send_chain;
 use self::wire::*;
 use super::hop::{hidden_states_request, ChainPositionError};
 use super::star::forward_from;
+use super::StepKv;
 use crate::block_rpc::{InferenceRequest, InferenceResponse, ResponseType};
 use crate::display::print_warning;
 use crate::reputation::ReputationStore;
@@ -124,6 +125,7 @@ impl ChainOriginator {
         sink: Option<&dyn ProgressSink>,
         reputation: Option<Arc<Mutex<ReputationStore>>>,
         token_ctx: TokenContext,
+        kv: &mut StepKv,
     ) -> Result<InferenceResponse> {
         let step = self.next_step;
         self.next_step += 1;
@@ -183,6 +185,7 @@ impl ChainOriginator {
                 sink,
                 reputation,
                 token_ctx,
+                kv,
             )
             .await;
         }
@@ -200,6 +203,7 @@ impl ChainOriginator {
             }
         };
         emit_trace(sink, chain, our_peer_id, &result.trace, token_ctx);
+        report_trace(kv, &result.trace);
 
         match result.outcome {
             ChainOutcome::Done {
@@ -258,6 +262,7 @@ impl ChainOriginator {
                     sink,
                     reputation,
                     token_ctx,
+                    kv,
                 )
                 .await
             }
@@ -404,6 +409,15 @@ fn name_of(chain: &[BlockServerEntry], peer: &[u8]) -> String {
         })
 }
 
+/// Each traced hop's session state, as star would have collected it.
+fn report_trace(kv: &mut StepKv, trace: &[HopTrace]) {
+    for h in trace {
+        if let Ok(peer) = PeerId::from_bytes(&h.peer_id) {
+            kv.report(peer, h.start_block as usize, h.kv);
+        }
+    }
+}
+
 /// One `HopOk` per hop the step passed through. `ms` is that hop's compute:
 /// in a forward chain the originator times only the whole step.
 fn emit_trace(
@@ -432,6 +446,35 @@ fn emit_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every traced hop's state reaches the originator's bookkeeping.
+    #[test]
+    fn a_chain_step_reports_each_hops_kv() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let kv = |len| kwaai_inference::kv::KvState {
+            len,
+            digest: [len as u8; 32],
+            expires_in_s: 600,
+        };
+        let hop = |p: PeerId, s, k| HopTrace {
+            peer_id: p.to_bytes(),
+            start_block: s,
+            end_block: s + 16,
+            fwd_ms: 1.0,
+            kv: k,
+        };
+        let mut step = StepKv::default();
+        report_trace(&mut step, &[hop(a, 0, Some(kv(9))), hop(b, 16, None)]);
+        assert_eq!(step.reported.len(), 2);
+        assert_eq!(
+            (step.reported[0].peer_id, step.reported[0].kv),
+            (a, Some(kv(9)))
+        );
+        assert_eq!(
+            (step.reported[1].start_block, step.reported[1].kv),
+            (16, None)
+        );
+    }
 
     const NONCE: [u8; 16] = [5; 16];
     const ROUTE: [&[u8]; 3] = [&[1], &[2], &[3]];

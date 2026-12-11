@@ -21,7 +21,9 @@ pub(crate) const HOP_TIMEOUT_MARKER: &str = "hop timeout after";
 /// without a live peer.
 pub fn classify_hop_failure(err: &str) -> HopFailureKind {
     // Native daemon wording first; the second is p2pd's.
-    if err.contains("does not support protocol") || err.contains("protocols not supported") {
+    if kv_refusal(err).is_some() {
+        HopFailureKind::KvStale
+    } else if err.contains("does not support protocol") || err.contains("protocols not supported") {
         HopFailureKind::NoHandler
     } else if err.contains(HOP_TIMEOUT_MARKER) {
         HopFailureKind::Timeout
@@ -35,6 +37,16 @@ pub fn classify_hop_failure(err: &str) -> HopFailureKind {
     } else {
         HopFailureKind::Other
     }
+}
+
+/// `KV_MISS` or `KV_MISMATCH` when `err` is a hop refusing a step for the
+/// state of its session, which a fresh prefill always cures.
+pub fn kv_refusal(err: &str) -> Option<&'static str> {
+    use kwaai_inference::kv::{KV_MISMATCH, KV_MISS};
+    [KV_MISMATCH, KV_MISS]
+        .into_iter()
+        .map(|c| c.split(':').next().unwrap_or(c))
+        .find(|code| err.contains(code))
 }
 
 /// The entries of `chain` that may serve the hop at `pos`, most preferred
@@ -89,6 +101,22 @@ impl std::fmt::Display for ChainPositionError {
 
 impl std::error::Error for ChainPositionError {}
 
+/// A hop refused a step because its session is gone or differs; see [`kv_refusal`].
+#[derive(Debug)]
+pub struct KvRefused {
+    pub block: usize,
+    pub code: &'static str,
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for KvRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for KvRefused {}
+
 /// The request a hop's hidden states go on in, by star or chain. `sample` rides
 /// along: only the last node acts on it.
 pub(crate) fn hidden_states_request(
@@ -112,6 +140,20 @@ pub(crate) fn hidden_states_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kv_refusal_is_a_cache_fallback_never_a_blacklist() {
+        use kwaai_inference::kv::{KV_MISMATCH, KV_MISS};
+        for (err, code) in [
+            (format!("remote: {KV_MISS} (session 7)"), "KV_MISS"),
+            (format!("block forward: {KV_MISMATCH}"), "KV_MISMATCH"),
+            ("KV_MISS".to_string(), "KV_MISS"),
+        ] {
+            assert_eq!(kv_refusal(&err), Some(code), "{err}");
+            assert_eq!(classify_hop_failure(&err), HopFailureKind::KvStale, "{err}");
+        }
+        assert_eq!(kv_refusal("stream reset"), None);
+    }
 
     #[test]
     fn the_next_hop_request_carries_sample_on() {
