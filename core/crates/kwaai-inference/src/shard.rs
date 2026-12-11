@@ -1,7 +1,7 @@
 //! Distributed block sharding — Petals-style inter-node transformer inference.
 //!
 //! A [`TransformerShard`] holds a contiguous range of transformer blocks from a
-//! SafeTensors Llama model.  Three forward modes cover the roles a node can play:
+//! SafeTensors transformer model.  Three forward modes cover the roles a node can play:
 //!
 //! * **First node** (`start_block == 0`): embeds token IDs, runs its blocks, returns
 //!   hidden states `[1, seq_len, hidden_dim]`.
@@ -233,11 +233,38 @@ pub(crate) struct ShardBlock {
     k_proj: candle_nn::Linear,
     v_proj: candle_nn::Linear,
     o_proj: candle_nn::Linear,
+    /// Per-head RMSNorm over `head_dim` applied to Q before RoPE — Qwen3's
+    /// `self_attn.q_norm`. `None` for Llama-style checkpoints, which have no
+    /// such tensor; loading it as mandatory would break those.
+    q_norm: Option<candle_nn::RmsNorm>,
+    /// Per-head RMSNorm over `head_dim` applied to K before RoPE — Qwen3's
+    /// `self_attn.k_norm`. Same opt-in rule as [`Self::q_norm`].
+    k_norm: Option<candle_nn::RmsNorm>,
     post_attn_layernorm: candle_nn::RmsNorm,
     gate_proj: candle_nn::Linear,
     up_proj: candle_nn::Linear,
     down_proj: candle_nn::Linear,
     cfg: ShardConfig,
+}
+
+/// Load `{prefix}.weight` as an RMSNorm over `size` when the checkpoint has
+/// that tensor, `None` when it does not.
+///
+/// This is how Qwen3's per-head `q_norm`/`k_norm` reach the forward pass:
+/// probed by name so Llama-style checkpoints — which have no such tensor —
+/// keep loading exactly as before.
+fn head_norm(
+    vb: &VarBuilder,
+    prefix: &str,
+    size: usize,
+    eps: f64,
+) -> InferenceResult<Option<candle_nn::RmsNorm>> {
+    if !vb.contains_tensor(&format!("{prefix}.weight")) {
+        return Ok(None);
+    }
+    candle_nn::rms_norm(size, eps, vb.pp(prefix))
+        .map(Some)
+        .map_err(|e| InferenceError::ModelLoadError(format!("{prefix}: {e}")))
 }
 
 impl ShardBlock {
@@ -264,6 +291,13 @@ impl ShardBlock {
         let o_proj = candle_nn::linear_no_bias(q_dim, h, vb.pp("self_attn.o_proj"))
             .map_err(|e| InferenceError::ModelLoadError(format!("o_proj: {e}")))?;
 
+        // Per-head QK norms: present in Qwen3 (and Qwen2.5's descendants that
+        // copy it), absent in Llama/Mistral. Probed by name rather than by
+        // architecture string, so a checkpoint that adds them is picked up
+        // without a list to keep in sync.
+        let q_norm = head_norm(&vb, "self_attn.q_norm", cfg.head_dim, eps)?;
+        let k_norm = head_norm(&vb, "self_attn.k_norm", cfg.head_dim, eps)?;
+
         let gate_proj = candle_nn::linear_no_bias(h, inter, vb.pp("mlp.gate_proj"))
             .map_err(|e| InferenceError::ModelLoadError(format!("gate_proj: {e}")))?;
         let up_proj = candle_nn::linear_no_bias(h, inter, vb.pp("mlp.up_proj"))
@@ -277,6 +311,8 @@ impl ShardBlock {
             k_proj,
             v_proj,
             o_proj,
+            q_norm,
+            k_norm,
             post_attn_layernorm,
             gate_proj,
             up_proj,
@@ -335,6 +371,19 @@ impl ShardBlock {
             .map_err(InferenceError::from)?;
 
         let t_qkv = t0.elapsed();
+
+        // Per-head QK norm (Qwen3): RMSNorm over head_dim, applied to Q and K
+        // before RoPE — the order HuggingFace's Qwen3Attention uses. Applying
+        // it after RoPE, or not at all, gives degenerate attention: the
+        // un-normalised Q·K products grow with head_dim and softmax collapses.
+        let q = match self.q_norm.as_ref() {
+            Some(n) => n.forward(&q).map_err(InferenceError::from)?,
+            None => q,
+        };
+        let k = match self.k_norm.as_ref() {
+            Some(n) => n.forward(&k).map_err(InferenceError::from)?,
+            None => k,
+        };
 
         // Apply rotary position embeddings
         let t1 = Instant::now();
@@ -1225,6 +1274,108 @@ mod tests {
         let x1 = Tensor::randn(0f32, 1.0, (1, 1, h), &device).unwrap();
         let y1 = block.forward(&x1, 3, &mut kv_cache, &rope).unwrap();
         assert_eq!(y1.dims(), &[1, 1, h]);
+    }
+
+    /// Qwen3 ships a per-head RMSNorm over `head_dim` on both Q and K
+    /// (`self_attn.q_norm` / `self_attn.k_norm`); Llama-style checkpoints
+    /// have no such tensors. Both shapes must load, and when present the
+    /// norms must reach the forward pass — skipping them leaves Q·K
+    /// un-normalised, softmax collapses, and generation comes out as
+    /// garbage (observed on `Qwen/Qwen3-0.6B`: 56 such tensors, all
+    /// silently unused).
+    ///
+    /// Both blocks are loaded from one weight map, so a differing output is
+    /// attributable only to the norms. This pins *that* they are applied,
+    /// not *where*: placement — after the head reshape, before RoPE, as
+    /// HF's `Qwen3Attention` does — is not covered here.
+    #[cfg(not(feature = "flash-attn"))]
+    #[test]
+    fn qwen3_head_norms_are_optional_and_are_applied() {
+        let device = Device::Cpu;
+        let (h, q, kv, inter, hd) = (40, 32, 16, 64, 8);
+        let cfg = ShardConfig {
+            num_total_blocks: 1,
+            hidden_dim: h,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: hd,
+            intermediate_dim: inter,
+            vocab_size: 16,
+            rope_theta: 10000.0,
+            max_seq_len: 16,
+            rms_norm_eps: 1e-5,
+            dtype: DType::F32,
+        };
+        let w =
+            |rows: usize, cols: usize| Tensor::randn(0f32, 0.02, (rows, cols), &device).unwrap();
+        let base_weights = || {
+            let mut t = std::collections::HashMap::new();
+            t.insert(
+                "input_layernorm.weight".to_string(),
+                Tensor::ones(h, DType::F32, &device).unwrap(),
+            );
+            t.insert(
+                "post_attention_layernorm.weight".to_string(),
+                Tensor::ones(h, DType::F32, &device).unwrap(),
+            );
+            t.insert("self_attn.q_proj.weight".to_string(), w(q, h));
+            t.insert("self_attn.k_proj.weight".to_string(), w(kv, h));
+            t.insert("self_attn.v_proj.weight".to_string(), w(kv, h));
+            t.insert("self_attn.o_proj.weight".to_string(), w(h, q));
+            t.insert("mlp.gate_proj.weight".to_string(), w(inter, h));
+            t.insert("mlp.up_proj.weight".to_string(), w(inter, h));
+            t.insert("mlp.down_proj.weight".to_string(), w(h, inter));
+            t
+        };
+
+        // One weight map, used for both blocks. `Tensor::randn` draws fresh
+        // entropy each call, so loading twice would give the two blocks
+        // different q_proj/k_proj/… and any output difference below would be
+        // attributable to the weights rather than to the norms.
+        let base = base_weights();
+
+        // A Llama-style checkpoint: no head norms, nothing to apply.
+        let plain = ShardBlock::load(
+            VarBuilder::from_tensors(base.clone(), DType::F32, &device),
+            &cfg,
+        )
+        .expect("a checkpoint without head norms must load");
+        assert!(plain.q_norm.is_none(), "absent q_norm stays absent");
+        assert!(plain.k_norm.is_none(), "absent k_norm stays absent");
+
+        // A Qwen3-style checkpoint: the norms load, and change the output —
+        // loading them without applying them would be the same silent
+        // degradation as not loading them at all.
+        let mut with_norms = base;
+        with_norms.insert(
+            "self_attn.q_norm.weight".to_string(),
+            Tensor::ones(hd, DType::F32, &device).unwrap(),
+        );
+        with_norms.insert(
+            "self_attn.k_norm.weight".to_string(),
+            Tensor::ones(hd, DType::F32, &device).unwrap(),
+        );
+        let qwen3 = ShardBlock::load(
+            VarBuilder::from_tensors(with_norms, DType::F32, &device),
+            &cfg,
+        )
+        .expect("a checkpoint with head norms must load");
+        assert!(qwen3.q_norm.is_some(), "q_norm is loaded when present");
+        assert!(qwen3.k_norm.is_some(), "k_norm is loaded when present");
+
+        let rope = RopeCache::new(&cfg, &device).unwrap();
+        let x = Tensor::randn(0f32, 1.0, (1, 3, h), &device).unwrap();
+        let y_plain = plain.forward(&x, 0, &mut None, &rope).unwrap();
+        let y_qwen3 = qwen3.forward(&x, 0, &mut None, &rope).unwrap();
+        let diff = (y_plain - y_qwen3)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(diff > 0.0, "the head norms must reach the forward pass");
     }
 
     /// #301: a prompt sent as chunks gives the same output as one step. The
