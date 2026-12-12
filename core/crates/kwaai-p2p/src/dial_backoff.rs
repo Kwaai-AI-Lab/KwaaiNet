@@ -99,7 +99,8 @@ fn chain_text(error: &dyn std::error::Error) -> String {
 }
 
 /// The relay errors are matched by display text because the transport stack
-/// boxes them into `io::Error`.
+/// boxes them into `io::Error`. `the_matched_error_texts_are_pinned` fails on a
+/// libp2p upgrade that rewords them, so the match is re-checked by hand.
 fn classify_text(text: &str) -> Verdict {
     use libp2p::relay::{client::transport::Error, outbound::hop::ConnectError};
     if text.contains(&ConnectError::NoReservation.to_string()) {
@@ -598,6 +599,36 @@ mod tests {
             let text = e.to_string();
             let dial = DialError::Transport(vec![attempt(CIRCUIT_A, e)]);
             assert_eq!(classify(&dial), Verdict::Ignore, "{text}");
+        }
+    }
+
+    /// `classify_text` matches these by display text. A libp2p upgrade that
+    /// rewords one fails here, so the match (and the chain it reads through) is
+    /// re-checked rather than silently misclassifying. Update the strings only
+    /// after confirming the classifier still sees the new wording.
+    #[test]
+    fn the_matched_error_texts_are_pinned() {
+        let pinned = [
+            (
+                ConnectError::NoReservation.to_string(),
+                "Relay has no reservation for destination.",
+            ),
+            (
+                ConnectError::ResourceLimitExceeded.to_string(),
+                "Remote reported resource limit exceeded.",
+            ),
+            (
+                ConnectError::PermissionDenied.to_string(),
+                "Remote denied permission.",
+            ),
+            (
+                RelayError::ResponseFromBehaviourCanceled(futures::channel::oneshot::Canceled)
+                    .to_string(),
+                "Response from behaviour was canceled",
+            ),
+        ];
+        for (actual, expected) in pinned {
+            assert_eq!(actual, expected);
         }
     }
 
