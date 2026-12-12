@@ -20,8 +20,9 @@ use tokio::sync::oneshot;
 
 use self::serve::send_chain;
 use self::wire::*;
-use super::hop::{hidden_states_request, ChainPositionError};
+use super::hop::{hidden_states_request, kv_refusal, ChainPositionError, KvRefused};
 use super::star::forward_from;
+use super::StepKv;
 use crate::block_rpc::{InferenceRequest, InferenceResponse, ResponseType};
 use crate::display::print_warning;
 use crate::reputation::ReputationStore;
@@ -124,6 +125,7 @@ impl ChainOriginator {
         sink: Option<&dyn ProgressSink>,
         reputation: Option<Arc<Mutex<ReputationStore>>>,
         token_ctx: TokenContext,
+        kv: &mut StepKv,
     ) -> Result<InferenceResponse> {
         let step = self.next_step;
         self.next_step += 1;
@@ -183,6 +185,7 @@ impl ChainOriginator {
                 sink,
                 reputation,
                 token_ctx,
+                kv,
             )
             .await;
         }
@@ -200,6 +203,7 @@ impl ChainOriginator {
             }
         };
         emit_trace(sink, chain, our_peer_id, &result.trace, token_ctx);
+        report_trace(kv, &result.trace);
 
         match result.outcome {
             ChainOutcome::Done {
@@ -258,6 +262,7 @@ impl ChainOriginator {
                     sink,
                     reputation,
                     token_ctx,
+                    kv,
                 )
                 .await
             }
@@ -272,8 +277,7 @@ impl ChainOriginator {
         }
     }
 
-    /// A hop that may have touched its KV: blacklist it and let the caller
-    /// rebuild the path, exactly as a failed star hop does.
+    /// A hop that may have touched its KV: see [`hop_error`].
     fn hop_failed(
         &mut self,
         chain: &[BlockServerEntry],
@@ -282,17 +286,43 @@ impl ChainOriginator {
         block: u32,
         msg: &str,
     ) -> anyhow::Error {
-        let name = name_of(chain, peer);
-        self.fall_back(format!("hop {name} at block {block} failed: {msg}"));
-        if let Ok(id) = PeerId::from_bytes(peer) {
-            failed_peers.insert(id);
+        let (e, why) = hop_error(chain, failed_peers, peer, block, msg);
+        if let Some(why) = why {
+            self.fall_back(why);
         }
-        ChainPositionError {
-            block: block as usize,
-            message: format!("forward chain: hop {name} at block {block} failed: {msg}"),
-        }
-        .into()
+        e
     }
+}
+
+/// A failed hop's error, and why the run leaves the chain. A hop refusing for
+/// its session state is [`KvRefused`], as in star; any other is blacklisted.
+fn hop_error(
+    chain: &[BlockServerEntry],
+    failed_peers: &mut HashSet<PeerId>,
+    peer: &[u8],
+    block: u32,
+    msg: &str,
+) -> (anyhow::Error, Option<String>) {
+    let name = name_of(chain, peer);
+    if kv_refusal(msg).is_some() {
+        let message = format!("{name} at block {block}: {msg}");
+        let e = KvRefused {
+            block: block as usize,
+            message,
+        };
+        return (e.into(), None);
+    }
+    if let Ok(id) = PeerId::from_bytes(peer) {
+        failed_peers.insert(id);
+    }
+    let e = ChainPositionError {
+        block: block as usize,
+        message: format!("forward chain: hop {name} at block {block} failed: {msg}"),
+    };
+    (
+        e.into(),
+        Some(format!("hop {name} at block {block} failed: {msg}")),
+    )
 }
 
 /// Where star resumes after a `Partial` that blames `next`: the reporter is
@@ -329,6 +359,7 @@ fn done_reply(
         shape,
         data,
         error: None,
+        kv: None,
     }
 }
 
@@ -403,6 +434,15 @@ fn name_of(chain: &[BlockServerEntry], peer: &[u8]) -> String {
         })
 }
 
+/// Each traced hop's session state, as star would have collected it.
+fn report_trace(kv: &mut StepKv, trace: &[HopTrace]) {
+    for h in trace {
+        if let Ok(peer) = PeerId::from_bytes(&h.peer_id) {
+            kv.report(peer, h.start_block as usize, h.kv);
+        }
+    }
+}
+
 /// One `HopOk` per hop the step passed through. `ms` is that hop's compute:
 /// in a forward chain the originator times only the whole step.
 fn emit_trace(
@@ -431,6 +471,50 @@ fn emit_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain hop refusing for its session is a cache fallback, not a blacklist.
+    #[test]
+    fn a_kv_refusing_chain_hop_is_not_blacklisted() {
+        let peer = PeerId::random();
+        let mut failed = HashSet::new();
+        let msg = format!("compute: {}", kwaai_inference::kv::KV_MISS);
+        let (e, why) = hop_error(&[], &mut failed, &peer.to_bytes(), 16, &msg);
+        assert!(failed.is_empty() && why.is_none());
+        assert_eq!(e.downcast_ref::<KvRefused>().map(|k| k.block), Some(16));
+
+        let (e, why) = hop_error(&[], &mut failed, &peer.to_bytes(), 16, "boom");
+        assert!(failed.contains(&peer) && why.is_some());
+        assert!(e.downcast_ref::<ChainPositionError>().is_some());
+    }
+
+    /// Every traced hop's state reaches the originator's bookkeeping.
+    #[test]
+    fn a_chain_step_reports_each_hops_kv() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let kv = |len| kwaai_inference::kv::KvState {
+            len,
+            digest: [len as u8; 32],
+            expires_in_s: 600,
+        };
+        let hop = |p: PeerId, s, k| HopTrace {
+            peer_id: p.to_bytes(),
+            start_block: s,
+            end_block: s + 16,
+            fwd_ms: 1.0,
+            kv: k,
+        };
+        let mut step = StepKv::default();
+        report_trace(&mut step, &[hop(a, 0, Some(kv(9))), hop(b, 16, None)]);
+        assert_eq!(step.reported.len(), 2);
+        assert_eq!(
+            (step.reported[0].peer_id, step.reported[0].kv),
+            (a, Some(kv(9)))
+        );
+        assert_eq!(
+            (step.reported[1].start_block, step.reported[1].kv),
+            (16, None)
+        );
+    }
 
     const NONCE: [u8; 16] = [5; 16];
     const ROUTE: [&[u8]; 3] = [&[1], &[2], &[3]];
@@ -541,6 +625,7 @@ mod tests {
                 shape: vec![1, 1, 2],
                 data: vec![0; 4],
                 sample: Some(GREEDY),
+                expect_kv: None,
             },
             start_block: 16,
             route: vec![],
@@ -575,6 +660,7 @@ mod tests {
             shape,
             data,
             error: None,
+            kv: None,
         })
         .await;
         assert_eq!(resp.response_type, ResponseType::TokenId);
@@ -595,6 +681,7 @@ mod tests {
             shape,
             data,
             error: None,
+            kv: None,
         })
         .await;
         assert_eq!(resp.response_type, ResponseType::Logits);

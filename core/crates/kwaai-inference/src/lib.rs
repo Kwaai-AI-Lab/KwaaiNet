@@ -32,6 +32,7 @@
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod kv;
 pub mod loader;
 pub mod model;
 pub mod shard;

@@ -9,9 +9,10 @@ use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 
 use super::hop::{
-    classify_hop_failure, hidden_states_request, hop_candidates, ChainPositionError,
+    classify_hop_failure, hidden_states_request, hop_candidates, ChainPositionError, KvRefused,
     HOP_TIMEOUT_MARKER,
 };
+use super::StepKv;
 use crate::block_rpc::{call_block_forward, InferenceRequest};
 use crate::display::print_warning;
 use crate::reputation::{now_secs, PeerObservation, ReputationStore};
@@ -24,7 +25,8 @@ use crate::shard_cmd::{
 /// activation tensor through each subsequent hop until the last returns
 /// logits. `chain` is normally a pinned path, which is followed as planned;
 /// see [`hop_candidates`] for how a hop is chosen and why a failed hop makes
-/// the caller rebuild the path rather than this loop skipping ahead.
+/// the caller rebuild the path rather than this loop skipping ahead. Each
+/// hop gets its `kv.expect` and reports into `kv.reported`.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_through_chain(
     client: &mut P2PClient,
@@ -39,6 +41,7 @@ pub async fn forward_through_chain(
     sink: Option<&dyn ProgressSink>,
     reputation: Option<Arc<std::sync::Mutex<ReputationStore>>>,
     token_ctx: TokenContext,
+    kv: &mut StepKv,
 ) -> Result<crate::block_rpc::InferenceResponse> {
     forward_from(
         client,
@@ -54,6 +57,7 @@ pub async fn forward_through_chain(
         sink,
         reputation,
         token_ctx,
+        kv,
     )
     .await
 }
@@ -76,6 +80,7 @@ pub(super) async fn forward_from(
     sink: Option<&dyn ProgressSink>,
     reputation: Option<Arc<std::sync::Mutex<ReputationStore>>>,
     token_ctx: TokenContext,
+    kv: &mut StepKv,
 ) -> Result<crate::block_rpc::InferenceResponse> {
     use crate::block_rpc::InferenceResponse;
 
@@ -110,6 +115,7 @@ pub(super) async fn forward_from(
                     .token(token_ctx)
                     .candidate(cand_idx)
             });
+            request.expect_kv = kv.expect_for(&candidate.peer_id, candidate.start_block);
             let hop_start = std::time::Instant::now();
             let result = tokio::time::timeout(HOP_TIMEOUT, async {
                 call_block_forward(client, &candidate.peer_id, &request).await
@@ -151,6 +157,7 @@ pub(super) async fn forward_from(
                             .ms(hop_ms)
                             .ok(true)
                     });
+                    kv.report(candidate.peer_id, candidate.start_block, resp.kv);
                     pos = candidate.end_block;
                     if pos < total_blocks {
                         request = hidden_states_request(
@@ -166,8 +173,14 @@ pub(super) async fn forward_from(
                     break;
                 }
                 Err(e) => {
-                    // Record failed hop in local reputation store.
-                    if let Some(ref rep) = reputation {
+                    let err_str = format!("{e:#}");
+                    let kind = classify_hop_failure(&err_str);
+                    // Record failed hop in local reputation store; a stale
+                    // session says nothing about the peer.
+                    if let Some(rep) = reputation
+                        .as_ref()
+                        .filter(|_| kind != HopFailureKind::KvStale)
+                    {
                         if let Ok(mut store) = rep.lock() {
                             store.record(
                                 &candidate.peer_id.to_base58(),
@@ -183,8 +196,6 @@ pub(super) async fn forward_from(
                             );
                         }
                     }
-                    let err_str = format!("{e:#}");
-                    let kind = classify_hop_failure(&err_str);
                     emit_progress(sink, || {
                         InferenceProgress::new(token_ctx.started, ProgressPhase::HopFailed)
                             .peer(candidate, is_self)
@@ -199,6 +210,17 @@ pub(super) async fn forward_from(
                     // handler registered — blacklist for the session.
                     // Transient stream errors are NOT blacklisted: the peer may recover.
                     match kind {
+                        // Its session is gone or differs: every other server lacks it too.
+                        HopFailureKind::KvStale => {
+                            return Err(KvRefused {
+                                block: pos,
+                                message: format!(
+                                    "{} at block {pos}: {err_str}",
+                                    candidate.public_name
+                                ),
+                            }
+                            .into());
+                        }
                         HopFailureKind::NoHandler => {
                             failed_peers.insert(candidate.peer_id);
                             print_warning(&format!(
