@@ -1041,7 +1041,7 @@ pub fn parse_conversation<'a>(
     match turns.last() {
         None => Err("the conversation has no turns".into()),
         Some(t) if t.role != last => Err(format!("the last turn must be the {}'s", last.as_str())),
-        Some(t) if continue_final && t.content.is_empty() => {
+        Some(t) if continue_final && t.content.trim().is_empty() => {
             Err("there is no assistant reply to continue".into())
         }
         Some(_) => Ok(turns),
@@ -1064,7 +1064,7 @@ pub fn parse_conversation<'a>(
 ///   already starts with `[INST]` is sent unchanged, so callers that wrap it
 ///   by hand are not wrapped twice.
 /// - Anything else: the contents, separated by blank lines — best effort, as
-///   a base model has no turns to mark.
+///   a base model has no turns to mark. An open reply follows with no separator.
 pub(crate) fn format_chat(has_token: impl Fn(&str) -> bool, turns: &[Turn]) -> String {
     let (closed, open) = match turns.split_last() {
         Some((t, rest)) if t.role == Role::Assistant => (rest, t.content.as_str()),
@@ -1113,8 +1113,8 @@ pub(crate) fn format_chat(has_token: impl Fn(&str) -> bool, turns: &[Turn]) -> S
             }
         }
     } else {
-        let contents: Vec<&str> = turns.iter().map(|t| t.content.as_str()).collect();
-        s = contents.join("\n\n");
+        let contents: Vec<&str> = closed.iter().map(|t| t.content.as_str()).collect();
+        s = contents.join("\n\n") + open;
     }
     s
 }
@@ -2078,8 +2078,8 @@ fn encode_prompt(
 
 /// Options for [`run_streaming`].
 pub struct ShardRunOptions {
-    /// Conversation to render and answer, ending on a user turn — see
-    /// [`parse_conversation`].
+    /// Conversation to render and answer, ending on a user turn — or on the
+    /// assistant reply to continue — see [`parse_conversation`].
     pub turns: Vec<Turn>,
     /// HF model id override. `None` means use `config.model`.
     pub model: Option<String>,
@@ -5311,7 +5311,7 @@ mod tests {
     }
 
     /// Continuing renders exactly the original prompt plus the partial reply,
-    /// so the model resumes mid-answer and the KV cache prefix still matches.
+    /// so the model resumes mid-answer from the text it was given.
     #[test]
     fn format_chat_leaves_a_continued_reply_open() {
         let mut cont = MULTI.to_vec();
@@ -5322,6 +5322,7 @@ mod tests {
             vocab(&["<|im_start|>", "<|im_end|>"]),
             vocab(&["[INST]", "[/INST]"]),
             vocab(&["[INST]", "[/INST]", "[SYSTEM_PROMPT]"]),
+            vocab(&["<s>"]),
         ] {
             assert_eq!(
                 format_chat(&v, &cont),
@@ -5358,7 +5359,7 @@ mod tests {
         let cont = |t: &[(&'static str, &'static str)]| parse_conversation(t.iter().copied(), true);
         assert!(cont(&[("user", "a"), ("assistant", "b")]).is_ok());
         assert!(cont(&[("user", "a")]).unwrap_err().contains("last turn"));
-        assert!(cont(&[("user", "a"), ("assistant", "")])
+        assert!(cont(&[("user", "a"), ("assistant", " \n")])
             .unwrap_err()
             .contains("no assistant reply"));
         assert!(cont(&[("assistant", "b")])
