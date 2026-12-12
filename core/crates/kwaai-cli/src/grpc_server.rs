@@ -2059,13 +2059,14 @@ async fn spawn_session_generate(
 /// The conversation a ShardRun asks for: `messages` when set, else `content`
 /// as one user turn (`role` has always been ignored there).
 fn shard_run_turns(req: &ShardRunRequest) -> Result<Vec<crate::shard_cmd::Turn>, String> {
-    if req.messages.is_empty() {
+    if req.messages.is_empty() && !req.continue_final {
         return Ok(vec![crate::shard_cmd::Turn::user(req.content.as_str())]);
     }
     crate::shard_cmd::parse_conversation(
         req.messages
             .iter()
             .map(|m| (m.role.as_str(), m.content.as_str())),
+        req.continue_final,
     )
 }
 
@@ -2173,7 +2174,7 @@ async fn spawn_session_shard_run(
                                 break;
                             }
                         }
-                        Some(crate::shard_cmd::ShardRunEvent::Done) => {
+                        Some(crate::shard_cmd::ShardRunEvent::Done(reason)) => {
                             // Emit a final done=true token so multi-token
                             // clients can flush their UI state, then the
                             // structural Done terminator for the op id.
@@ -2183,7 +2184,7 @@ async fn spawn_session_shard_run(
                                     body: Some(server_frame::Body::Token(ChatToken {
                                         text: String::new(),
                                         done: true,
-                                        finish_reason: Some("stop".to_string()),
+                                        finish_reason: Some(reason.as_str().to_string()),
                                     })),
                                 }))
                                 .await;
@@ -5010,6 +5011,7 @@ mod tests {
                 conversation_id: None,
                 events: true,
                 messages: vec![],
+                continue_final: false,
             })),
         })
         .await
@@ -5080,6 +5082,7 @@ mod tests {
                 conversation_id: None,
                 events: false,
                 messages: vec![],
+                continue_final: false,
             })),
         })
         .await
@@ -5132,6 +5135,7 @@ mod tests {
             conversation_id: None,
             events: false,
             messages,
+            continue_final: false,
         }
     }
 
@@ -5154,6 +5158,20 @@ mod tests {
         let turns = shard_run_turns(&req).unwrap();
         assert_eq!(turns.len(), 3);
         assert_eq!(turns[1].role, crate::shard_cmd::Role::Assistant);
+    }
+
+    #[test]
+    fn shard_run_continue_final_ends_on_the_assistant() {
+        let mut req = shard_run("", vec![turn("user", "first"), turn("assistant", "par")]);
+        assert!(
+            shard_run_turns(&req).is_err(),
+            "assistant-last needs the flag"
+        );
+        req.continue_final = true;
+        let turns = shard_run_turns(&req).unwrap();
+        assert_eq!(turns[1].role, crate::shard_cmd::Role::Assistant);
+        req.messages.clear();
+        assert!(shard_run_turns(&req).is_err(), "nothing to continue");
     }
 
     /// A conversation no template can render is refused before any routing.

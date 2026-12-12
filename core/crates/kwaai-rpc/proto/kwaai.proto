@@ -382,7 +382,12 @@ message ShardRunRequest {
     // Also set role/content to that last turn: an older daemon answers it alone.
     repeated ChatTurn messages = 6;
 
-    // 7-15 reserved for high-frequency metadata.
+    // messages ends on a partial assistant reply (cut off at max_tokens):
+    // generate more of it instead of a new answer. Streams only the new text.
+    // A daemon predating this field rejects the assistant-last messages.
+    bool continue_final = 7;
+
+    // 8-15 reserved for high-frequency metadata.
     // 16+ reserved for sampling controls / routing hints.
 }
 

@@ -73,6 +73,7 @@ fn client_frame_shard_run_roundtrip() {
         conversation_id: None,
         events: false,
         messages: vec![],
+        continue_final: false,
     };
     let decoded = encode_decode_client_frame(client_frame::Body::ShardRun(req));
     if let Some(client_frame::Body::ShardRun(s)) = decoded.body {
@@ -101,6 +102,7 @@ fn client_frame_shard_run_events_flag_roundtrip() {
         conversation_id: None,
         events: true,
         messages: vec![],
+        continue_final: false,
     };
     let decoded = encode_decode_client_frame(client_frame::Body::ShardRun(req));
     if let Some(client_frame::Body::ShardRun(s)) = decoded.body {
@@ -134,10 +136,12 @@ fn client_frame_shard_run_messages_roundtrip() {
         conversation_id: None,
         events: false,
         messages: messages.clone(),
+        continue_final: true,
     };
     let decoded = encode_decode_client_frame(client_frame::Body::ShardRun(req));
     if let Some(client_frame::Body::ShardRun(s)) = decoded.body {
         assert_eq!(s.messages, messages);
+        assert!(s.continue_final);
     } else {
         panic!("wrong variant");
     }
