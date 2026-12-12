@@ -1,5 +1,5 @@
-//! Dial backoff through the full service: a failed routed dial suppresses the
-//! next DHT lookup, but an explicit request still gets one dial.
+//! Dial backoff through the full service: a backed-off peer gets one routed
+//! dial and one lookup per window, and the backoff refuses no other dial.
 
 use std::time::Duration;
 
@@ -65,29 +65,6 @@ async fn a_peer_the_dht_could_not_find_is_not_looked_up_again() {
     );
 }
 
-#[tokio::test]
-async fn an_explicit_request_still_dials_a_backed_off_peer_once() {
-    let (a, _a_task, _) = spawn_isolated();
-    let (b, _b_task, b_id) = spawn_isolated();
-    let b_addr = first_listen_addr(&b).await;
-
-    // A dead address puts B in backoff.
-    within(
-        "the failing connect",
-        a.connect_peer_with_addrs(b_id, vec!["/ip4/127.0.0.1/tcp/1".parse().unwrap()]),
-    )
-    .await
-    .expect_err("nothing listens on port 1");
-
-    let connected = within(
-        "the connect through the backoff",
-        a.connect_peer_with_addrs(b_id, vec![b_addr]),
-    )
-    .await
-    .expect("an explicit request with a good address must get its dial");
-    assert_eq!(connected, b_id);
-}
-
 async fn connected(handle: &NetworkHandle, peer: PeerId) -> bool {
     handle
         .list_peers()
@@ -107,12 +84,16 @@ async fn dialed_out(handle: &NetworkHandle, peer: PeerId) -> bool {
         .any(|p| p.peer_id == peer && p.direction == kwaai_p2p::Direction::Outbound)
 }
 
-/// Put `peer` in A's backoff with a dial to a port nothing listens on, then
-/// file its real address in A's routing table for kad to find.
+/// Put `peer` in A's routed backoff with its window's dial and lookup spent:
+/// a routed connect whose only address is a port nothing listens on, then
+/// file its real address in A's routing table.
 async fn back_off_then_table(a: &NetworkHandle, peer: PeerId, real: Multiaddr) {
+    a.add_kad_address(peer, "/ip4/127.0.0.1/tcp/1".parse().unwrap())
+        .await
+        .expect("seed the dead address");
     within(
-        "the failing connect",
-        a.connect_peer_with_addrs(peer, vec!["/ip4/127.0.0.1/tcp/1".parse().unwrap()]),
+        "the failing routed connect",
+        a.connect_peer(&format!("/p2p/{peer}")),
     )
     .await
     .expect_err("nothing listens on port 1");
@@ -122,24 +103,52 @@ async fn back_off_then_table(a: &NetworkHandle, peer: PeerId, real: Multiaddr) {
 }
 
 #[tokio::test]
-async fn a_walk_may_not_dial_a_backed_off_peer_but_the_service_may() {
+async fn routed_requests_in_a_backoff_window_do_not_dial_again() {
     let (a, _a_task, _) = spawn_isolated();
     let (b, _b_task, b_id) = spawn_isolated();
     let b_addr = first_listen_addr(&b).await;
     back_off_then_table(&a, b_id, b_addr.clone()).await;
 
-    // kad's walk would dial B from the routing table; the gate must refuse it.
-    a.bootstrap(vec![]).await.expect("bootstrap starts");
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // B's real address is in the table now, so any dial would connect.
+    let bare = format!("/p2p/{b_id}");
+    for n in 0..4 {
+        let err = within("a routed request in the window", a.connect_peer(&bare))
+            .await
+            .expect_err("the window's dial is spent");
+        assert!(err.to_string().contains("suppressed"), "request {n}: {err}");
+    }
     assert!(
-        !dialed_out(&a, b_id).await,
-        "a walk-originated dial reached a peer in backoff"
+        !connected(&a, b_id).await,
+        "a request in the backoff window dialed B"
     );
 
-    let explicit = format!("{b_addr}/p2p/{b_id}");
-    within("the explicit connect", a.connect_peer(&explicit))
-        .await
-        .expect("a service dial is exempt from the backoff");
+    // Positive control: addresses the caller supplies are new evidence and get a dial.
+    let connected_to = within(
+        "the connect with supplied addresses",
+        a.connect_peer_with_addrs(b_id, vec![b_addr]),
+    )
+    .await
+    .expect("supplied addresses must get their dial");
+    assert_eq!(connected_to, b_id);
+}
+
+#[tokio::test]
+async fn a_routed_backoff_refuses_no_other_dial() {
+    let (a, _a_task, _) = spawn_isolated();
+    let (b, _b_task, b_id) = spawn_isolated();
+    let b_addr = first_listen_addr(&b).await;
+    back_off_then_table(&a, b_id, b_addr.clone()).await;
+
+    // kad's walk dials B from the routing table; the routed backoff is no gate on it.
+    a.bootstrap(vec![]).await.expect("bootstrap starts");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !dialed_out(&a, b_id).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a walk dial was held back by the routed backoff"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
@@ -161,14 +170,12 @@ async fn an_inbound_connection_clears_the_backoff() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Proven alive, so kad's walk may dial B again.
-    a.bootstrap(vec![]).await.expect("bootstrap starts");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !dialed_out(&a, b_id).await {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the walk was still refused after B connected in"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // Proven alive, so a routed request dials B again.
+    let reached = within(
+        "the routed connect",
+        a.connect_peer(&format!("/p2p/{b_id}")),
+    )
+    .await
+    .expect("the backoff ended when B connected in");
+    assert_eq!(reached, b_id);
 }

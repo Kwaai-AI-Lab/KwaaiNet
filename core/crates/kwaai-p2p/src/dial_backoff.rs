@@ -1,52 +1,65 @@
-//! Per-peer dial backoff: a negative cache of peers whose dials failed, so a
-//! kad walk stops re-dialing (and spending relay circuits on) the same dead peers.
-//! Service-originated dials are [`Behaviour::exempt`]; they carry their own policy.
+//! Dial backoff bookkeeping: a negative cache of things whose dials failed.
+//!
+//! It is fed only by evidence about the thing it is keyed on, and consulted only
+//! where that evidence applies, so there is no swarm-wide gate:
+//!
+//! - Per address, in [`crate::kad_dials`]: a kad walk dials a peer's direct
+//!   addresses only, so a failed walk dial says those addresses did not answer.
+//!   The next walk leaves them out, and is refused if nothing else is left.
+//! - Per peer, in the service's routed path: a routed dial tries every address
+//!   we know for the peer, and a lookup that finds no address says the DHT does
+//!   not know it either. A backed-off peer gets one routed dial and one lookup
+//!   per window.
+//!
+//! Dials of any other origin (LAN, kad's bucket liveness check, dial-on-demand
+//! in the request behaviours, dcutr, the relay client) are neither refused nor
+//! counted.
 
-use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
-use std::fmt;
-use std::task::{Context, Poll};
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::time::{Duration, Instant};
 
-use libp2p::core::{transport::PortUse, Endpoint};
-use libp2p::swarm::{
-    behaviour::{ConnectionClosed, ConnectionEstablished, DialFailure, FromSwarm},
-    dummy, ConnectionDenied, ConnectionId, DialError, NetworkBehaviour, THandler, THandlerInEvent,
-    THandlerOutEvent, ToSwarm,
-};
-use libp2p::{Multiaddr, PeerId};
+use libp2p::core::transport::TransportError;
+use libp2p::swarm::DialError;
+use libp2p::Multiaddr;
 
-/// First backoff for a peer we have connected to before.
+/// First backoff for something we have connected to before.
 pub const SEEN_BASE: Duration = Duration::from_secs(30);
-/// First backoff for a peer we have never connected to: no evidence it exists.
+/// First backoff for something we have never connected to: no evidence it exists.
 pub const UNSEEN_BASE: Duration = Duration::from_secs(2 * 60);
 /// Floor once a relay says the peer holds no reservation there.
 pub const GONE_FLOOR: Duration = Duration::from_secs(10 * 60);
 /// Ceiling on any backoff.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
-/// Peers tracked at once, per map; a memory bound, oldest out.
+/// Keys tracked at once, per map; a memory bound, oldest out.
 const MAX_TRACKED: usize = 4096;
 
-/// What a failed dial says about the peer.
+/// What a failed dial says about its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Says nothing about the peer (our own refusal, a dial condition, no addresses).
+    /// Says nothing about the target (our own refusal, a dial condition, no addresses).
     Ignore,
-    /// The peer did not answer.
+    /// The target did not answer.
     Failed,
     /// A relay reported no reservation for the peer: it has most likely left.
     Gone,
 }
 
-/// Classify a dial error. Gone only if every address said so; relay-side refusals
+/// What opened, or fell inside, a backoff window; it spends that window's one of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// A dial failed.
+    Dial,
+    /// A DHT lookup found no address.
+    Lookup,
+}
+
+/// Classify a whole dial. Gone only if every address said so; relay-side refusals
 /// and wrong-peer answers are about the relay or the address, not the peer.
 pub fn classify(error: &DialError) -> Verdict {
-    let DialError::Transport(attempts) = error else {
-        return Verdict::Ignore;
-    };
-    let verdicts: Vec<Verdict> = attempts
-        .iter()
-        .map(|(_, e)| classify_text(&chain_text(e)))
+    let verdicts: Vec<Verdict> = attempt_verdicts(error)
+        .into_iter()
+        .map(|(_, v)| v)
         .collect();
     if !verdicts.is_empty() && verdicts.iter().all(|v| *v == Verdict::Gone) {
         Verdict::Gone
@@ -55,6 +68,22 @@ pub fn classify(error: &DialError) -> Verdict {
     } else {
         Verdict::Ignore
     }
+}
+
+/// Each address a dial tried, with what its error says about it. Empty for
+/// errors that name no address (refusals, dial conditions, wrong peer id).
+pub fn attempt_verdicts(error: &DialError) -> Vec<(Multiaddr, Verdict)> {
+    let DialError::Transport(attempts) = error else {
+        return Vec::new();
+    };
+    attempts
+        .iter()
+        .map(|(addr, e)| (addr.clone(), classify_attempt(e)))
+        .collect()
+}
+
+fn classify_attempt(error: &TransportError<std::io::Error>) -> Verdict {
+    classify_text(&chain_text(error))
 }
 
 /// One address's error, with its whole source chain.
@@ -69,6 +98,8 @@ fn chain_text(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// The relay errors are matched by display text because the transport stack
+/// boxes them into `io::Error`.
 fn classify_text(text: &str) -> Verdict {
     use libp2p::relay::{client::transport::Error, outbound::hop::ConnectError};
     if text.contains(&ConnectError::NoReservation.to_string()) {
@@ -92,90 +123,130 @@ struct Entry {
     until: Instant,
     /// Whether this window's one DHT lookup has been used.
     lookup_spent: bool,
+    /// Whether this window's one dial has been used.
+    dial_spent: bool,
 }
 
-/// The backoff bookkeeping, with time passed in so it can be tested.
-#[derive(Debug, Default)]
-pub struct DialBackoff {
-    entries: HashMap<PeerId, Entry>,
-    /// Peers we have held a connection to, with when it was last established.
-    seen: HashMap<PeerId, Instant>,
-    /// Peers with a live connection: a dial to them is never refused.
-    connected: HashMap<PeerId, usize>,
+/// The backoff bookkeeping for keys of type `K` (a peer id or an address), with
+/// time passed in so it can be tested.
+#[derive(Debug)]
+pub struct DialBackoff<K> {
+    entries: HashMap<K, Entry>,
+    /// Keys we have held a connection to, with when it was last established.
+    seen: HashMap<K, Instant>,
+    /// Keys with a live connection: never in backoff.
+    connected: HashMap<K, usize>,
 }
 
-impl DialBackoff {
-    /// How long until `peer` may be dialed again, if it is in backoff.
-    pub fn remaining(&self, peer: &PeerId, now: Instant) -> Option<Duration> {
-        if self.connected.contains_key(peer) {
+impl<K> Default for DialBackoff<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            seen: HashMap::new(),
+            connected: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone> DialBackoff<K> {
+    /// How long until `key` may be dialed again, if it is in backoff.
+    pub fn remaining(&self, key: &K, now: Instant) -> Option<Duration> {
+        if self.connected.contains_key(key) {
             return None;
         }
-        let until = self.entries.get(peer)?.until;
+        let until = self.entries.get(key)?.until;
         (now < until).then(|| until - now)
     }
 
-    /// Count a failure for `peer`, returning the backoff it now serves. A failure
-    /// inside a running window does not extend it; `lookup` marks the window's lookup used.
+    /// Count a failure for `key`, returning the backoff it now serves. A failure
+    /// inside a running window does not extend it; either way `cause` spends
+    /// the window's dial or lookup.
     pub fn record_failure(
         &mut self,
-        peer: PeerId,
+        key: K,
         verdict: Verdict,
-        lookup: bool,
+        cause: Cause,
         now: Instant,
     ) -> Duration {
-        if verdict == Verdict::Ignore || self.connected.contains_key(&peer) {
+        if verdict == Verdict::Ignore || self.connected.contains_key(&key) {
             return Duration::ZERO;
         }
-        if let Some(entry) = self.entries.get_mut(&peer).filter(|e| now < e.until) {
-            entry.lookup_spent |= lookup;
+        if let Some(entry) = self.entries.get_mut(&key).filter(|e| now < e.until) {
+            entry.spend(cause);
             return entry.until - now;
         }
-        let seen = self.seen.contains_key(&peer);
-        // A peer quiet for a full cap past its last window starts the schedule over.
-        let failures = match self.entries.get(&peer) {
+        let seen = self.seen.contains_key(&key);
+        // A key quiet for a full cap past its last window starts the schedule over.
+        let failures = match self.entries.get(&key) {
             Some(e) if now < e.until + MAX_BACKOFF => e.failures + 1,
             _ => 1,
         };
         let delay = backoff_for(failures, seen, verdict == Verdict::Gone);
         self.prune(now);
-        self.entries.insert(
-            peer,
-            Entry {
-                failures,
-                until: now + delay,
-                lookup_spent: lookup,
-            },
-        );
+        let mut entry = Entry {
+            failures,
+            until: now + delay,
+            lookup_spent: false,
+            dial_spent: false,
+        };
+        entry.spend(cause);
+        self.entries.insert(key, entry);
         delay
     }
 
-    /// Take the current window's one DHT lookup, if it is still unused.
-    pub fn take_lookup(&mut self, peer: &PeerId, now: Instant) -> bool {
-        match self.entries.get_mut(peer) {
-            Some(e) if now < e.until && !e.lookup_spent => {
-                e.lookup_spent = true;
-                true
+    /// Whether `key` may be dialed now: not in backoff, or its window's dial is unused.
+    pub fn can_dial(&self, key: &K, now: Instant) -> bool {
+        self.open_window(key, now).is_none_or(|e| !e.dial_spent)
+    }
+
+    /// Whether a lookup for `key` may run now: not in backoff, or its window's lookup is unused.
+    pub fn can_lookup(&self, key: &K, now: Instant) -> bool {
+        self.open_window(key, now).is_none_or(|e| !e.lookup_spent)
+    }
+
+    /// Mark the running window's dial or lookup used; nothing outside a window.
+    pub fn spend(&mut self, key: &K, cause: Cause, now: Instant) {
+        if self.remaining(key, now).is_some() {
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.spend(cause);
             }
-            _ => false,
         }
     }
 
-    /// A connection to `peer` was established: it is alive, forget its failures.
-    pub fn on_connected(&mut self, peer: PeerId, now: Instant) {
-        self.entries.remove(&peer);
-        *self.connected.entry(peer).or_default() += 1;
-        if self.seen.len() >= MAX_TRACKED && !self.seen.contains_key(&peer) {
+    /// Give the running window's dial or lookup back, for new evidence.
+    pub fn grant(&mut self, key: &K, cause: Cause, now: Instant) {
+        if self.remaining(key, now).is_some() {
+            if let Some(entry) = self.entries.get_mut(key) {
+                match cause {
+                    Cause::Dial => entry.dial_spent = false,
+                    Cause::Lookup => entry.lookup_spent = false,
+                }
+            }
+        }
+    }
+
+    fn open_window(&self, key: &K, now: Instant) -> Option<&Entry> {
+        self.remaining(key, now)?;
+        self.entries.get(key)
+    }
+
+    /// A connection to `key` was established: it is alive, forget its failures.
+    pub fn on_connected(&mut self, key: K, now: Instant) {
+        self.entries.remove(&key);
+        *self.connected.entry(key.clone()).or_default() += 1;
+        if self.seen.len() >= MAX_TRACKED && !self.seen.contains_key(&key) {
             evict_oldest(&mut self.seen);
         }
-        self.seen.insert(peer, now);
+        self.seen.insert(key, now);
     }
 
-    /// One connection to `peer` closed; `remaining` is how many are still open.
-    pub fn on_closed(&mut self, peer: &PeerId, remaining: usize) {
-        if remaining == 0 {
-            self.connected.remove(peer);
-        } else {
-            self.connected.insert(*peer, remaining);
+    /// One connection to `key` closed; call once per [`Self::on_connected`].
+    pub fn on_closed(&mut self, key: &K) {
+        if let Some(n) = self.connected.get_mut(key) {
+            *n -= 1;
+            if *n == 0 {
+                self.connected.remove(key);
+            }
         }
     }
 
@@ -192,7 +263,7 @@ impl DialBackoff {
                 .entries
                 .iter()
                 .min_by_key(|(_, e)| e.until)
-                .map(|(p, _)| *p)
+                .map(|(k, _)| k.clone())
             else {
                 break;
             };
@@ -201,8 +272,21 @@ impl DialBackoff {
     }
 }
 
-fn evict_oldest(map: &mut HashMap<PeerId, Instant>) {
-    if let Some(oldest) = map.iter().min_by_key(|(_, at)| **at).map(|(p, _)| *p) {
+impl Entry {
+    fn spend(&mut self, cause: Cause) {
+        match cause {
+            Cause::Dial => self.dial_spent = true,
+            Cause::Lookup => self.lookup_spent = true,
+        }
+    }
+}
+
+fn evict_oldest<K: Hash + Eq + Clone>(map: &mut HashMap<K, Instant>) {
+    if let Some(oldest) = map
+        .iter()
+        .min_by_key(|(_, at)| **at)
+        .map(|(k, _)| k.clone())
+    {
         map.remove(&oldest);
     }
 }
@@ -219,199 +303,12 @@ pub fn backoff_for(failures: u32, seen: bool, gone: bool) -> Duration {
     }
 }
 
-/// Why a dial was refused.
-#[derive(Debug)]
-pub struct InBackoff {
-    pub peer: PeerId,
-    pub remaining: Duration,
-}
-
-impl fmt::Display for InBackoff {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} is in dial backoff for another {}s after failed dials",
-            self.peer,
-            self.remaining.as_secs()
-        )
-    }
-}
-
-impl std::error::Error for InBackoff {}
-
-/// The swarm-facing gate over [`DialBackoff`].
-#[derive(Debug, Default)]
-pub struct Behaviour {
-    state: DialBackoff,
-    exempt: HashSet<ConnectionId>,
-    /// Relays an exempt circuit dial needs, held until that dial resolves.
-    relay_holds: HashMap<ConnectionId, Vec<PeerId>>,
-    /// Targets of our own lookups: the walk must be free to dial the peer it seeks.
-    sought: HashMap<PeerId, usize>,
-}
-
-impl Behaviour {
-    /// Let the dial with `id` through regardless of backoff. Must be followed by
-    /// [`Self::clear_exempt`] once `Swarm::dial` returns.
-    pub fn exempt(&mut self, id: ConnectionId) {
-        self.exempt.insert(id);
-    }
-
-    /// Let the relay client's own dials to `relays` through until dial `id` resolves.
-    pub fn hold_relays(&mut self, id: ConnectionId, relays: Vec<PeerId>) {
-        if relays.is_empty() {
-            return;
-        }
-        for relay in &relays {
-            self.seek(*relay);
-        }
-        self.release_relays(id);
-        self.relay_holds.insert(id, relays);
-    }
-
-    /// End the hold for dial `id`; idempotent.
-    pub fn release_relays(&mut self, id: ConnectionId) {
-        for relay in self.relay_holds.remove(&id).unwrap_or_default() {
-            self.unseek(&relay);
-        }
-    }
-
-    pub fn clear_exempt(&mut self, id: ConnectionId) {
-        self.exempt.remove(&id);
-    }
-
-    /// Let any dial to `peer` through until a matching [`Self::unseek`].
-    pub fn seek(&mut self, peer: PeerId) {
-        *self.sought.entry(peer).or_default() += 1;
-    }
-
-    pub fn unseek(&mut self, peer: &PeerId) {
-        if let Some(n) = self.sought.get_mut(peer) {
-            *n -= 1;
-            if *n == 0 {
-                self.sought.remove(peer);
-            }
-        }
-    }
-
-    /// See [`DialBackoff::remaining`].
-    pub fn remaining(&self, peer: &PeerId) -> Option<Duration> {
-        self.state.remaining(peer, Instant::now())
-    }
-
-    /// Count a lookup for `peer` that found no address to dial.
-    pub fn record_lookup_failure(&mut self, peer: PeerId) -> Duration {
-        self.state
-            .record_failure(peer, Verdict::Failed, true, Instant::now())
-    }
-
-    /// See [`DialBackoff::take_lookup`].
-    pub fn take_lookup(&mut self, peer: &PeerId) -> bool {
-        self.state.take_lookup(peer, Instant::now())
-    }
-}
-
-impl NetworkBehaviour for Behaviour {
-    type ConnectionHandler = dummy::ConnectionHandler;
-    type ToSwarm = Infallible;
-
-    fn handle_established_inbound_connection(
-        &mut self,
-        _: ConnectionId,
-        _: PeerId,
-        _: &Multiaddr,
-        _: &Multiaddr,
-    ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(dummy::ConnectionHandler)
-    }
-
-    fn handle_pending_outbound_connection(
-        &mut self,
-        connection_id: ConnectionId,
-        maybe_peer: Option<PeerId>,
-        _: &[Multiaddr],
-        _: Endpoint,
-    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
-        if self.exempt.contains(&connection_id) {
-            return Ok(vec![]);
-        }
-        let Some(peer) = maybe_peer.filter(|p| !self.sought.contains_key(p)) else {
-            return Ok(vec![]);
-        };
-        match self.state.remaining(&peer, Instant::now()) {
-            Some(remaining) => {
-                tracing::trace!(%peer, secs = remaining.as_secs(), "dial refused: peer in backoff");
-                Err(ConnectionDenied::new(InBackoff { peer, remaining }))
-            }
-            None => Ok(vec![]),
-        }
-    }
-
-    fn handle_established_outbound_connection(
-        &mut self,
-        _: ConnectionId,
-        _: PeerId,
-        _: &Multiaddr,
-        _: Endpoint,
-        _: PortUse,
-    ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(dummy::ConnectionHandler)
-    }
-
-    fn on_swarm_event(&mut self, event: FromSwarm) {
-        let now = Instant::now();
-        match event {
-            FromSwarm::ConnectionEstablished(ConnectionEstablished {
-                peer_id,
-                connection_id,
-                ..
-            }) => {
-                self.release_relays(connection_id);
-                self.state.on_connected(peer_id, now);
-            }
-            FromSwarm::ConnectionClosed(ConnectionClosed {
-                peer_id,
-                remaining_established,
-                ..
-            }) => self.state.on_closed(&peer_id, remaining_established),
-            FromSwarm::DialFailure(DialFailure {
-                peer_id,
-                error,
-                connection_id,
-            }) => {
-                self.release_relays(connection_id);
-                let Some(peer) = peer_id else {
-                    return;
-                };
-                let verdict = classify(error);
-                let delay = self.state.record_failure(peer, verdict, false, now);
-                if !delay.is_zero() {
-                    tracing::debug!(%peer, ?verdict, secs = delay.as_secs(), "dial failed — backing off");
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn on_connection_handler_event(
-        &mut self,
-        _: PeerId,
-        _: ConnectionId,
-        event: THandlerOutEvent<Self>,
-    ) {
-        match event {}
-    }
-
-    fn poll(&mut self, _: &mut Context<'_>) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        Poll::Pending
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libp2p::core::transport::TransportError;
     use libp2p::relay::{client::transport::Error as RelayError, outbound::hop::ConnectError};
+    use libp2p::swarm::ConnectionDenied;
+    use libp2p::PeerId;
 
     fn peer() -> PeerId {
         PeerId::random()
@@ -467,14 +364,17 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(b.remaining(&p, t0), None);
 
-        assert_eq!(b.record_failure(p, Verdict::Failed, false, t0), UNSEEN_BASE);
+        assert_eq!(
+            b.record_failure(p, Verdict::Failed, Cause::Dial, t0),
+            UNSEEN_BASE
+        );
         assert_eq!(b.remaining(&p, t0), Some(UNSEEN_BASE));
         assert_eq!(b.remaining(&p, t0 + UNSEEN_BASE), None);
 
         // The count survives expiry, so the next failure waits longer.
         let t1 = t0 + UNSEEN_BASE;
         assert_eq!(
-            b.record_failure(p, Verdict::Failed, false, t1),
+            b.record_failure(p, Verdict::Failed, Cause::Dial, t1),
             UNSEEN_BASE * 2
         );
     }
@@ -484,15 +384,15 @@ mod tests {
         let mut b = DialBackoff::default();
         let p = peer();
         let t0 = Instant::now();
-        b.record_failure(p, Verdict::Failed, false, t0);
+        b.record_failure(p, Verdict::Failed, Cause::Dial, t0);
         let t1 = t0 + Duration::from_secs(10);
         assert_eq!(
-            b.record_failure(p, Verdict::Gone, false, t1),
+            b.record_failure(p, Verdict::Gone, Cause::Dial, t1),
             UNSEEN_BASE - Duration::from_secs(10)
         );
         // Still the first failure: the next window doubles once, not twice.
         assert_eq!(
-            b.record_failure(p, Verdict::Failed, false, t0 + UNSEEN_BASE),
+            b.record_failure(p, Verdict::Failed, Cause::Dial, t0 + UNSEEN_BASE),
             UNSEEN_BASE * 2
         );
     }
@@ -503,40 +403,85 @@ mod tests {
         let p = peer();
         let mut t = Instant::now();
         for _ in 0..8 {
-            let d = b.record_failure(p, Verdict::Failed, false, t);
+            let d = b.record_failure(p, Verdict::Failed, Cause::Dial, t);
             t += d;
         }
-        assert_eq!(b.record_failure(p, Verdict::Failed, false, t), MAX_BACKOFF);
+        assert_eq!(
+            b.record_failure(p, Verdict::Failed, Cause::Dial, t),
+            MAX_BACKOFF
+        );
         let quiet = t + MAX_BACKOFF + MAX_BACKOFF;
         assert_eq!(
-            b.record_failure(p, Verdict::Failed, false, quiet),
+            b.record_failure(p, Verdict::Failed, Cause::Dial, quiet),
             UNSEEN_BASE
         );
     }
 
     #[test]
-    fn each_window_offers_one_lookup_unless_a_lookup_opened_it() {
+    fn a_window_opened_by_a_dial_has_spent_its_dial_but_not_its_lookup() {
         let mut b = DialBackoff::default();
         let p = peer();
         let t0 = Instant::now();
-        assert!(!b.take_lookup(&p, t0), "no window, nothing to grant");
-
-        b.record_failure(p, Verdict::Gone, false, t0);
-        assert!(b.take_lookup(&p, t0));
-        assert!(!b.take_lookup(&p, t0), "one per window");
-
-        let t1 = t0 + MAX_BACKOFF;
-        b.record_failure(p, Verdict::Failed, true, t1);
         assert!(
-            !b.take_lookup(&p, t1),
-            "a lookup already failed in this window"
+            b.can_dial(&p, t0) && b.can_lookup(&p, t0),
+            "no window, no limit"
         );
 
-        // A lookup failing inside a dial-opened window spends its lookup.
-        let q = peer();
-        b.record_failure(q, Verdict::Failed, false, t0);
-        b.record_failure(q, Verdict::Failed, true, t0);
-        assert!(!b.take_lookup(&q, t0));
+        b.record_failure(p, Verdict::Failed, Cause::Dial, t0);
+        assert!(
+            !b.can_dial(&p, t0),
+            "the dial that failed was the window's one"
+        );
+        assert!(
+            b.can_lookup(&p, t0),
+            "a peer that moved relays must stay findable"
+        );
+        b.spend(&p, Cause::Lookup, t0);
+        assert!(!b.can_lookup(&p, t0), "one lookup per window");
+
+        let t1 = t0 + UNSEEN_BASE;
+        assert!(
+            b.can_dial(&p, t1) && b.can_lookup(&p, t1),
+            "a new window resets both"
+        );
+    }
+
+    #[test]
+    fn a_window_opened_by_a_lookup_still_offers_one_dial() {
+        let mut b = DialBackoff::default();
+        let p = peer();
+        let t0 = Instant::now();
+        b.record_failure(p, Verdict::Failed, Cause::Lookup, t0);
+        assert!(!b.can_lookup(&p, t0));
+        assert!(
+            b.can_dial(&p, t0),
+            "an address learned since may be dialed once"
+        );
+        // That dial failing inside the window spends it without extending the window.
+        b.record_failure(p, Verdict::Failed, Cause::Dial, t0 + Duration::from_secs(1));
+        assert!(!b.can_dial(&p, t0 + Duration::from_secs(1)));
+        assert_eq!(b.remaining(&p, t0), Some(UNSEEN_BASE));
+    }
+
+    #[test]
+    fn a_grant_gives_the_windows_dial_back_without_shortening_it() {
+        let mut b = DialBackoff::default();
+        let p = peer();
+        let t0 = Instant::now();
+        b.record_failure(p, Verdict::Failed, Cause::Dial, t0);
+        b.grant(&p, Cause::Dial, t0);
+        assert!(b.can_dial(&p, t0));
+        assert_eq!(b.remaining(&p, t0), Some(UNSEEN_BASE));
+    }
+
+    #[test]
+    fn spending_outside_a_window_is_a_no_op() {
+        let mut b = DialBackoff::default();
+        let p = peer();
+        let t0 = Instant::now();
+        b.spend(&p, Cause::Dial, t0);
+        assert!(b.can_dial(&p, t0));
+        assert_eq!(b.remaining(&p, t0), None);
     }
 
     #[test]
@@ -544,33 +489,49 @@ mod tests {
         let mut b = DialBackoff::default();
         let p = peer();
         let t0 = Instant::now();
-        b.record_failure(p, Verdict::Failed, false, t0);
+        b.record_failure(p, Verdict::Failed, Cause::Dial, t0);
         b.on_connected(p, t0);
         assert_eq!(b.remaining(&p, t0), None);
-        b.on_closed(&p, 0);
-        assert_eq!(b.record_failure(p, Verdict::Failed, false, t0), SEEN_BASE);
+        b.on_closed(&p);
+        assert_eq!(
+            b.record_failure(p, Verdict::Failed, Cause::Dial, t0),
+            SEEN_BASE
+        );
     }
 
     #[test]
-    fn a_connected_peer_is_never_refused_or_penalised() {
-        // A failed hole punch while the relayed connection is up must not
-        // block dcutr's next attempt.
+    fn a_connected_key_is_never_backed_off() {
         let mut b = DialBackoff::default();
         let p = peer();
         let t0 = Instant::now();
         b.on_connected(p, t0);
+        b.on_connected(p, t0);
         assert_eq!(
-            b.record_failure(p, Verdict::Gone, false, t0),
+            b.record_failure(p, Verdict::Gone, Cause::Dial, t0),
             Duration::ZERO
         );
-        assert_eq!(b.remaining(&p, t0), None);
-        b.on_closed(&p, 1);
+        b.on_closed(&p);
         assert_eq!(
-            b.record_failure(p, Verdict::Failed, false, t0),
-            Duration::ZERO
+            b.record_failure(p, Verdict::Failed, Cause::Dial, t0),
+            Duration::ZERO,
+            "one of two connections is still open"
         );
-        b.on_closed(&p, 0);
-        assert_eq!(b.record_failure(p, Verdict::Failed, false, t0), SEEN_BASE);
+        b.on_closed(&p);
+        assert_eq!(
+            b.record_failure(p, Verdict::Failed, Cause::Dial, t0),
+            SEEN_BASE
+        );
+    }
+
+    #[test]
+    fn keys_may_be_addresses() {
+        let mut b = DialBackoff::default();
+        let a: Multiaddr = DIRECT.parse().unwrap();
+        let other: Multiaddr = "/ip4/198.51.100.4/tcp/8000".parse().unwrap();
+        let t0 = Instant::now();
+        b.record_failure(a.clone(), Verdict::Failed, Cause::Dial, t0);
+        assert!(b.remaining(&a, t0).is_some());
+        assert_eq!(b.remaining(&other, t0), None);
     }
 
     #[test]
@@ -579,7 +540,7 @@ mod tests {
         let p = peer();
         let t0 = Instant::now();
         assert_eq!(
-            b.record_failure(p, Verdict::Ignore, false, t0),
+            b.record_failure(p, Verdict::Ignore, Cause::Dial, t0),
             Duration::ZERO
         );
         assert_eq!(b.remaining(&p, t0), None);
@@ -614,6 +575,18 @@ mod tests {
     }
 
     #[test]
+    fn each_attempt_gets_its_own_verdict() {
+        let mixed = DialError::Transport(vec![
+            attempt(CIRCUIT_A, relay(ConnectError::ResourceLimitExceeded)),
+            attempt(DIRECT, refused()),
+        ]);
+        let verdicts = attempt_verdicts(&mixed);
+        assert_eq!(verdicts.len(), 2);
+        assert_eq!(verdicts[0].1, Verdict::Ignore);
+        assert_eq!(verdicts[1], (DIRECT.parse().unwrap(), Verdict::Failed));
+    }
+
+    #[test]
     fn relay_side_refusals_do_not_count_against_the_destination() {
         for e in [
             relay(ConnectError::ResourceLimitExceeded),
@@ -638,73 +611,9 @@ mod tests {
         };
         assert_eq!(classify(&wrong), Verdict::Ignore);
         let denied = DialError::Denied {
-            cause: ConnectionDenied::new(InBackoff {
-                peer: peer(),
-                remaining: Duration::from_secs(1),
-            }),
+            cause: ConnectionDenied::new(std::io::Error::other("refused locally")),
         };
         assert_eq!(classify(&denied), Verdict::Ignore);
-    }
-
-    #[test]
-    fn the_gate_refuses_a_peer_in_backoff_unless_the_dial_is_exempt() {
-        let mut gate = Behaviour::default();
-        let p = peer();
-        gate.state
-            .record_failure(p, Verdict::Failed, false, Instant::now());
-
-        let id = ConnectionId::new_unchecked(1);
-        assert!(gate
-            .handle_pending_outbound_connection(id, Some(p), &[], Endpoint::Dialer)
-            .is_err());
-
-        gate.exempt(id);
-        assert!(gate
-            .handle_pending_outbound_connection(id, Some(p), &[], Endpoint::Dialer)
-            .is_ok());
-        gate.clear_exempt(id);
-
-        // A dial with no peer id has nothing to look up.
-        assert!(gate
-            .handle_pending_outbound_connection(id, None, &[], Endpoint::Dialer)
-            .is_ok());
-
-        // Nor is the target of one of our own lookups, until the lookup ends.
-        gate.seek(p);
-        gate.seek(p);
-        gate.unseek(&p);
-        assert!(gate
-            .handle_pending_outbound_connection(id, Some(p), &[], Endpoint::Dialer)
-            .is_ok());
-        gate.unseek(&p);
-        assert!(gate
-            .handle_pending_outbound_connection(id, Some(p), &[], Endpoint::Dialer)
-            .is_err());
-    }
-
-    #[test]
-    fn a_relay_in_backoff_is_let_through_until_the_circuit_dial_resolves() {
-        let mut gate = Behaviour::default();
-        let relay_peer = peer();
-        gate.state
-            .record_failure(relay_peer, Verdict::Failed, false, Instant::now());
-        let circuit = ConnectionId::new_unchecked(10);
-        let relay_dial = ConnectionId::new_unchecked(11);
-
-        gate.hold_relays(circuit, vec![relay_peer]);
-        assert!(gate
-            .handle_pending_outbound_connection(relay_dial, Some(relay_peer), &[], Endpoint::Dialer)
-            .is_ok());
-
-        gate.on_swarm_event(FromSwarm::DialFailure(DialFailure {
-            peer_id: None,
-            error: &DialError::Aborted,
-            connection_id: circuit,
-        }));
-        assert!(gate
-            .handle_pending_outbound_connection(relay_dial, Some(relay_peer), &[], Endpoint::Dialer)
-            .is_err());
-        gate.release_relays(circuit);
     }
 
     #[test]
@@ -712,7 +621,7 @@ mod tests {
         let mut b = DialBackoff::default();
         let t0 = Instant::now();
         for _ in 0..MAX_TRACKED + 10 {
-            b.record_failure(peer(), Verdict::Failed, false, t0);
+            b.record_failure(peer(), Verdict::Failed, Cause::Dial, t0);
         }
         assert!(b.entries.len() <= MAX_TRACKED);
     }

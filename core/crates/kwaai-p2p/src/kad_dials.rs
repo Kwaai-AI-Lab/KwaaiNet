@@ -14,9 +14,15 @@
 //! dials that borrow kad's addresses get one circuit per relay. Everything
 //! else passes straight through, and the wrapper derefs to the inner
 //! behaviour so callers are unchanged.
+//!
+//! A walk also leaves out direct addresses whose own walk dials failed
+//! recently ([`DialBackoff`], keyed per address), and is refused when that
+//! leaves nothing: peers keep reporting a dead peer to every walk. The
+//! backoff is fed only by the walk dials this wrapper rewrote, so it says
+//! nothing about a peer's circuits, and no other dial consults it.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fmt,
     ops::{Deref, DerefMut},
     task::{Context, Poll},
@@ -32,16 +38,29 @@ use libp2p::{
     Multiaddr, PeerId,
 };
 
-use crate::addresses::{is_circuit, one_circuit_per_relay};
+use crate::addresses::{is_circuit, one_circuit_per_relay, strip_p2p};
+use crate::dial_backoff::{attempt_verdicts, Cause, DialBackoff};
 
 /// Upper bound on refusals awaiting their dial; each is consumed within one swarm poll.
 const MAX_PENDING_REFUSALS: usize = 1024;
+/// Upper bound on rewritten walk dials awaiting their outcome.
+const MAX_WALK_DIALS: usize = 1024;
 
 pub struct Behaviour {
     inner: kad::Behaviour<MemoryStore>,
-    refuse: HashSet<ConnectionId>,
+    refuse: HashMap<ConnectionId, Refusal>,
+    /// Walk dials this wrapper rewrote, until they connect or fail.
+    walk_dials: HashMap<ConnectionId, PeerId>,
+    /// Direct addresses whose walk dials failed, keyed without `/p2p`.
+    walk_backoff: DialBackoff<Multiaddr>,
     /// Whether the swarm can dial QUIC, which decides the circuit form kept per relay.
     dials_quic: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Refusal {
+    OnlyCircuits,
+    AllInBackoff,
 }
 
 /// Why a kad-started dial was refused.
@@ -56,11 +75,29 @@ impl fmt::Display for OnlyCircuitAddresses {
 
 impl std::error::Error for OnlyCircuitAddresses {}
 
+/// Why a kad-started dial was refused: every direct address failed a recent walk dial.
+#[derive(Debug)]
+pub struct AddressesInBackoff(pub PeerId);
+
+impl fmt::Display for AddressesInBackoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "kad does not re-dial {}: its direct addresses failed recent walk dials",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AddressesInBackoff {}
+
 impl Behaviour {
     pub fn new(inner: kad::Behaviour<MemoryStore>, dials_quic: bool) -> Self {
         Self {
             inner,
-            refuse: HashSet::new(),
+            refuse: HashMap::new(),
+            walk_dials: HashMap::new(),
+            walk_backoff: DialBackoff::default(),
             dials_quic,
         }
     }
@@ -110,15 +147,58 @@ impl Behaviour {
                 direct.push(addr);
             }
         }
-        if direct.is_empty() {
-            if self.refuse.len() >= MAX_PENDING_REFUSALS {
-                self.refuse.clear();
+        let refusal = if direct.is_empty() {
+            Refusal::OnlyCircuits
+        } else {
+            let now = std::time::Instant::now();
+            direct.retain(|a| self.walk_backoff.remaining(&strip_p2p(a), now).is_none());
+            if !direct.is_empty() {
+                let rewritten = DialOpts::peer_id(peer).addresses(direct).build();
+                if self.walk_dials.len() >= MAX_WALK_DIALS {
+                    self.walk_dials.clear();
+                }
+                self.walk_dials.insert(rewritten.connection_id(), peer);
+                return Some(rewritten);
             }
-            self.refuse.insert(opts.connection_id());
-            tracing::trace!(%peer, "kad dial skipped: circuit addresses only");
-            return None;
+            Refusal::AllInBackoff
+        };
+        if self.refuse.len() >= MAX_PENDING_REFUSALS {
+            self.refuse.clear();
         }
-        Some(DialOpts::peer_id(peer).addresses(direct).build())
+        self.refuse.insert(opts.connection_id(), refusal);
+        tracing::trace!(%peer, ?refusal, "kad dial skipped");
+        None
+    }
+
+    /// A walk dial this wrapper rewrote ended; a failure backs off each address it tried.
+    fn on_walk_dial_event(&mut self, event: &FromSwarm) {
+        let now = std::time::Instant::now();
+        match event {
+            FromSwarm::DialFailure(failure) => {
+                if self.walk_dials.remove(&failure.connection_id).is_some() {
+                    for (addr, verdict) in attempt_verdicts(failure.error) {
+                        self.walk_backoff.record_failure(
+                            strip_p2p(&addr),
+                            verdict,
+                            Cause::Dial,
+                            now,
+                        );
+                    }
+                }
+            }
+            FromSwarm::ConnectionEstablished(established) => {
+                self.walk_dials.remove(&established.connection_id);
+                if let libp2p::core::ConnectedPoint::Dialer { address, .. } = established.endpoint {
+                    self.walk_backoff.on_connected(strip_p2p(address), now);
+                }
+            }
+            FromSwarm::ConnectionClosed(closed) => {
+                if let libp2p::core::ConnectedPoint::Dialer { address, .. } = closed.endpoint {
+                    self.walk_backoff.on_closed(&strip_p2p(address));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -171,9 +251,12 @@ impl NetworkBehaviour for Behaviour {
         addresses: &[Multiaddr],
         effective_role: Endpoint,
     ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
-        if self.refuse.remove(&connection_id) {
+        if let Some(refusal) = self.refuse.remove(&connection_id) {
             if let Some(peer) = maybe_peer {
-                return Err(ConnectionDenied::new(OnlyCircuitAddresses(peer)));
+                return Err(match refusal {
+                    Refusal::OnlyCircuits => ConnectionDenied::new(OnlyCircuitAddresses(peer)),
+                    Refusal::AllInBackoff => ConnectionDenied::new(AddressesInBackoff(peer)),
+                });
             }
         }
         self.inner
@@ -208,6 +291,7 @@ impl NetworkBehaviour for Behaviour {
         if let FromSwarm::DialFailure(failure) = &event {
             self.refuse.remove(&failure.connection_id);
         }
+        self.on_walk_dial_event(&event);
         self.inner.on_swarm_event(event);
     }
 
@@ -432,5 +516,130 @@ mod tests {
             },
         ));
         assert!(b.refuse.is_empty(), "no refusal outlives its dial");
+    }
+
+    /// Fail a walk dial on every address it carried, as the swarm reports it.
+    fn fail_walk_dial(b: &mut Behaviour, opts: &DialOpts, peer: PeerId, addrs: &[Multiaddr]) {
+        let error = libp2p::swarm::DialError::Transport(
+            addrs
+                .iter()
+                .map(|a| {
+                    (
+                        a.clone().with(libp2p::multiaddr::Protocol::P2p(peer)),
+                        libp2p::core::transport::TransportError::Other(std::io::Error::from(
+                            std::io::ErrorKind::ConnectionRefused,
+                        )),
+                    )
+                })
+                .collect(),
+        );
+        b.on_swarm_event(FromSwarm::DialFailure(
+            libp2p::swarm::behaviour::DialFailure {
+                peer_id: Some(peer),
+                error: &error,
+                connection_id: opts.connection_id(),
+            },
+        ));
+    }
+
+    #[test]
+    fn a_walk_leaves_out_direct_addresses_whose_walk_dials_failed() {
+        let mut b = wrapper();
+        let peer = PeerId::random();
+        let dead: Multiaddr = "/ip4/203.0.113.7/tcp/8080".parse().unwrap();
+        b.add_address(&peer, dead.clone());
+
+        let first = b
+            .rewrite(&DialOpts::peer_id(peer).build())
+            .expect("the first walk dials it");
+        fail_walk_dial(&mut b, &first, peer, std::slice::from_ref(&dead));
+        b.add_address(&peer, dead.clone());
+
+        let again = DialOpts::peer_id(peer).build();
+        assert!(
+            b.rewrite(&again).is_none(),
+            "the same dead address is not re-dialed"
+        );
+        let refused = pending(&mut b, again.connection_id(), peer).expect_err("refused");
+        assert!(refused.downcast::<AddressesInBackoff>().is_ok());
+
+        // A direct address the walk has not tried is new evidence.
+        let fresh: Multiaddr = "/ip4/203.0.113.8/tcp/8080".parse().unwrap();
+        b.add_address(&peer, fresh.clone());
+        let opts = b
+            .rewrite(&DialOpts::peer_id(peer).build())
+            .expect("the untried address is dialed");
+        let id = opts.connection_id();
+        assert!(pending(&mut b, id, peer).is_ok());
+        assert!(b.walk_dials.contains_key(&id));
+        assert_eq!(
+            b.walk_backoff.remaining(&fresh, std::time::Instant::now()),
+            None
+        );
+    }
+
+    #[test]
+    fn only_rewritten_walk_dials_feed_the_backoff() {
+        let mut b = wrapper();
+        let peer = PeerId::random();
+        let addr: Multiaddr = "/ip4/203.0.113.7/tcp/8080".parse().unwrap();
+        b.add_address(&peer, addr.clone());
+        // A dial of some other origin (LAN, routed, dial-on-demand) failing on it.
+        let other = DialOpts::peer_id(peer)
+            .addresses(vec![addr.clone()])
+            .build();
+        fail_walk_dial(&mut b, &other, peer, std::slice::from_ref(&addr));
+        assert_eq!(
+            b.walk_backoff.remaining(&addr, std::time::Instant::now()),
+            None
+        );
+        assert!(b.rewrite(&DialOpts::peer_id(peer).build()).is_some());
+    }
+
+    #[test]
+    fn a_connection_on_an_address_clears_its_walk_backoff() {
+        let mut b = wrapper();
+        let peer = PeerId::random();
+        let addr: Multiaddr = "/ip4/203.0.113.7/tcp/8080".parse().unwrap();
+        b.add_address(&peer, addr.clone());
+        let first = b.rewrite(&DialOpts::peer_id(peer).build()).unwrap();
+        fail_walk_dial(&mut b, &first, peer, std::slice::from_ref(&addr));
+        assert!(b
+            .walk_backoff
+            .remaining(&addr, std::time::Instant::now())
+            .is_some());
+
+        connect(
+            &mut b,
+            peer,
+            &addr.clone().with(libp2p::multiaddr::Protocol::P2p(peer)),
+        );
+        assert_eq!(
+            b.walk_backoff.remaining(&addr, std::time::Instant::now()),
+            None
+        );
+    }
+
+    #[test]
+    fn the_backoff_never_touches_the_lookup_target_or_other_dials() {
+        let mut b = wrapper();
+        let peer = PeerId::random();
+        let addr: Multiaddr = "/ip4/203.0.113.7/tcp/8080".parse().unwrap();
+        b.add_address(&peer, addr.clone());
+        let first = b.rewrite(&DialOpts::peer_id(peer).build()).unwrap();
+        fail_walk_dial(&mut b, &first, peer, std::slice::from_ref(&addr));
+        b.add_address(&peer, addr.clone());
+
+        // Dial-on-demand and every other non-walk dial still get kad's address.
+        let addrs = pending(&mut b, ConnectionId::new_unchecked(7), peer).expect("not refused");
+        assert!(addrs.iter().any(|a| strip_p2p(a) == addr), "{addrs:?}");
+
+        b.get_closest_peers(peer);
+        let opts = DialOpts::peer_id(peer).build();
+        assert!(b.rewrite(&opts).is_none());
+        assert!(
+            pending(&mut b, opts.connection_id(), peer).is_ok(),
+            "the lookup's own target is never refused"
+        );
     }
 }
