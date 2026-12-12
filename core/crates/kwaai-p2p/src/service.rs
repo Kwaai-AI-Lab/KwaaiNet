@@ -170,6 +170,9 @@ pub struct NetworkService {
     /// Peers whose routed dials (every known address) or lookups (no address)
     /// failed: one dial and one lookup per window for their routed requests.
     routed_backoff: DialBackoff<PeerId>,
+    /// For peers in `routed_backoff`, the addresses their failed routed dials
+    /// tried this window, bare: an address outside it is new evidence.
+    routed_tried: HashMap<PeerId, HashSet<Multiaddr>>,
     /// Live connections, per peer, keyed by connection so multiple connections
     /// to one peer are tracked independently.
     connections: HashMap<PeerId, HashMap<ConnectionId, Connection>>,
@@ -638,6 +641,7 @@ impl NetworkService {
             pending_routed: HashMap::new(),
             routed_attempts: HashMap::new(),
             routed_backoff: DialBackoff::default(),
+            routed_tried: HashMap::new(),
             connections: HashMap::new(),
             autonat_dialbacks: PendingDialBacks::default(),
             learned_addrs: LearnedAddrs::new(local_peer_id),
@@ -821,12 +825,6 @@ impl NetworkService {
                     .filter(|a| uses_dialable_transport(a, quic));
                 let added = self.learned_addrs.insert(peer, addrs);
                 debug!(%peer, added, "connect with supplied addresses");
-                // Addresses the caller just handed us are new evidence: they
-                // get a dial even when the backoff window's dial is spent.
-                if added > 0 {
-                    self.routed_backoff
-                        .grant(&peer, Cause::Dial, Instant::now());
-                }
                 self.dispatch_routed(peer, RoutedRequest::Connect { reply });
             }
 
@@ -1622,12 +1620,13 @@ impl NetworkService {
         }
 
         // In backoff: one dial and one lookup per window (a peer that moved
-        // relays must stay findable). Further requests in the window fail
-        // without touching the network, so a retrying caller cannot spend a
-        // relay circuit per request.
+        // relays must stay findable), plus a dial whenever an address turns
+        // up that this window has not tried. Further requests fail without
+        // touching the network, so a retrying caller cannot spend a relay
+        // circuit per request.
         let now = Instant::now();
         if let Some(remaining) = self.routed_backoff.remaining(&peer, now) {
-            let can_dial = self.routed_backoff.can_dial(&peer, now);
+            let can_dial = self.routed_dial_allowed(&peer);
             let can_lookup = self.routed_backoff.can_lookup(&peer, now);
             let attempt = self.routed_attempts.entry(peer).or_default();
             attempt.lookup_spent = !can_lookup;
@@ -1703,6 +1702,46 @@ impl NetworkService {
                 ))));
             }
         }
+    }
+
+    /// Whether a routed dial to `peer` may go ahead: not in backoff, the
+    /// window's dial unused, or a candidate address this window has not tried.
+    fn routed_dial_allowed(&mut self, peer: &PeerId) -> bool {
+        let now = Instant::now();
+        if self.routed_backoff.can_dial(peer, now) {
+            return true;
+        }
+        let tried = self.routed_tried.get(peer).cloned().unwrap_or_default();
+        self.dial_candidates(peer)
+            .iter()
+            .any(|a| !tried.contains(&strip_p2p(a)))
+    }
+
+    /// Count our own routed dial's failure against `peer`, remembering what it tried.
+    fn record_routed_dial_failure(&mut self, peer: PeerId, error: &DialError) {
+        let now = Instant::now();
+        let window_open = self.routed_backoff.remaining(&peer, now).is_some();
+        let delay = self.routed_backoff.record_failure(
+            peer,
+            dial_backoff::classify(error),
+            Cause::Dial,
+            now,
+        );
+        if delay.is_zero() {
+            return;
+        }
+        if !window_open {
+            // A new window: what earlier windows tried is old news. Drop
+            // peers no longer in backoff so the map follows `routed_backoff`.
+            let backoff = &self.routed_backoff;
+            self.routed_tried
+                .retain(|p, _| backoff.remaining(p, now).is_some() && *p != peer);
+        }
+        self.routed_tried
+            .entry(peer)
+            .or_default()
+            .extend(failed_addresses(error));
+        debug!(%peer, secs = delay.as_secs(), "routed dial failed — backing off");
     }
 
     /// Dial `peer` for its parked routed requests; `false` means nothing is in
@@ -1900,9 +1939,10 @@ impl NetworkService {
             return;
         }
 
-        // Not connected after the walk: dial once more from whatever it learned.
+        // Not connected after the walk: dial once more from whatever it learned
+        // (in backoff, only if it learned an address this window has not tried).
         let found_nothing = self.dial_candidates(&peer).is_empty();
-        if self.dial_routed(peer) {
+        if self.routed_dial_allowed(&peer) && self.dial_routed(peer) {
             return;
         }
 
@@ -2158,6 +2198,7 @@ impl NetworkService {
                 ..
             } => {
                 self.routed_backoff.on_connected(peer_id, Instant::now());
+                self.routed_tried.remove(&peer_id);
                 // `via` is the local end of an inbound connection. For a
                 // relayed one that is our circuit listener, which names the
                 // relay's address and peer id — the only place that appears.
@@ -2360,15 +2401,7 @@ impl NetworkService {
                         matches!(attempt.dial, Some(RoutedDial::Ours(id)) if id == connection_id)
                     });
                     if ours {
-                        let delay = self.routed_backoff.record_failure(
-                            peer,
-                            dial_backoff::classify(&error),
-                            Cause::Dial,
-                            Instant::now(),
-                        );
-                        if !delay.is_zero() {
-                            debug!(%peer, secs = delay.as_secs(), "routed dial failed — backing off");
-                        }
+                        self.record_routed_dial_failure(peer, &error);
                     }
                     if self.routed_dial_ended(&peer, connection_id)
                         && self.pending_routed.contains_key(&peer)

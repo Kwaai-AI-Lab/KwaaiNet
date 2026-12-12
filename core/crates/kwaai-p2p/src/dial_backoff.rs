@@ -9,7 +9,7 @@
 //! - Per peer, in the service's routed path: a routed dial tries every address
 //!   we know for the peer, and a lookup that finds no address says the DHT does
 //!   not know it either. A backed-off peer gets one routed dial and one lookup
-//!   per window.
+//!   per window, and a dial on any address the window has not tried.
 //!
 //! Dials of any other origin (LAN, kad's bucket liveness check, dial-on-demand
 //! in the request behaviours, dcutr, the relay client) are neither refused nor
@@ -210,18 +210,6 @@ impl<K: Hash + Eq + Clone> DialBackoff<K> {
         if self.remaining(key, now).is_some() {
             if let Some(entry) = self.entries.get_mut(key) {
                 entry.spend(cause);
-            }
-        }
-    }
-
-    /// Give the running window's dial or lookup back, for new evidence.
-    pub fn grant(&mut self, key: &K, cause: Cause, now: Instant) {
-        if self.remaining(key, now).is_some() {
-            if let Some(entry) = self.entries.get_mut(key) {
-                match cause {
-                    Cause::Dial => entry.dial_spent = false,
-                    Cause::Lookup => entry.lookup_spent = false,
-                }
             }
         }
     }
@@ -461,17 +449,6 @@ mod tests {
         // That dial failing inside the window spends it without extending the window.
         b.record_failure(p, Verdict::Failed, Cause::Dial, t0 + Duration::from_secs(1));
         assert!(!b.can_dial(&p, t0 + Duration::from_secs(1)));
-        assert_eq!(b.remaining(&p, t0), Some(UNSEEN_BASE));
-    }
-
-    #[test]
-    fn a_grant_gives_the_windows_dial_back_without_shortening_it() {
-        let mut b = DialBackoff::default();
-        let p = peer();
-        let t0 = Instant::now();
-        b.record_failure(p, Verdict::Failed, Cause::Dial, t0);
-        b.grant(&p, Cause::Dial, t0);
-        assert!(b.can_dial(&p, t0));
         assert_eq!(b.remaining(&p, t0), Some(UNSEEN_BASE));
     }
 

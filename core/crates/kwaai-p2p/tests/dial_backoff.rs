@@ -1,6 +1,8 @@
 //! Dial backoff through the full service: a backed-off peer gets one routed
 //! dial and one lookup per window, and the backoff refuses no other dial.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kwaai_p2p::{Multiaddr, NetworkConfig, NetworkHandle, NetworkService, PeerId};
@@ -102,34 +104,95 @@ async fn back_off_then_table(a: &NetworkHandle, peer: PeerId, real: Multiaddr) {
         .expect("seed the real address");
 }
 
+/// A TCP port that accepts and drops every connection, counting them: each
+/// dial to it is one accept, and fails at the handshake.
+fn counting_dead_end() -> (Multiaddr, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap(), count)
+}
+
+/// The accept count once in-flight dials have landed.
+async fn settled(count: &AtomicUsize) -> usize {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    count.load(Ordering::SeqCst)
+}
+
+/// The accept count once it has held still for a second: the opening burst
+/// sets off dials of its own (kad's lookup) that land after it answers.
+async fn quiescent(count: &AtomicUsize) -> usize {
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let mut last = count.load(Ordering::SeqCst);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = count.load(Ordering::SeqCst);
+        if now == last {
+            return now;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dials never settled"
+        );
+        last = now;
+    }
+}
+
 #[tokio::test]
 async fn routed_requests_in_a_backoff_window_do_not_dial_again() {
     let (a, _a_task, _) = spawn_isolated();
     let (b, _b_task, b_id) = spawn_isolated();
     let b_addr = first_listen_addr(&b).await;
-    back_off_then_table(&a, b_id, b_addr.clone()).await;
+    let (dead, accepts) = counting_dead_end();
 
-    // B's real address is in the table now, so any dial would connect.
+    a.add_kad_address(b_id, dead.clone())
+        .await
+        .expect("seed the dead end");
     let bare = format!("/p2p/{b_id}");
+    within(
+        "the routed connect that opens the window",
+        a.connect_peer(&bare),
+    )
+    .await
+    .expect_err("the dead end drops every connection");
+    let opened = quiescent(&accepts).await;
+    assert!(opened >= 1, "the harness saw no dial at all");
+
     for n in 0..4 {
         let err = within("a routed request in the window", a.connect_peer(&bare))
             .await
             .expect_err("the window's dial is spent");
         assert!(err.to_string().contains("suppressed"), "request {n}: {err}");
     }
-    assert!(
-        !connected(&a, b_id).await,
-        "a request in the backoff window dialed B"
+    // Re-supplying the address the window already tried is not new evidence.
+    let err = within(
+        "a connect re-supplying the tried address",
+        a.connect_peer_with_addrs(b_id, vec![dead]),
+    )
+    .await
+    .expect_err("no dial on an address this window tried");
+    assert!(err.to_string().contains("suppressed"), "{err}");
+    assert_eq!(
+        settled(&accepts).await,
+        opened,
+        "a request in the backoff window dialed again"
     );
 
-    // Positive control: addresses the caller supplies are new evidence and get a dial.
-    let connected_to = within(
-        "the connect with supplied addresses",
+    // An address the window has not tried is new evidence and gets a dial.
+    let reached = within(
+        "the connect with a new address",
         a.connect_peer_with_addrs(b_id, vec![b_addr]),
     )
     .await
-    .expect("supplied addresses must get their dial");
-    assert_eq!(connected_to, b_id);
+    .expect("an untried address must get its dial");
+    assert_eq!(reached, b_id);
 }
 
 #[tokio::test]
@@ -156,26 +219,58 @@ async fn an_inbound_connection_clears_the_backoff() {
     let (a, _a_task, a_id) = spawn_isolated();
     let (b, _b_task, b_id) = spawn_isolated();
     let a_addr = first_listen_addr(&a).await;
-    let b_addr = first_listen_addr(&b).await;
-    back_off_then_table(&a, b_id, b_addr).await;
+    let (dead, accepts) = counting_dead_end();
+
+    a.add_kad_address(b_id, dead)
+        .await
+        .expect("seed the dead end");
+    let bare = format!("/p2p/{b_id}");
+    within(
+        "the routed connect that opens the window",
+        a.connect_peer(&bare),
+    )
+    .await
+    .expect_err("the dead end drops every connection");
+    let suppressed = within("a request in the window", a.connect_peer(&bare))
+        .await
+        .expect_err("in backoff");
+    assert!(
+        suppressed.to_string().contains("suppressed"),
+        "{suppressed}"
+    );
+    let before = settled(&accepts).await;
 
     // B reaches A on its own, then leaves.
     within("B dials A", b.connect_peer(&format!("{a_addr}/p2p/{a_id}")))
         .await
         .expect("B reaches A");
-    b.disconnect_peer(a_id).await.expect("disconnect");
     let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    while !connected(&a, b_id).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "A never saw B arrive"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    b.disconnect_peer(a_id).await.expect("disconnect");
     while connected(&a, b_id).await {
         assert!(tokio::time::Instant::now() < deadline, "close never landed");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Proven alive, so a routed request dials B again.
-    let reached = within(
-        "the routed connect",
-        a.connect_peer(&format!("/p2p/{b_id}")),
-    )
-    .await
-    .expect("the backoff ended when B connected in");
-    assert_eq!(reached, b_id);
+    // Proven alive, so a routed request is no longer held back: it dials
+    // (reaching B on an address identify taught A, or the dead end again).
+    match within("the routed connect", a.connect_peer(&bare)).await {
+        Ok(reached) => assert_eq!(reached, b_id),
+        Err(e) => {
+            assert!(
+                !e.to_string().contains("suppressed"),
+                "still in backoff: {e}"
+            );
+            assert!(
+                settled(&accepts).await > before,
+                "it failed without dialing"
+            );
+        }
+    }
 }
