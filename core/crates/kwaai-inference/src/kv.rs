@@ -215,7 +215,9 @@ pub fn plan_step(
     };
     let (plan, next) = match expect {
         Some(e) => {
-            if l.at(e.len) != Some(e.digest) {
+            // Position 0's digest is derivable by every hop on the path, so
+            // an expectation there proves nothing: never rewind to empty.
+            if e.len == 0 || l.at(e.len) != Some(e.digest) {
                 return Err(KvRefusal::Mismatch {
                     len: e.len,
                     held: l.next_pos(),
@@ -414,6 +416,25 @@ mod tests {
         ));
         let r = plan_step(Some(&l), 4, 1, None).unwrap_err();
         assert!(r.to_string().contains(STEP_ALREADY_IN_KV), "{r}");
+    }
+
+    /// The seed digest is public to the path: it cannot rewind a session.
+    #[test]
+    fn an_expectation_at_position_zero_is_refused() {
+        let mut l = ledger_after(&[(0, 5, 1)]);
+        let seed = KvExpect {
+            len: 0,
+            digest: l.at(0).unwrap(),
+        };
+        assert_eq!(
+            plan_step(Some(&l), 0, 5, Some(&seed)),
+            Err(KvRefusal::Mismatch { len: 0, held: 5 })
+        );
+        l.rewind(0);
+        assert!(matches!(
+            plan_step(Some(&l), 0, 5, Some(&seed)),
+            Err(KvRefusal::Mismatch { .. })
+        ));
     }
 
     #[test]
