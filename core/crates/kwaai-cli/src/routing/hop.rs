@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 use libp2p::PeerId;
 
+use kwaai_inference::kv::{KvState, KV_MISMATCH};
+
 use crate::block_rpc::{InferenceRequest, PayloadType, SamplingParams};
 use crate::shard_cmd::{BlockServerEntry, HopFailureKind};
 
@@ -116,6 +118,37 @@ impl std::fmt::Display for KvRefused {
 
 impl std::error::Error for KvRefused {}
 
+/// Whether a hop's [`KvRefused`] is a cache fallback rather than its fault:
+/// only when the step sent it an expectation, which a lost session fails
+/// honestly. On any other step the hop lost a session mid-run, or names a
+/// refusal it was never asked to make, so it is blacklisted and recorded.
+pub(crate) fn kv_refusal_excused(kind: HopFailureKind, req: &InferenceRequest) -> bool {
+    kind == HopFailureKind::KvStale && req.expect_kv.is_some()
+}
+
+/// Why a hop's successful reply to `req` cannot be used, if it cannot: a step
+/// carrying an expectation must come back with the hop holding exactly that
+/// state plus the step. A server older than `expect_kv` ignores it and runs
+/// the step on whatever it holds, perhaps nothing, so its reply has no `kv`.
+pub(crate) fn unconfirmed_kv(req: &InferenceRequest, got: Option<&KvState>) -> Option<String> {
+    let want = req.expect_kv?;
+    let n = match req.payload_type {
+        PayloadType::TokenIds => req.data.len() / 4,
+        PayloadType::HiddenStates => req.shape.get(1).copied().unwrap_or(0) as usize,
+    };
+    let end = u64::from(want.len) + n as u64;
+    match got {
+        Some(kv) if u64::from(kv.len) == end => None,
+        Some(kv) => Some(format!(
+            "{KV_MISMATCH} (reply holds {}, expected {end})",
+            kv.len
+        )),
+        None => Some(format!(
+            "{KV_MISMATCH} (reply carries no session state; expected {end} — a server without expect_kv)"
+        )),
+    }
+}
+
 /// The request a hop's hidden states go on in, by star or chain. `sample` rides
 /// along: only the last node acts on it.
 pub(crate) fn hidden_states_request(
@@ -141,7 +174,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_kv_refusal_is_a_cache_fallback_never_a_blacklist() {
+    fn a_kv_refusal_is_classified_kv_stale() {
         use kwaai_inference::kv::{KV_MISMATCH, KV_MISS};
         for (err, code) in [
             (format!("remote: {KV_MISS} (session 7)"), "KV_MISS"),
@@ -152,6 +185,59 @@ mod tests {
             assert_eq!(classify_hop_failure(&err), HopFailureKind::KvStale, "{err}");
         }
         assert_eq!(kv_refusal("stream reset"), None);
+    }
+
+    /// Only a hop that was sent an expectation may refuse for its session
+    /// without being blacklisted.
+    #[test]
+    fn a_kv_refusal_is_excused_only_on_a_step_that_expected_state() {
+        use kwaai_inference::kv::KvExpect;
+        let mut req = hidden_states_request(7, 9, vec![1, 1, 4], vec![0; 8], None);
+        assert!(!kv_refusal_excused(HopFailureKind::KvStale, &req));
+        req.expect_kv = Some(KvExpect {
+            len: 9,
+            digest: [1; 32],
+        });
+        assert!(kv_refusal_excused(HopFailureKind::KvStale, &req));
+        assert!(!kv_refusal_excused(HopFailureKind::Other, &req));
+    }
+
+    /// A reply to a step that carried an expectation is used only if the hop
+    /// reports exactly that state plus the step.
+    #[test]
+    fn a_reply_that_does_not_confirm_an_expectation_is_refused() {
+        use kwaai_inference::kv::KvExpect;
+        let kv = |len| KvState {
+            len,
+            digest: [0; 32],
+            expires_in_s: 600,
+        };
+        let expect = Some(KvExpect {
+            len: 9,
+            digest: [1; 32],
+        });
+        // Hidden states, 3 positions.
+        let mut hid = hidden_states_request(7, 9, vec![1, 3, 4], vec![0; 24], None);
+        assert_eq!(unconfirmed_kv(&hid, None), None, "no expectation, no check");
+        hid.expect_kv = expect;
+        assert_eq!(unconfirmed_kv(&hid, Some(&kv(12))), None);
+        for got in [None, Some(kv(3)), Some(kv(9)), Some(kv(13))] {
+            let why = unconfirmed_kv(&hid, got.as_ref()).expect("refused");
+            assert_eq!(kv_refusal(&why), Some("KV_MISMATCH"), "{why}");
+        }
+        // Token ids, 2 positions: an older server's reply has no `kv`.
+        let (shape, data) = crate::block_rpc::token_ids_to_bytes(&[5, 6]);
+        let ids = InferenceRequest {
+            session_id: 7,
+            seq_pos: 9,
+            payload_type: PayloadType::TokenIds,
+            shape,
+            data,
+            sample: None,
+            expect_kv: expect,
+        };
+        assert_eq!(unconfirmed_kv(&ids, Some(&kv(11))), None);
+        assert!(unconfirmed_kv(&ids, None).is_some());
     }
 
     #[test]

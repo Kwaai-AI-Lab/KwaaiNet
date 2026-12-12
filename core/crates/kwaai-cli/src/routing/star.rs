@@ -9,8 +9,8 @@ use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 
 use super::hop::{
-    classify_hop_failure, hidden_states_request, hop_candidates, ChainPositionError, KvRefused,
-    HOP_TIMEOUT_MARKER,
+    classify_hop_failure, hidden_states_request, hop_candidates, kv_refusal_excused,
+    unconfirmed_kv, ChainPositionError, KvRefused, HOP_TIMEOUT_MARKER,
 };
 use super::StepKv;
 use crate::block_rpc::{call_block_forward, InferenceRequest};
@@ -128,6 +128,12 @@ pub(super) async fn forward_from(
                 ))
             });
             let hop_ms = hop_start.elapsed().as_secs_f64() * 1000.0;
+            // A reply that does not confirm the state this step expected ran
+            // on something else, perhaps an empty session: never sample it.
+            let result = result.and_then(|resp| match unconfirmed_kv(&request, resp.kv.as_ref()) {
+                Some(why) => Err(anyhow::anyhow!("{why}")),
+                None => Ok(resp),
+            });
 
             match result {
                 Ok(resp) => {
@@ -175,12 +181,10 @@ pub(super) async fn forward_from(
                 Err(e) => {
                     let err_str = format!("{e:#}");
                     let kind = classify_hop_failure(&err_str);
-                    // Record failed hop in local reputation store; a stale
-                    // session says nothing about the peer.
-                    if let Some(rep) = reputation
-                        .as_ref()
-                        .filter(|_| kind != HopFailureKind::KvStale)
-                    {
+                    let excused = kv_refusal_excused(kind, &request);
+                    // Record failed hop in local reputation store; a session
+                    // that went stale between turns says nothing about the peer.
+                    if let Some(rep) = reputation.as_ref().filter(|_| !excused) {
                         if let Ok(mut store) = rep.lock() {
                             store.record(
                                 &candidate.peer_id.to_base58(),
@@ -210,8 +214,9 @@ pub(super) async fn forward_from(
                     // handler registered — blacklist for the session.
                     // Transient stream errors are NOT blacklisted: the peer may recover.
                     match kind {
-                        // Its session is gone or differs: every other server lacks it too.
-                        HopFailureKind::KvStale => {
+                        // The session this step expected is gone or differs:
+                        // every other server lacks it too.
+                        HopFailureKind::KvStale if excused => {
                             return Err(KvRefused {
                                 block: pos,
                                 message: format!(
@@ -250,7 +255,11 @@ pub(super) async fn forward_from(
                         // A timeout is a peer that never answered, so it is
                         // blacklisted like any other hard failure — it is split
                         // out only so telemetry can name it.
-                        HopFailureKind::Timeout | HopFailureKind::Other => {
+                        // A KV refusal on a step that expected nothing is a hop
+                        // that lost a live session mid-run: a fault like any other.
+                        HopFailureKind::KvStale
+                        | HopFailureKind::Timeout
+                        | HopFailureKind::Other => {
                             failed_peers.insert(candidate.peer_id);
                             print_warning(&format!(
                                 "Peer {} ({}) failed: {e:#}",
