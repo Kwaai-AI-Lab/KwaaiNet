@@ -616,29 +616,6 @@ fn error_frame(id: u64, code: ErrorCode, msg: &str) -> ServerFrame {
 /// `shard_cmd` deliberately keeps its own proto-free mirror so it stays
 /// usable from the CLI without the rpc crate, which leaves exactly one place
 /// — here — that has to know both shapes.
-fn cache_report_to_proto(
-    r: crate::routing::conversation_cache::CacheReport,
-) -> kwaai_rpc::v1::ConversationCache {
-    use crate::routing::conversation_cache::CacheState;
-    use kwaai_rpc::v1::conversation_cache::State;
-    let state = match r.state {
-        CacheState::None => State::None,
-        CacheState::Hit => State::Hit,
-        CacheState::Partial => State::Partial,
-        CacheState::Miss => State::Miss,
-        CacheState::Expired => State::Expired,
-    };
-    kwaai_rpc::v1::ConversationCache {
-        conversation_id: r.conversation_id,
-        state: state as i32,
-        cached_tokens: r.cached_tokens,
-        reused_tokens: r.reused_tokens,
-        prefill_tokens: r.prefill_tokens,
-        expires_at_unix_ms: r.expires_at_unix_ms,
-        miss_reason: r.miss_reason,
-    }
-}
-
 fn progress_to_proto(p: crate::shard_cmd::InferenceProgress) -> InferenceEvent {
     use crate::shard_cmd::{HopFailureKind, ProgressPhase};
 
@@ -707,6 +684,30 @@ fn progress_to_proto(p: crate::shard_cmd::InferenceProgress) -> InferenceEvent {
         dropped_events: p
             .dropped_events
             .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+    }
+}
+
+/// Map the originator's conversation-cache report onto the wire type.
+fn cache_report_to_proto(
+    r: crate::routing::conversation_cache::CacheReport,
+) -> kwaai_rpc::v1::ConversationCache {
+    use crate::routing::conversation_cache::CacheState;
+    use kwaai_rpc::v1::conversation_cache::State;
+    let state = match r.state {
+        CacheState::None => State::None,
+        CacheState::Hit => State::Hit,
+        CacheState::Partial => State::Partial,
+        CacheState::Miss => State::Miss,
+        CacheState::Expired => State::Expired,
+    };
+    kwaai_rpc::v1::ConversationCache {
+        conversation_id: r.conversation_id,
+        state: state as i32,
+        cached_tokens: r.cached_tokens,
+        reused_tokens: r.reused_tokens,
+        prefill_tokens: r.prefill_tokens,
+        expires_at_unix_ms: r.expires_at_unix_ms,
+        miss_reason: r.miss_reason,
     }
 }
 
