@@ -1,5 +1,13 @@
 # KwaaiNet — Claude Code Instructions
 
+## Working charter (read at the start of every session)
+
+[`CHARTER.md`](CHARTER.md) holds the principles for how sessions work with the
+maintainer: verify before claiming, fresh state before acting, one thread at a
+time, and the rest, each with the incident that earned it. This file keeps the
+mechanics. When a session ends with "wrap up", fold its lessons into the charter
+and write a hand-off under `projects/kwaai-platform/plans/`.
+
 ## PR Triage (run at the start of every session)
 
 Reza is responsible for merging all community pull requests. At the start of each conversation,
