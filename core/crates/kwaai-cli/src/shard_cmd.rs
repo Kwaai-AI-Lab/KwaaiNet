@@ -3946,9 +3946,8 @@ fn version_meets_minimum(version_str: &str) -> bool {
 }
 
 /// The valid block counts a node may serve.
-const VALID_BLOCK_COUNTS: [usize; 4] = [4, 8, 16, 32];
+const VALID_BLOCK_COUNTS: [usize; 5] = [4, 8, 16, 24, 32];
 
-/// Round `n` to the nearest value in `VALID_BLOCK_COUNTS`.
 /// Whether the rebalancer should run for this node.
 ///
 /// Two conditions, both of which were bugs when missing:
@@ -3965,6 +3964,7 @@ pub fn should_rebalance(flag: bool, cfg: &KwaaiNetConfig) -> bool {
     (flag || cfg.auto_rebalance) && !cfg.start_block_user_pinned()
 }
 
+/// Round `n` to the nearest value in `VALID_BLOCK_COUNTS`; a tie goes to the smaller.
 pub fn snap_to_valid_blocks(n: usize) -> usize {
     *VALID_BLOCK_COUNTS
         .iter()
@@ -5670,8 +5670,11 @@ mod tests {
         assert_eq!(snap_to_valid_blocks(12), 8);
         assert_eq!(snap_to_valid_blocks(13), 16);
         assert_eq!(snap_to_valid_blocks(16), 16);
-        assert_eq!(snap_to_valid_blocks(24), 16);
-        assert_eq!(snap_to_valid_blocks(25), 32);
+        assert_eq!(snap_to_valid_blocks(20), 16);
+        assert_eq!(snap_to_valid_blocks(21), 24);
+        assert_eq!(snap_to_valid_blocks(24), 24);
+        assert_eq!(snap_to_valid_blocks(28), 24);
+        assert_eq!(snap_to_valid_blocks(29), 32);
         assert_eq!(snap_to_valid_blocks(32), 32);
         assert_eq!(snap_to_valid_blocks(64), 32);
     }
