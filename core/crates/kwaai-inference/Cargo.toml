@@ -25,6 +25,9 @@ tokenizers = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# KV session digests
+sha2 = "0.10"
+
 # Error handling
 thiserror = { workspace = true }
 anyhow = { workspace = true }

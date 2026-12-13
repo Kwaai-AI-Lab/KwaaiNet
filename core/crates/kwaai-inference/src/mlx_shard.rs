@@ -6,12 +6,12 @@
 //! Compiled only with `--features mlx` on Apple Silicon (`cfg(mlx)`).
 
 use crate::error::{InferenceError, InferenceResult};
+use crate::kv::{plan_step, KvLedger, KvLimits, KvPlan, KvSession, KvState, KvStep, KvTable};
 use crate::tokenizer::BpeTokenizer;
 use mlx_rs::module::Module;
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::{nn, Array};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -412,18 +412,44 @@ fn compiled_block_forward(inputs: &[Array]) -> Result<Vec<Array>, mlx_rs::error:
 
 struct MlxSession {
     kv: Vec<Option<(Array, Array)>>,
-    /// The position after the last step taken.
-    next_pos: usize,
-    last_access: Instant,
+    ledger: KvLedger,
+}
+impl KvSession for MlxSession {
+    fn ledger(&self) -> &KvLedger {
+        &self.ledger
+    }
 }
 impl MlxSession {
-    fn new(n: usize) -> Self {
+    fn new(n: usize, ledger: KvLedger) -> Self {
         Self {
             kv: vec![None; n],
-            next_pos: 0,
-            last_access: Instant::now(),
+            ledger,
         }
     }
+    /// Cut every block's cache back to `len` positions. The uncompiled path
+    /// caches `[b, heads, seq, dim]`, the compiled one `[b, seq, heads, dim]`.
+    fn truncate(&mut self, len: usize, compiled: bool) {
+        let n = len as i32;
+        let cut = |a: &Array| {
+            if compiled {
+                a.index((.., ..n, .., ..))
+            } else {
+                a.index((.., .., ..n, ..))
+            }
+        };
+        for c in &mut self.kv {
+            *c = match c.take() {
+                Some((k, v)) if len > 0 => Some((cut(&k), cut(&v))),
+                _ => None,
+            };
+        }
+        self.ledger.rewind(len as u32);
+    }
+}
+
+/// `KWAAINET_MLX_COMPILE=1` opts into the compiled block forward.
+fn compiled_forward() -> bool {
+    std::env::var("KWAAINET_MLX_COMPILE").as_deref() == Ok("1")
 }
 
 pub struct MlxTransformerShard {
@@ -435,25 +461,28 @@ pub struct MlxTransformerShard {
     pub start_block: usize,
     pub end_block: usize,
     pub cfg: MlxShardConfig,
-    sessions: Arc<Mutex<HashMap<u64, MlxSession>>>,
+    sessions: Arc<Mutex<KvTable<MlxSession>>>,
 }
 
 /// Handle on a shard's session table that outlives any lock on the shard itself.
 #[derive(Clone)]
-pub struct MlxSessions(Arc<Mutex<HashMap<u64, MlxSession>>>);
+pub struct MlxSessions(Arc<Mutex<KvTable<MlxSession>>>);
 impl MlxSessions {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, MlxSession>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, KvTable<MlxSession>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
-    /// Evict sessions idle for 10 minutes. Never contends with a forward:
+    /// Evict idle sessions. Never contends with a forward:
     /// `run_blocks` takes its session out of the table while it runs.
     pub fn gc(&self) {
         let mut s = self.lock();
-        let b = s.len();
-        s.retain(|_, v| v.last_access.elapsed().as_secs() < 600);
-        if b > s.len() {
-            info!("MLX GC: {}", b - s.len());
+        let gone = s.gc();
+        if gone > 0 {
+            info!("MLX GC: {gone}");
         }
+    }
+    /// Set the idle timeout and session cap.
+    pub fn set_limits(&self, limits: KvLimits) {
+        self.lock().set_limits(limits);
     }
 }
 
@@ -625,7 +654,7 @@ impl MlxTransformerShard {
             start_block: start,
             end_block: end,
             cfg: c,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(KvTable::default())),
         })
     }
     pub fn is_first(&self) -> bool {
@@ -641,36 +670,64 @@ impl MlxTransformerShard {
         self.sessions().gc()
     }
     /// Take the session out of the table for a step of `len` tokens at `sp`,
-    /// refusing one its KV already holds. A forward that fails drops it: its
-    /// KV cache is half-appended and cannot be resumed.
-    fn take_session(&self, sid: u64, sp: usize, len: usize) -> InferenceResult<MlxSession> {
+    /// refusing one that does not fit it (the session stays as it was). A
+    /// forward that fails drops it: its KV cache is half-appended.
+    fn take_session(
+        &self,
+        sid: u64,
+        sp: usize,
+        len: usize,
+        step: &KvStep,
+        compiled: bool,
+    ) -> InferenceResult<MlxSession> {
         let sessions = self.sessions();
         let mut table = sessions.lock();
-        let mut sess = table
-            .remove(&sid)
-            .unwrap_or_else(|| MlxSession::new(self.blocks.len()));
-        if let Err(e) = crate::shard::advance_kv(&mut sess.next_pos, sp, len) {
-            table.insert(sid, sess);
-            return Err(e);
+        let plan = plan_step(
+            table.get(sid).map(|s| &s.ledger),
+            sp as u32,
+            len as u32,
+            step.expect.as_ref(),
+        )
+        .map_err(err)?;
+        let mut sess = match table.remove(sid) {
+            Some(s) => s,
+            None => MlxSession::new(
+                self.blocks.len(),
+                KvLedger::new(sid, self.start_block as u32, self.end_block as u32),
+            ),
+        };
+        if let KvPlan::Rewind(to) = plan {
+            sess.truncate(to as usize, compiled);
         }
-        sess.last_access = Instant::now();
+        sess.ledger.fold(sp as u32, len as u32, &step.input);
         Ok(sess)
     }
-    fn put_session(&self, sid: u64, sess: MlxSession) {
-        self.sessions().lock().insert(sid, sess);
+    fn put_session(&self, sid: u64, sess: MlxSession) -> KvState {
+        let sessions = self.sessions();
+        let mut table = sessions.lock();
+        let state = sess.ledger.state(&table.limits());
+        table.insert(sid, sess);
+        state
     }
-    fn run_blocks(&mut self, mut x: Array, sp: usize, sid: u64) -> InferenceResult<Array> {
+    fn run_blocks(
+        &mut self,
+        mut x: Array,
+        sp: usize,
+        sid: u64,
+        step: &KvStep,
+    ) -> InferenceResult<(Array, KvState)> {
         // `compiled_block_forward` cannot read a traced scalar, so it ropes every
         // decode step at offset 0. The uncompiled path is the default;
         // KWAAINET_MLX_COMPILE=1 opts back in for A/B timing.
-        if std::env::var("KWAAINET_MLX_COMPILE").as_deref() != Ok("1") {
-            let mut sess = self.take_session(sid, sp, x.shape()[1] as usize)?;
+        let compiled = compiled_forward();
+        if !compiled {
+            let mut sess = self.take_session(sid, sp, x.shape()[1] as usize, step, false)?;
             for (i, b) in self.blocks.iter_mut().enumerate() {
                 x = b.forward(&x, &mut sess.kv[i], sp)?;
             }
             x.eval().map_err(err)?;
-            self.put_session(sid, sess);
-            return Ok(x);
+            let state = self.put_session(sid, sess);
+            return Ok((x, state));
         }
 
         // Set global config (once) for the compiled function
@@ -694,7 +751,7 @@ impl MlxTransformerShard {
             ));
         }
 
-        let mut s = self.take_session(sid, sp, x.shape()[1] as usize)?;
+        let mut s = self.take_session(sid, sp, x.shape()[1] as usize, step, true)?;
 
         let empty_kv = Array::from_slice::<f32>(&[0.0], &[1]);
 
@@ -725,33 +782,51 @@ impl MlxTransformerShard {
         }
 
         x.eval().map_err(err)?;
-        self.put_session(sid, s);
-        Ok(x)
+        let state = self.put_session(sid, s);
+        Ok((x, state))
     }
     /// **First node**: embed token IDs, run this shard's blocks, return hidden
     /// states `[1, seq_len, hidden_dim]`.
     ///
     /// Mirrors [`crate::TransformerShard::forward_first`] so a shard chain can
     /// mix Candle and MLX nodes.
-    pub fn forward_first(&mut self, sid: u64, tids: &[u32], sp: usize) -> InferenceResult<Array> {
+    pub fn forward_first(
+        &mut self,
+        sid: u64,
+        tids: &[u32],
+        sp: usize,
+        step: &KvStep,
+    ) -> InferenceResult<(Array, KvState)> {
         let emb = self.embedding.as_mut().ok_or_else(|| {
             err("forward_first() called on a shard that does not hold the embedding (start_block != 0)")
         })?;
         let ids: Vec<i32> = tids.iter().map(|&i| i as i32).collect();
         let tok = Array::from_slice::<i32>(&ids, &[1, ids.len() as i32]);
         let h = emb.forward(&tok).map_err(err)?;
-        self.run_blocks(h, sp, sid)
+        self.run_blocks(h, sp, sid, step)
     }
 
     /// **Middle node**: hidden states in, this shard's blocks, hidden states out.
-    pub fn forward_middle(&mut self, sid: u64, hidden: Array, sp: usize) -> InferenceResult<Array> {
-        self.run_blocks(hidden, sp, sid)
+    pub fn forward_middle(
+        &mut self,
+        sid: u64,
+        hidden: Array,
+        sp: usize,
+        step: &KvStep,
+    ) -> InferenceResult<(Array, KvState)> {
+        self.run_blocks(hidden, sp, sid, step)
     }
 
     /// **Last node**: hidden states in, run blocks, final RMSNorm + LM head,
     /// logits `[1, 1, vocab_size]` out.
-    pub fn forward_last(&mut self, sid: u64, hidden: Array, sp: usize) -> InferenceResult<Array> {
-        let x = self.run_blocks(hidden, sp, sid)?;
+    pub fn forward_last(
+        &mut self,
+        sid: u64,
+        hidden: Array,
+        sp: usize,
+        step: &KvStep,
+    ) -> InferenceResult<(Array, KvState)> {
+        let (x, state) = self.run_blocks(hidden, sp, sid, step)?;
         let norm = self
             .norm
             .as_ref()
@@ -769,10 +844,16 @@ impl MlxTransformerShard {
         let xl = mlx_rs::fast::rms_norm(&xl, Some(norm.weight.as_ref()), norm.eps).map_err(err)?;
         let logits = xl.matmul(lm_wt).map_err(err)?;
         logits.eval().map_err(err)?;
-        Ok(logits)
+        Ok((logits, state))
     }
 
-    pub fn forward_full(&mut self, sid: u64, tids: &[u32], sp: usize) -> InferenceResult<Array> {
+    pub fn forward_full(
+        &mut self,
+        sid: u64,
+        tids: &[u32],
+        sp: usize,
+        step: &KvStep,
+    ) -> InferenceResult<(Array, KvState)> {
         let emb = self.embedding.as_mut().ok_or_else(|| err("no emb"))?;
         let t0 = Instant::now();
         let ids: Vec<i32> = tids.iter().map(|&i| i as i32).collect();
@@ -780,7 +861,7 @@ impl MlxTransformerShard {
         let h = emb.forward(&tok).map_err(err)?;
         let te = t0.elapsed();
         let t1 = Instant::now();
-        let x = self.run_blocks(h, sp, sid)?;
+        let (x, state) = self.run_blocks(h, sp, sid, step)?;
         let tb = t1.elapsed();
         let norm = self.norm.as_ref().ok_or_else(|| err("no norm"))?;
         let lm_wt = self
@@ -800,7 +881,7 @@ impl MlxTransformerShard {
         let th = t2.elapsed();
         eprintln!("[PERF-MLX] forward_full: {} tok, embed={:.1}ms blocks={:.0}ms head={:.1}ms total={:.0}ms",
             tids.len(), te.as_secs_f64()*1e3, tb.as_secs_f64()*1e3, th.as_secs_f64()*1e3, t0.elapsed().as_secs_f64()*1e3);
-        Ok(logits)
+        Ok((logits, state))
     }
 }
 
@@ -924,6 +1005,7 @@ fn install_metallib() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::kv::KvLedger;
     use mlx_rs::module::Module;
     use mlx_rs::ops::indexing::IndexOp;
     use mlx_rs::Array;
@@ -1067,7 +1149,9 @@ mod tests {
         let cshard = crate::TransformerShard::load(&[f1.as_path()], &cfgp, &dev, 0, 1).unwrap();
         let mut mshard = super::MlxTransformerShard::load(&[f1.as_path()], &cfgp, 0, 1).unwrap();
 
-        let ch = cshard.forward_first(1, &ids, 0).unwrap();
+        let (ch, _) = cshard
+            .forward_first(1, &ids, 0, &Default::default())
+            .unwrap();
         let cv: Vec<f32> = ch
             .to_dtype(candle_core::DType::F32)
             .unwrap()
@@ -1076,7 +1160,9 @@ mod tests {
             .to_vec1()
             .unwrap();
 
-        let mh = mshard.forward_first(1, &ids, 0).unwrap();
+        let (mh, _) = mshard
+            .forward_first(1, &ids, 0, &Default::default())
+            .unwrap();
         let mh32 = mh.as_dtype(mlx_rs::Dtype::Float32).unwrap();
         mh32.eval().unwrap();
         let mv: Vec<f32> = mh32.as_slice::<f32>().to_vec();
@@ -1307,6 +1393,15 @@ mod tests {
                 assert!((a[i] - b[i]).abs() < 1e-4, "pos {t}: {a:?} vs {b:?}");
             }
         }
+
+        // Rewound to `split`, the session replays the second chunk exactly.
+        let mut sess = super::MlxSession::new(1, KvLedger::new(1, 0, 1));
+        sess.kv[0] = kv;
+        sess.truncate(split, false);
+        let (k, v) = sess.kv[0].as_ref().unwrap();
+        assert_eq!((k.shape()[2], v.shape()[2]), (split as i32, split as i32));
+        let again = run(&mut attn, &mut sess.kv[0], split, seq);
+        assert_eq!(again, chunked[split * hid..].to_vec());
     }
 
     #[test]
@@ -1563,7 +1658,9 @@ mod tests {
             ids.insert(0, bos);
         }
         eprintln!("  forward_full ({} tokens)...", ids.len());
-        let logits = shard.forward_full(1, &ids, 0).expect("forward");
+        let (logits, _) = shard
+            .forward_full(1, &ids, 0, &Default::default())
+            .expect("forward");
         let flat = logits.reshape(&[-1]).unwrap();
         let next: i32 = mlx_rs::ops::indexing::argmax(&flat, None)
             .unwrap()
@@ -1625,17 +1722,20 @@ mod tests {
 
         // ── Warm-up (2 forward passes, separate session) ─────────────────
         eprintln!("  Warm-up (2 steps)...");
-        let _ = shard.forward_full(0xAAAA_u64, &ids, 0);
+        let _ = shard.forward_full(0xAAAA_u64, &ids, 0, &Default::default());
         let logits = shard
-            .forward_full(0xAAAA_u64, &[1u32], ids.len())
-            .expect("warm-up 2");
+            .forward_full(0xAAAA_u64, &[1u32], ids.len(), &Default::default())
+            .expect("warm-up 2")
+            .0;
         logits.eval().ok();
         eprintln!("  Warm-up done.");
 
         // ── Prefill (timed) ──────────────────────────────────────────────
         let session = 0xBBBB_u64;
         let t_pre = Instant::now();
-        let logits = shard.forward_full(session, &ids, 0).expect("prefill");
+        let (logits, _) = shard
+            .forward_full(session, &ids, 0, &Default::default())
+            .expect("prefill");
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
         // Sample first token
@@ -1652,8 +1752,9 @@ mod tests {
         let t_dec = Instant::now();
         for _ in 0..n_decode {
             let logits = shard
-                .forward_full(session, &[next as u32], sp)
-                .expect("decode");
+                .forward_full(session, &[next as u32], sp, &Default::default())
+                .expect("decode")
+                .0;
             let flat = logits.reshape(&[-1]).unwrap();
             next = mlx_rs::ops::indexing::argmax(&flat, None)
                 .unwrap()

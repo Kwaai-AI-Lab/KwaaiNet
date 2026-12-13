@@ -15,10 +15,10 @@
 //!     to `None` (we are NOT silently widening absent-vs-empty).
 
 use kwaai_rpc::v1::{
-    client_frame, server_frame, ChatMessage, ChatToken, ClientFrame, ConnectedPeer, DhtKnownKey,
-    DhtRecord, DhtRecordKind, DhtRecordsReply, DhtRecordsRequest, DhtRole, DhtSubkey, DhtValueView,
-    KadStatus, NetworkRequest, NetworkUpdate, PeerConnKind, RoutingPeer, SelfStatus, ServerFrame,
-    UpdateReason,
+    client_frame, conversation_cache, server_frame, ChatMessage, ChatToken, ClientFrame,
+    ConnectedPeer, ConversationCache, DhtKnownKey, DhtRecord, DhtRecordKind, DhtRecordsReply,
+    DhtRecordsRequest, DhtRole, DhtSubkey, DhtValueView, KadStatus, NetworkRequest, NetworkUpdate,
+    PeerConnKind, RoutingPeer, SelfStatus, ServerFrame, UpdateReason,
 };
 use prost::Message;
 
@@ -608,4 +608,44 @@ fn dht_records_roundtrip_carries_the_listing_bounds() {
         panic!("wrong arm");
     };
     assert!(r.records.len() < r.total_records as usize);
+}
+
+/// Tag 29 asserted as bytes, like tag 26 above; 27 and 28 are held by parked branches.
+#[test]
+fn conversation_cache_occupies_oneof_tag_29() {
+    // (29 << 3) | 2 = 234 => varint [0xea, 0x01].
+    let frame = ServerFrame {
+        id: 1,
+        body: Some(server_frame::Body::ConversationCache(
+            ConversationCache::default(),
+        )),
+    };
+    assert_eq!(
+        frame.encode_to_vec().as_slice(),
+        &[0x08, 0x01, 0xea, 0x01, 0x00]
+    );
+}
+
+/// Both optionals survive as set and as absent.
+#[test]
+fn conversation_cache_roundtrip() {
+    for (expires, reason) in [
+        (Some(1_765_000_000_000), Some("KV_MISS".to_string())),
+        (None, None),
+    ] {
+        let frame = ServerFrame {
+            id: 4,
+            body: Some(server_frame::Body::ConversationCache(ConversationCache {
+                conversation_id: "c-1".into(),
+                state: conversation_cache::State::Partial as i32,
+                cached_tokens: 900,
+                reused_tokens: 850,
+                prefill_tokens: 40,
+                expires_at_unix_ms: expires,
+                miss_reason: reason,
+            })),
+        };
+        let decoded = ServerFrame::decode(frame.encode_to_vec().as_slice()).expect("must decode");
+        assert_eq!(decoded, frame);
+    }
 }

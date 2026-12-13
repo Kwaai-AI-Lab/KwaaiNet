@@ -470,11 +470,23 @@ pub struct ShardConfig {
     /// so a change applies to the next one. Read it through [`Self::max_tokens`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Seconds a served session's KV outlives its last step, at least
+    /// [`MIN_KV_IDLE_SECS`]. Read it through [`Self::kv_limits`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_idle_secs: Option<u64>,
+    /// Most sessions a served shard holds; past it the least recently used goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_max_sessions: Option<u32>,
     /// Serve synthetic blocks instead of a model (bed routing tests).
     #[cfg(feature = "synthetic")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synthetic: Option<crate::synthetic::SyntheticConfig>,
 }
+
+/// The least `shard.kv_idle_secs` takes. A hop sits idle while the rest of
+/// its path computes the run's step, as long as a hop deadline (300 s), so a
+/// shorter idle limit could collect a session in the middle of its run.
+pub const MIN_KV_IDLE_SECS: u64 = kwaai_inference::kv::EVICTION_GRACE_SECS;
 
 /// A run's length when neither the run nor `shard.max_tokens` names one.
 pub const DEFAULT_MAX_TOKENS: usize = 200;
@@ -485,6 +497,23 @@ impl ShardConfig {
         self.max_tokens
             .filter(|&n| n > 0)
             .map_or(DEFAULT_MAX_TOKENS, |n| n as usize)
+    }
+
+    /// `shard.kv_idle_secs` and `shard.kv_max_sessions`, defaults where unset
+    /// or 0. An idle limit below [`MIN_KV_IDLE_SECS`], as a hand-edited file
+    /// may hold, is raised to it.
+    pub fn kv_limits(&self) -> kwaai_inference::kv::KvLimits {
+        let d = kwaai_inference::kv::KvLimits::default();
+        kwaai_inference::kv::KvLimits {
+            idle_secs: self
+                .kv_idle_secs
+                .filter(|&n| n > 0)
+                .map_or(d.idle_secs, |n| n.max(MIN_KV_IDLE_SECS)),
+            max_sessions: self
+                .kv_max_sessions
+                .filter(|&n| n > 0)
+                .map_or(d.max_sessions, |n| n as usize),
+        }
     }
 }
 
@@ -1414,6 +1443,27 @@ impl KwaaiNetConfig {
                     .context("shard.max_tokens must be a whole number of at least 1")?;
                 self.shard.max_tokens = Some(n)
             }
+            "shard.kv_idle_secs" => {
+                let n: u64 = value
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= MIN_KV_IDLE_SECS)
+                    .with_context(|| {
+                        format!(
+                            "shard.kv_idle_secs must be a whole number of at least {MIN_KV_IDLE_SECS} \
+                             (a hop deadline: a session is idle while the rest of its path computes)"
+                        )
+                    })?;
+                self.shard.kv_idle_secs = Some(n)
+            }
+            "shard.kv_max_sessions" => {
+                let n: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .context("shard.kv_max_sessions must be a whole number of at least 1")?;
+                self.shard.kv_max_sessions = Some(n)
+            }
             "use_gpu" => self.use_gpu = parse_bool(value)?,
             "log_level" => {
                 self.log_level = parse_log_level(value)
@@ -2257,6 +2307,44 @@ mod shard_backend_and_grpc_port_keys {
         // A hand-written 0 reads as the default rather than an empty answer.
         let zero: KwaaiNetConfig = serde_yaml::from_str("shard:\n  max_tokens: 0\n").unwrap();
         assert_eq!(zero.shard.max_tokens(), DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
+    fn shard_kv_limits_default_set_and_round_trip() {
+        use kwaai_inference::kv::KvLimits;
+        let mut cfg = KwaaiNetConfig::default();
+        assert_eq!(cfg.shard.kv_limits(), KvLimits::default());
+        assert_eq!(
+            (
+                KvLimits::default().idle_secs,
+                KvLimits::default().max_sessions
+            ),
+            (600, 64)
+        );
+        let y = serde_yaml::to_string(&cfg).expect("serialise");
+        assert!(!y.contains("kv_"), "unset stays out of the file");
+
+        cfg.set_key("shard.kv_idle_secs", "900").unwrap();
+        cfg.set_key("shard.kv_max_sessions", "8").unwrap();
+        let y = serde_yaml::to_string(&cfg).expect("serialise");
+        let back: KwaaiNetConfig = serde_yaml::from_str(&y).expect("reload");
+        assert_eq!(
+            back.shard.kv_limits(),
+            KvLimits {
+                idle_secs: 900,
+                max_sessions: 8
+            }
+        );
+        // Below a hop deadline, a session could be collected mid-run.
+        assert!(cfg.set_key("shard.kv_idle_secs", "30").is_err());
+        let low: KwaaiNetConfig =
+            serde_yaml::from_str("shard:\n  kv_idle_secs: 30\n").expect("parse");
+        assert_eq!(low.shard.kv_limits().idle_secs, MIN_KV_IDLE_SECS);
+        for key in ["shard.kv_idle_secs", "shard.kv_max_sessions"] {
+            for bad in ["0", "-1", "x"] {
+                assert!(cfg.set_key(key, bad).is_err(), "{key}={bad}");
+            }
+        }
     }
 
     #[test]

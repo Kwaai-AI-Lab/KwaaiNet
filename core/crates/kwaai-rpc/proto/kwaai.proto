@@ -230,7 +230,46 @@ message ServerFrame {
 
         // Reply to a DhtRecordsRequest.
         DhtRecordsReply dht_records = 26;
+
+        // What a shard_run with a conversation_id did with the daemon's
+        // conversation cache. Sent on the op id when the cache decision is
+        // made (before prefill), again if a reused session falls back to a
+        // full prefill (state MISS), and just before Done. Never sent
+        // without a conversation_id. Tags 27-28 are reserved by
+        // parked branches.
+        ConversationCache conversation_cache = 29;
     }
+}
+
+// Whether a shard_run resumed its conversation's session on the hops
+// instead of re-processing the whole transcript.
+message ConversationCache {
+    enum State {
+        // Nothing cached for this conversation (first turn, an older
+        // peer on the route, or a daemon restart).
+        NONE = 0;
+        // The whole cached session was reused.
+        HIT = 1;
+        // The session was rewound to a shorter cached prefix and reused.
+        PARTIAL = 2;
+        // A cached session existed but could not be used; see miss_reason.
+        MISS = 3;
+        // The cached session had likely expired on some hop.
+        EXPIRED = 4;
+    }
+    string conversation_id = 1;
+    State state = 2;
+    // At the decision: tokens the cache held. Before Done: tokens now
+    // cached for the next turn (0 when it cannot resume).
+    uint32 cached_tokens = 3;
+    // Tokens the hops already held and were not sent again.
+    uint32 reused_tokens = 4;
+    // Prompt tokens prefilled this turn.
+    uint32 prefill_tokens = 5;
+    // Earliest hop expiry, wall clock, from each hop's approximate idle
+    // time left. Past it, the next turn will likely re-process everything.
+    optional int64 expires_at_unix_ms = 6;
+    optional string miss_reason = 7;
 }
 
 // Sent from client → server to abort an in-flight operation by id.
@@ -1045,6 +1084,10 @@ enum HopFailure {
 
     // Anything else. Blacklisted for this run.
     HOP_FAILURE_OTHER = 4;
+
+    // The peer no longer holds the session state expected of it
+    // (KV_MISS / KV_MISMATCH). NOT blacklisted: a fresh prefill cures it.
+    HOP_FAILURE_KV_STALE = 5;
 }
 
 // One hop of a pinned route: which peer serves which block range.

@@ -1,6 +1,7 @@
 //! How one token step travels the pinned path. Each strategy lives in its
 //! own file; discovery, path pinning and circuits stay in `shard_cmd`.
 
+pub mod conversation_cache;
 pub mod forward_chain;
 mod hop;
 mod star;
@@ -9,6 +10,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use kwaai_inference::kv::{KvExpect, KvState};
 use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 
@@ -21,7 +23,7 @@ use crate::shard_cmd::{BlockServerEntry, ProgressSink, TokenContext};
 
 #[cfg(test)]
 pub use hop::{classify_hop_failure, hop_candidates};
-pub use hop::{ChainPositionError, HopTiming};
+pub use hop::{ChainPositionError, HopTiming, KvRefused};
 pub use star::forward_through_chain;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -94,10 +96,45 @@ impl Router {
         reputation: Option<Arc<Mutex<ReputationStore>>>,
         token_ctx: TokenContext,
     ) -> Result<InferenceResponse> {
+        self.forward_kv(
+            client,
+            chain,
+            total_blocks,
+            session_id,
+            seq_pos,
+            first_request,
+            our_peer_id,
+            failed_peers,
+            unreached,
+            sink,
+            reputation,
+            token_ctx,
+            &mut StepKv::default(),
+        )
+        .await
+    }
+
+    /// [`Router::forward`], attaching `kv.expect` per hop and collecting each
+    /// hop's reported state into `kv.reported`. A step expecting state goes star.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_kv(
+        &mut self,
+        client: &mut P2PClient,
+        chain: &[BlockServerEntry],
+        total_blocks: usize,
+        session_id: u64,
+        seq_pos: u32,
+        first_request: InferenceRequest,
+        our_peer_id: Option<&PeerId>,
+        failed_peers: &mut HashSet<PeerId>,
+        unreached: &HashSet<PeerId>,
+        sink: Option<&dyn ProgressSink>,
+        reputation: Option<Arc<Mutex<ReputationStore>>>,
+        token_ctx: TokenContext,
+        kv: &mut StepKv,
+    ) -> Result<InferenceResponse> {
         match self {
-            Self::Chain(o)
-                if o.fallback.is_none() && is_decode_step(&first_request) && chain.len() > 1 =>
-            {
+            Self::Chain(o) if o.fallback.is_none() && by_chain(&first_request, kv, chain.len()) => {
                 o.step(
                     client,
                     chain,
@@ -111,6 +148,7 @@ impl Router {
                     sink,
                     reputation,
                     token_ctx,
+                    kv,
                 )
                 .await
             }
@@ -128,11 +166,52 @@ impl Router {
                     sink,
                     reputation,
                     token_ctx,
+                    kv,
                 )
                 .await
             }
         }
     }
+}
+
+/// One hop's session state as it reported it after a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopKv {
+    pub peer_id: PeerId,
+    pub start_block: usize,
+    pub kv: Option<KvState>,
+}
+
+/// Per-hop KV bookkeeping for one step: what each hop must hold going in,
+/// and what each reported holding after.
+#[derive(Debug, Default)]
+pub struct StepKv {
+    pub expect: Vec<(PeerId, usize, KvExpect)>,
+    pub reported: Vec<HopKv>,
+}
+
+impl StepKv {
+    /// What the hop `peer` serving from `start_block` is expected to hold.
+    pub fn expect_for(&self, peer: &PeerId, start_block: usize) -> Option<KvExpect> {
+        self.expect
+            .iter()
+            .find(|(p, s, _)| p == peer && *s == start_block)
+            .map(|(_, _, e)| *e)
+    }
+
+    pub fn report(&mut self, peer_id: PeerId, start_block: usize, kv: Option<KvState>) {
+        self.reported.push(HopKv {
+            peer_id,
+            start_block,
+            kv,
+        });
+    }
+}
+
+/// Whether a step may go by forward chain: a decode step over several hops
+/// that proves no hop's state, since a chain request never carries one.
+fn by_chain(req: &InferenceRequest, kv: &StepKv, hops: usize) -> bool {
+    kv.expect.is_empty() && is_decode_step(req) && hops > 1
 }
 
 /// Whether a step is one sampled token, the only kind a chain server takes;
@@ -155,6 +234,7 @@ mod tests {
             shape,
             data,
             sample: None,
+            expect_kv: None,
         }
     }
 
@@ -166,6 +246,26 @@ mod tests {
         assert!(!is_decode_step(&token_step(0, &[42])), "a one-token prompt");
         assert!(!is_decode_step(&token_step(0, &[1, 2, 3])), "first chunk");
         assert!(!is_decode_step(&token_step(256, &[1, 2, 3])), "later chunk");
+    }
+
+    /// A resumed turn's first step goes star even when it is a single token.
+    #[test]
+    fn a_step_expecting_kv_never_goes_by_chain() {
+        let step = token_step(7, &[42]);
+        assert!(by_chain(&step, &StepKv::default(), 2));
+        assert!(!by_chain(&step, &StepKv::default(), 1));
+        let kv = StepKv {
+            expect: vec![(
+                PeerId::random(),
+                0,
+                KvExpect {
+                    len: 7,
+                    digest: [0; 32],
+                },
+            )],
+            reported: vec![],
+        };
+        assert!(!by_chain(&step, &kv, 2));
     }
 
     #[test]

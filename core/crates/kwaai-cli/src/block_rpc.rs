@@ -26,6 +26,7 @@
 
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
+use kwaai_inference::kv::{KvState, KvStep};
 use kwaai_inference::TransformerShard;
 use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
@@ -117,6 +118,16 @@ impl LoadedShard {
             Self::Synthetic(s) => s.gc_sessions(),
         }
     }
+    /// `shard.kv_idle_secs` / `shard.kv_max_sessions` for this shard's sessions.
+    pub fn set_kv_limits(&self, limits: kwaai_inference::kv::KvLimits) {
+        match self {
+            Self::Candle(s) => s.set_kv_limits(limits),
+            #[cfg(mlx)]
+            Self::Mlx { sessions, .. } => sessions.set_limits(limits),
+            #[cfg(feature = "synthetic")]
+            Self::Synthetic(s) => s.set_kv_limits(limits),
+        }
+    }
 }
 
 // ── Protocol constant ─────────────────────────────────────────────────────────
@@ -177,6 +188,10 @@ pub struct InferenceRequest {
     /// request is named msgpack, and an unknown key is skipped on deserialise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<SamplingParams>,
+    /// The state the client expects this session to hold; set only on the
+    /// first step of a resumed turn. Absent, the bytes match older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_kv: Option<kwaai_inference::kv::KvExpect>,
 }
 
 /// Sent by a block server back to the coordinator.
@@ -190,6 +205,9 @@ pub struct InferenceResponse {
     pub data: Vec<u8>,
     /// Set when the server encountered an error.
     pub error: Option<String>,
+    /// The session's state after this step; older servers never send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv: Option<kwaai_inference::kv::KvState>,
 }
 
 // ── Tensor ↔ bytes helpers ────────────────────────────────────────────────────
@@ -461,6 +479,7 @@ pub fn make_block_rpc_handler(
                         shape: vec![],
                         data: vec![],
                         error: Some("node warming up — model loading in background".to_string()),
+                        kv: None,
                     };
                     rmp_serde::to_vec_named(&resp).map_err(|e| {
                         kwaai_p2p_daemon::error::Error::Protocol(format!(
@@ -482,6 +501,7 @@ pub fn make_block_rpc_handler(
                             shape: vec![],
                             data: vec![],
                             error: Some(e.to_string()),
+                            kv: None,
                         };
                         rmp_serde::to_vec_named(&resp).map_err(|e| {
                             kwaai_p2p_daemon::error::Error::Protocol(format!(
@@ -531,8 +551,8 @@ pub async fn run_inference_request(
 
     // Run the synchronous forward pass on the blocking thread pool so the
     // tokio runtime stays responsive to other tasks during compute.
-    let (shape, data, response_type) =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<u32>, Vec<u8>, ResponseType)> {
+    let (shape, data, response_type, kv) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<u32>, Vec<u8>, ResponseType, KvState)> {
             let fwd_start = std::time::Instant::now();
             if req.payload_type == PayloadType::TokenIds && !is_first {
                 bail!(
@@ -542,59 +562,61 @@ pub async fn run_inference_request(
             }
             let result = match &*shard {
                 LoadedShard::Candle(s) => {
-                    let (out, is_logits) = match req.payload_type {
+                    let step = KvStep::new(req.expect_kv, &req.data);
+                    let ((out, kv), is_logits) = match req.payload_type {
                         PayloadType::TokenIds => {
                             let ids = bytes_to_token_ids(&req.data).context("decode token IDs")?;
                             if is_last {
-                                (s.forward_full(session_id, &ids, seq_pos)?, true)
+                                (s.forward_full_kv(session_id, &ids, seq_pos, &step)?, true)
                             } else {
-                                (s.forward_first(session_id, &ids, seq_pos)?, false)
+                                (s.forward_first(session_id, &ids, seq_pos, &step)?, false)
                             }
                         }
                         PayloadType::HiddenStates => {
                             let hidden = f16_bytes_to_tensor(&req.data, &req.shape, &device)
                                 .context("decode hidden states")?;
                             if is_last {
-                                (s.forward_last(session_id, hidden, seq_pos)?, true)
+                                (s.forward_last(session_id, hidden, seq_pos, &step)?, true)
                             } else {
-                                (s.forward_middle(session_id, hidden, seq_pos)?, false)
+                                (s.forward_middle(session_id, hidden, seq_pos, &step)?, false)
                             }
                         }
                     };
                     let (shape, data) =
                         tensor_to_f16_bytes(&out).context("serialise output tensor")?;
-                    (shape, data, is_logits)
+                    (shape, data, is_logits, kv)
                 }
                 #[cfg(mlx)]
                 LoadedShard::Mlx { shard: m, .. } => {
+                    let step = KvStep::new(req.expect_kv, &req.data);
                     let mut m = lock_recover(m);
-                    let (out, is_logits) = match req.payload_type {
+                    let ((out, kv), is_logits) = match req.payload_type {
                         PayloadType::TokenIds => {
                             let ids = bytes_to_token_ids(&req.data).context("decode token IDs")?;
                             if is_last {
-                                (m.forward_full(session_id, &ids, seq_pos)?, true)
+                                (m.forward_full(session_id, &ids, seq_pos, &step)?, true)
                             } else {
-                                (m.forward_first(session_id, &ids, seq_pos)?, false)
+                                (m.forward_first(session_id, &ids, seq_pos, &step)?, false)
                             }
                         }
                         PayloadType::HiddenStates => {
                             let hidden = f16_bytes_to_array(&req.data, &req.shape)
                                 .context("decode hidden states")?;
                             if is_last {
-                                (m.forward_last(session_id, hidden, seq_pos)?, true)
+                                (m.forward_last(session_id, hidden, seq_pos, &step)?, true)
                             } else {
-                                (m.forward_middle(session_id, hidden, seq_pos)?, false)
+                                (m.forward_middle(session_id, hidden, seq_pos, &step)?, false)
                             }
                         }
                     };
                     let (shape, data) =
                         array_to_f16_bytes(&out).context("serialise output array")?;
-                    (shape, data, is_logits)
+                    (shape, data, is_logits, kv)
                 }
                 #[cfg(feature = "synthetic")]
                 LoadedShard::Synthetic(s) => s.forward(&req)?,
             };
-            let (shape, data, is_logits) = result;
+            let (shape, data, is_logits, kv) = result;
             // A synthetic final payload is a packet for the originator to verify, not logits.
             #[cfg(feature = "synthetic")]
             let sample = sample.filter(|_| !matches!(&*shard, LoadedShard::Synthetic(_)));
@@ -607,10 +629,11 @@ pub async fn run_inference_request(
                 reply = format!("{response_type:?}"),
                 "hop timing"
             );
-            Ok((shape, data, response_type))
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("forward pass panicked: {e}"))??;
+            Ok((shape, data, response_type, kv))
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("forward pass panicked: {e}"))??;
 
     Ok(InferenceResponse {
         session_id,
@@ -618,6 +641,7 @@ pub async fn run_inference_request(
         shape,
         data,
         error: None,
+        kv: Some(kv),
     })
 }
 
@@ -687,6 +711,7 @@ mod tests {
             shape: vec![1, 1, 4096],
             data: vec![0u8; 8192],
             sample: None,
+            expect_kv: None,
         };
         let bytes = rmp_serde::to_vec_named(&req).unwrap();
         let decoded: InferenceRequest = rmp_serde::from_slice(&bytes).unwrap();
@@ -704,6 +729,7 @@ mod tests {
             shape: vec![1, 32000],
             data: vec![0u8; 64000],
             error: None,
+            kv: None,
         };
         let bytes = rmp_serde::to_vec_named(&resp).unwrap();
         let decoded: InferenceResponse = rmp_serde::from_slice(&bytes).unwrap();
@@ -722,6 +748,7 @@ mod tests {
             shape: vec![],
             data: vec![],
             error: Some("session expired".to_string()),
+            kv: None,
         };
         let bytes = rmp_serde::to_vec_named(&resp).unwrap();
         let decoded: InferenceResponse = rmp_serde::from_slice(&bytes).unwrap();
@@ -846,6 +873,7 @@ mod tests {
             shape: vec![1, 1, 2],
             data: vec![0u8; 4],
             sample: Some(GREEDY),
+            expect_kv: None,
         };
         let bytes = rmp_serde::to_vec_named(&req).unwrap();
         let old: RequestBeforeSample = rmp_serde::from_slice(&bytes).unwrap();
@@ -862,6 +890,7 @@ mod tests {
             shape: vec![1],
             data: vec![1, 0, 0, 0],
             sample: None,
+            expect_kv: None,
         };
         let old = RequestBeforeSample {
             session_id: 7,
@@ -891,6 +920,7 @@ mod tests {
             shape: vec![1],
             data: vec![0; 4],
             sample: Some(p),
+            expect_kv: None,
         };
         let back: InferenceRequest =
             rmp_serde::from_slice(&rmp_serde::to_vec_named(&req).unwrap()).unwrap();
@@ -930,6 +960,7 @@ mod tests {
             shape,
             data,
             error: None,
+            kv: None,
         }
     }
 
@@ -982,6 +1013,7 @@ mod tests {
             shape,
             data,
             sample: Some(GREEDY),
+            expect_kv: None,
         };
         let raw = rmp_serde::to_vec_named(&req).unwrap();
         let shard = Arc::new(LoadedShard::Synthetic(whole));
@@ -990,6 +1022,85 @@ mod tests {
             .unwrap();
         assert_eq!(resp.response_type, ResponseType::Logits);
         Packet::decode(&resp.data).unwrap();
+    }
+
+    #[cfg(feature = "synthetic")]
+    #[tokio::test]
+    async fn a_reply_carries_the_session_state_and_a_refusal_names_its_kind() {
+        use crate::synthetic::{SyntheticConfig, SyntheticShard};
+        use kwaai_inference::kv::{KvExpect, KV_MISMATCH, KV_MISS};
+        let shard = Arc::new(LoadedShard::Synthetic(SyntheticShard::new(
+            vec![0; 4],
+            0,
+            32,
+            SyntheticConfig::default(),
+        )));
+        let req = |seq_pos, expect_kv| {
+            let (shape, data) = token_ids_to_bytes(&[1, 2, 3]);
+            InferenceRequest {
+                session_id: 7,
+                seq_pos,
+                payload_type: PayloadType::TokenIds,
+                shape,
+                data,
+                sample: None,
+                expect_kv,
+            }
+        };
+        let run = |r| run_inference_request(shard.clone(), Device::Cpu, r);
+        // What the handler puts in `InferenceResponse.error`.
+        let refusal = |e: anyhow::Error| e.to_string();
+
+        let kv = run(req(0, None)).await.unwrap().kv.unwrap();
+        assert_eq!((kv.len, kv.expires_in_s), (3, 600));
+        let held = KvExpect {
+            len: 3,
+            digest: kv.digest,
+        };
+        let mut wrong = held;
+        wrong.digest[0] ^= 1;
+        let err = refusal(run(req(3, Some(wrong))).await.unwrap_err());
+        assert!(err.contains(KV_MISMATCH), "{err}");
+        let next = run(req(3, Some(held))).await.unwrap().kv.unwrap();
+        assert_eq!(next.len, 6);
+
+        let mut other = req(5, None);
+        other.session_id = 8;
+        let err = refusal(run(other).await.unwrap_err());
+        assert!(err.contains(KV_MISS), "{err}");
+    }
+
+    #[test]
+    fn a_response_without_kv_is_byte_identical_to_the_old_format() {
+        #[derive(Serialize)]
+        struct ResponseBeforeKv {
+            session_id: u64,
+            response_type: ResponseType,
+            shape: Vec<u32>,
+            data: Vec<u8>,
+            error: Option<String>,
+        }
+        let new = reply(ResponseType::TokenId, vec![1], vec![4, 0, 0, 0]);
+        let old = ResponseBeforeKv {
+            session_id: new.session_id,
+            response_type: new.response_type,
+            shape: new.shape.clone(),
+            data: new.data.clone(),
+            error: None,
+        };
+        assert_eq!(
+            rmp_serde::to_vec_named(&new).unwrap(),
+            rmp_serde::to_vec_named(&old).unwrap()
+        );
+        let mut with = new;
+        with.kv = Some(kwaai_inference::kv::KvState {
+            len: 9,
+            digest: [3; 32],
+            expires_in_s: 600,
+        });
+        let back: InferenceResponse =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&with).unwrap()).unwrap();
+        assert_eq!(back.kv, with.kv);
     }
 
     #[test]

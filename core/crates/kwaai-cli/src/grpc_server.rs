@@ -119,6 +119,8 @@ pub struct KwaaiNetService {
     /// Captured at service construction so StatusReply.uptime_secs can
     /// report a process-level uptime without a separate clock.
     started_at: Instant,
+    /// Each conversation's resumable shard session, shared by every Session.
+    conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
     #[cfg(feature = "rag")]
     rag: RagShared,
 }
@@ -165,6 +167,7 @@ impl KwaaiNetService {
             net: Arc::new(RwLock::new(None)),
             dht: Arc::new(RwLock::new(None)),
             started_at: Instant::now(),
+            conversations: Arc::default(),
             #[cfg(feature = "rag")]
             rag: RagShared {
                 lock: Arc::new(Mutex::new(())),
@@ -264,6 +267,7 @@ impl KwaaiNet for KwaaiNetService {
         let net_slot = self.net.clone();
         let dht_slot = self.dht.clone();
         let started_at = self.started_at;
+        let conversations = self.conversations.clone();
         #[cfg(feature = "rag")]
         let rag = self.rag.clone();
         #[cfg(feature = "rag")]
@@ -364,7 +368,14 @@ impl KwaaiNet for KwaaiNetService {
                     }
 
                     client_frame::Body::ShardRun(req) => {
-                        spawn_session_shard_run(id, req, out_tx.clone(), cancels.clone()).await;
+                        spawn_session_shard_run(
+                            id,
+                            req,
+                            conversations.clone(),
+                            out_tx.clone(),
+                            cancels.clone(),
+                        )
+                        .await;
                     }
 
                     client_frame::Body::BlockCoverage(req) => {
@@ -630,6 +641,7 @@ fn progress_to_proto(p: crate::shard_cmd::InferenceProgress) -> InferenceEvent {
         Some(HopFailureKind::Transient) => HopFailure::Transient,
         Some(HopFailureKind::Timeout) => HopFailure::Timeout,
         Some(HopFailureKind::Other) => HopFailure::Other,
+        Some(HopFailureKind::KvStale) => HopFailure::KvStale,
     };
 
     InferenceEvent {
@@ -672,6 +684,30 @@ fn progress_to_proto(p: crate::shard_cmd::InferenceProgress) -> InferenceEvent {
         dropped_events: p
             .dropped_events
             .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+    }
+}
+
+/// Map the originator's conversation-cache report onto the wire type.
+fn cache_report_to_proto(
+    r: crate::routing::conversation_cache::CacheReport,
+) -> kwaai_rpc::v1::ConversationCache {
+    use crate::routing::conversation_cache::CacheState;
+    use kwaai_rpc::v1::conversation_cache::State;
+    let state = match r.state {
+        CacheState::None => State::None,
+        CacheState::Hit => State::Hit,
+        CacheState::Partial => State::Partial,
+        CacheState::Miss => State::Miss,
+        CacheState::Expired => State::Expired,
+    };
+    kwaai_rpc::v1::ConversationCache {
+        conversation_id: r.conversation_id,
+        state: state as i32,
+        cached_tokens: r.cached_tokens,
+        reused_tokens: r.reused_tokens,
+        prefill_tokens: r.prefill_tokens,
+        expires_at_unix_ms: r.expires_at_unix_ms,
+        miss_reason: r.miss_reason,
     }
 }
 
@@ -2042,6 +2078,7 @@ fn shard_run_turns(req: &ShardRunRequest) -> Result<Vec<crate::shard_cmd::Turn>,
 async fn spawn_session_shard_run(
     id: u64,
     req: ShardRunRequest,
+    conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2074,6 +2111,8 @@ async fn spawn_session_shard_run(
         // Opt-in per request: the client asks for routing telemetry only when
         // it has somewhere to show it.
         events: req.events,
+        conversation_id: req.conversation_id.filter(|c| !c.is_empty()),
+        conversations: Some(conversations),
     };
 
     let cancels_for_cleanup = cancels.clone();
@@ -2117,6 +2156,17 @@ async fn spawn_session_shard_run(
                                 id,
                                 body: Some(server_frame::Body::InferenceEvent(
                                     progress_to_proto(*p),
+                                )),
+                            };
+                            if out_tx.send(Ok(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(crate::shard_cmd::ShardRunEvent::Cache(r)) => {
+                            let frame = ServerFrame {
+                                id,
+                                body: Some(server_frame::Body::ConversationCache(
+                                    cache_report_to_proto(r),
                                 )),
                             };
                             if out_tx.send(Ok(frame)).await.is_err() {

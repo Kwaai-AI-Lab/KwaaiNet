@@ -43,8 +43,11 @@ use crate::config::{KwaaiNetConfig, DEFAULT_MAX_TOKENS};
 use crate::display::*;
 use crate::hf;
 use crate::reputation::ReputationStore;
+use crate::routing::conversation_cache::{
+    decide, unix_ms, CacheReport, CacheState, ConversationCache, TurnLedger,
+};
 pub use crate::routing::{ChainPositionError, HopTiming};
-use crate::routing::{RouteMode, Router};
+use crate::routing::{KvRefused, RouteMode, Router};
 
 // ── Entrypoint ────────────────────────────────────────────────────────────────
 
@@ -677,8 +680,17 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
         Err(e) => tracing::warn!("Could not start local bypass server: {e}"),
     }
 
+    let kv_limits = cfg.shard.kv_limits();
     if let Some(sc) = synthetic {
-        start_synthetic_shard(&mut client, &shard_cell, start_block, end_block, sc).await?;
+        start_synthetic_shard(
+            &mut client,
+            &shard_cell,
+            start_block,
+            end_block,
+            sc,
+            kv_limits,
+        )
+        .await?;
     } else {
         // ── Phase 2+3: download (if needed) + load in background task ─────────────
         let cell_bg = shard_cell.clone();
@@ -757,7 +769,7 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
                     shard.is_last()
                 ));
 
-                publish_shard(&cell_bg, shard).await;
+                publish_shard(&cell_bg, shard, kv_limits).await;
                 Ok(())
             }
             .await;
@@ -1732,6 +1744,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
             // Sent on every chunk, including prefill chunks whose token is
             // discarded: a 4-byte reply beats [1, n, vocab] logits.
             sample: Some(sampling),
+            expect_kv: None,
         };
 
         // Forward through the pinned path.
@@ -2063,6 +2076,9 @@ pub struct ShardRunOptions {
     /// run's channel with tokens, so producing them unasked adds
     /// backpressure to the path the caller is actually waiting on.
     pub events: bool,
+    /// Resume this conversation's session from `conversations` when it can.
+    pub conversation_id: Option<String>,
+    pub conversations: Option<Arc<ConversationCache>>,
 }
 
 /// Events emitted by [`run_streaming`]. Every successful generation ends with
@@ -2076,6 +2092,9 @@ pub enum ShardRunEvent {
     /// when [`ShardRunOptions::events`] is set; a consumer that does not
     /// care can ignore this arm without any change in behaviour.
     Progress(Box<InferenceProgress>),
+    /// What the turn did with the conversation cache; only with a
+    /// `conversation_id`, once at the decision and once before `Done`.
+    Cache(CacheReport),
     /// Generation finished cleanly (EOS hit or `max_tokens` reached).
     Done,
     /// Unrecoverable error mid-generation. No further events follow.
@@ -2118,6 +2137,9 @@ pub enum HopFailureKind {
     Timeout,
     /// Anything else. Blacklisted for the run.
     Other,
+    /// The hop no longer holds the session state expected of it. Not
+    /// blacklisted: a fresh prefill cures it.
+    KvStale,
 }
 
 /// One hop of a pinned route, for [`ProgressPhase::ChainPinned`].
@@ -2573,103 +2595,23 @@ async fn run_streaming_inner(
     let our_peer_id =
         PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
 
-    let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
-        NetworkConfig::with_petals_bootstrap().bootstrap_peers
-    } else {
-        cfg.initial_peers.clone()
+    let route = RouteSource {
+        our_peer_id,
+        dht_prefix: dht_prefix.clone(),
+        total_blocks,
+        bootstrap_peers: if cfg.initial_peers.is_empty() {
+            NetworkConfig::with_petals_bootstrap().bootstrap_peers
+        } else {
+            cfg.initial_peers.clone()
+        },
+        circuit_id: opts.circuit_id.clone(),
+        reputation: cfg
+            .reputation
+            .enabled
+            .then(|| Arc::new(std::sync::Mutex::new(ReputationStore::load()))),
+        started: run_started,
     };
-
-    // ── Resolve chain (circuit or fresh DHT discovery + 30 s wait) ──
-    let chain: Vec<BlockServerEntry> = if let Some(ref cid) = opts.circuit_id {
-        let mut circuit = load_circuit_by_id(cid)?;
-        circuit.last_used_epoch = now_epoch();
-        let mut all = load_circuits();
-        if let Some(c) = all.iter_mut().find(|c| c.id == circuit.id) {
-            c.last_used_epoch = circuit.last_used_epoch;
-        }
-        let _ = save_circuits(&all);
-        let mut entries: Vec<BlockServerEntry> =
-            circuit.chain.iter().filter_map(|e| e.to_entry()).collect();
-        refresh_circuit_addrs(
-            &mut entries,
-            &mut client,
-            &our_peer_id,
-            &dht_prefix,
-            total_blocks,
-            &bootstrap_peers,
-        )
-        .await;
-        emit_progress(sink, || {
-            InferenceProgress::new(run_started, ProgressPhase::CircuitLoaded)
-                .circuit(cid)
-                .peer_count(entries.len())
-                .msg(format!("circuit {cid} · {} peers", entries.len()))
-        });
-        entries
-    } else {
-        // Poll DHT up to 30 s for peers serving this model. Each round is
-        // reported, so a client can distinguish "still looking" from "wedged"
-        // during the wait — the failure mode this whole panel exists to show.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let mut attempt = 0usize;
-        let chain = loop {
-            attempt += 1;
-            emit_progress(sink, || {
-                InferenceProgress::new(run_started, ProgressPhase::DiscoveryStart)
-                    .attempt(attempt)
-                    .dht_prefix(&dht_prefix)
-                    .msg(format!("DHT lookup for {dht_prefix} (round {attempt})"))
-            });
-            let found = discover_chain(
-                &mut client,
-                &our_peer_id,
-                &dht_prefix,
-                total_blocks,
-                &bootstrap_peers,
-            )
-            .await;
-            emit_progress(sink, || {
-                let covered = covered_block_count(&found, total_blocks);
-                InferenceProgress::new(run_started, ProgressPhase::DiscoveryResult)
-                    .attempt(attempt)
-                    .peer_count(found.len())
-                    .covered(covered)
-                    .total_blocks(total_blocks)
-                    .msg(if found.is_empty() {
-                        "no peers found".to_string()
-                    } else {
-                        format!(
-                            "{} peer(s), {covered}/{total_blocks} blocks covered",
-                            found.len()
-                        )
-                    })
-            });
-            if !found.is_empty() {
-                break found;
-            }
-            if std::time::Instant::now() >= deadline {
-                break found;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        };
-        if chain.is_empty() {
-            bail!("no peers serving model {dht_prefix} (waited 30s)");
-        }
-        chain
-    };
-
-    // Enrich with reputation scores if enabled (mirrors cmd_shard_run).
-    let (chain, reputation) = if cfg.reputation.enabled {
-        let store = ReputationStore::load();
-        let mut enriched = chain;
-        for entry in &mut enriched {
-            let peer_b58 = entry.peer_id.to_base58();
-            entry.trust_score = Some(store.score(&peer_b58).score);
-        }
-        (enriched, Some(Arc::new(std::sync::Mutex::new(store))))
-    } else {
-        (chain, None)
-    };
+    let reputation = route.reputation.clone();
 
     // ── Tokenize / format prompt (matches cmd_shard_run exactly) ──
     let model_dir = hf::resolve_snapshot(&model_ref)?;
@@ -2687,41 +2629,47 @@ async fn run_streaming_inner(
         token_ids.insert(0, bos);
     }
     let eos_id = tokenizer.eos_token_id().unwrap_or(2);
-    let session_id: u64 = rand_session_id();
-    let mut router = Router::open(RouteMode::resolve(None, &cfg), &our_peer_id).await;
+    let mode = RouteMode::resolve(None, &cfg);
+    let mut router = Router::open(mode, &our_peer_id).await;
+    let chunk = prefill_chunk_tokens_for_model(&model_dir);
 
-    // Best-effort dial of every server in the chain (matches CLI).
-    for entry in &chain {
-        // Announced first because the dial itself can take tens of seconds
-        // to time out, during which the result-only event would leave the
-        // client unable to say who is being waited on.
-        emit_progress(sink, || {
-            InferenceProgress::new(run_started, ProgressPhase::PeerDialStart)
-                .peer(entry, our_peer_id == entry.peer_id)
-                .msg("dialing")
-        });
-        let dial_started = std::time::Instant::now();
-        let dialed = client
-            .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
-            .await
-            .is_ok();
-        emit_progress(sink, || {
-            // A failed dial here is routine, not fatal: the peer may still be
-            // reachable when its hop is actually made, so this is reported as
-            // an outcome rather than an error.
-            InferenceProgress::new(run_started, ProgressPhase::PeerDial)
-                .peer(entry, our_peer_id == entry.peer_id)
-                .ok(dialed)
-                .ms(dial_started.elapsed().as_secs_f64() * 1000.0)
-                .msg(if dialed { "dialed" } else { "dial failed" })
-        });
+    // ── Resume the conversation's cached session, or pin a fresh path ──
+    let conversation = opts
+        .conversation_id
+        .as_deref()
+        .zip(opts.conversations.as_deref());
+    let mut turn = CacheTurn::begin(conversation, &model_ref, mode, &token_ids);
+    if let Some(resume) = &turn.resume {
+        let failed = dial_entries(&mut client, resume.ledger.path(), &route, sink).await;
+        if let Some(name) = failed.first().map(|e| e.public_name.clone()) {
+            let why = format!("cached route: hop {name} unreachable");
+            emit_progress(sink, || {
+                InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
+                    .msg(format!("{why} — discovering a new path"))
+            });
+            let _ = turn.fallback(why, token_ids.len());
+        }
     }
-    let mut unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
-
-    // Pin the path for this session.
+    let resumed = turn.resume.is_some();
+    let mut chain: Option<Vec<BlockServerEntry>> = None;
+    let mut unreached = std::collections::HashSet::new();
     let mut failed_peers: std::collections::HashSet<PeerId> = std::collections::HashSet::new();
-    let mut pinned_path =
-        build_pinned_path_ranked(&chain, total_blocks, &failed_peers, &unreached)?;
+    let (mut pinned_path, mut cur, mut ledger) = match turn.resume.take() {
+        Some(r) => (
+            r.ledger.path().to_vec(),
+            PrefillCursor::resume(token_ids.clone(), r.ledger.session_id(), r.at, chunk),
+            r.ledger,
+        ),
+        None => {
+            let c = route.chain(&mut client, sink).await?;
+            unreached = unreached_peers(&mut client, &c, &our_peer_id).await;
+            let path = build_pinned_path_ranked(&c, total_blocks, &failed_peers, &unreached)?;
+            chain = Some(c);
+            let cur = PrefillCursor::new(token_ids.clone(), rand_session_id(), chunk);
+            let ledger = TurnLedger::fresh(cur.session_id, &path);
+            (path, cur, ledger)
+        }
+    };
     // Generation of the pinned path: incremented on every rebuild, so a client
     // can tell the reroute after a failure from the original route.
     let mut path_attempt = 1usize;
@@ -2730,21 +2678,32 @@ async fn run_streaming_inner(
             .hops(progress_hops(&pinned_path, &our_peer_id))
             .total_blocks(total_blocks)
             .attempt(path_attempt)
-            .msg(format!("{} hop(s)", pinned_path.len()))
+            .msg(format!(
+                "{} hop(s){}",
+                pinned_path.len(),
+                if resumed { ", cached session" } else { "" }
+            ))
     });
+    if let Some(r) = turn.report() {
+        let _ = tx.send(ShardRunEvent::Cache(r)).await;
+    }
 
     let mut generated_ids: Vec<u32> = Vec::new();
-    let mut cur = PrefillCursor::new(
-        token_ids.clone(),
-        session_id,
-        prefill_chunk_tokens_for_model(&model_dir),
-    );
     let mut token_started = std::time::Instant::now();
+    // Whether a step has landed on the current session this turn.
+    let mut confirmed = false;
 
     loop {
+        // A cancelled run stores what it confirmed now, not at its next token,
+        // so a regenerate sent straight after finds it.
+        if tx.is_closed() {
+            let _ = turn.finish(ledger);
+            return Ok(());
+        }
         // While prefilling, a step is one chunk of the prompt (#301); a token
         // is sampled only once the whole prompt is in every hop's KV.
         let step = cur.step();
+        let step_pos = cur.seq_pos;
         let token_ctx = TokenContext::new(
             generated_ids.len(),
             cur.prefilling(),
@@ -2762,10 +2721,14 @@ async fn run_streaming_inner(
             // Sent on every chunk, including prefill chunks whose token is
             // discarded: a 4-byte reply beats [1, n, vocab] logits.
             sample: Some(sampling),
+            expect_kv: None,
         };
+        // Only a resumed turn's first step proves each hop's state.
+        let mut kv = ledger.step_kv();
+        let sent_at = std::time::Instant::now();
 
         let logits_bytes = match router
-            .forward(
+            .forward_kv(
                 &mut client,
                 &pinned_path,
                 total_blocks,
@@ -2778,27 +2741,58 @@ async fn run_streaming_inner(
                 sink,
                 reputation.clone(),
                 token_ctx,
+                &mut kv,
             )
             .await
         {
-            Ok(r) => r,
+            Ok(r) => {
+                let decode = !token_ctx.is_prefill;
+                ledger.record(step_pos, &step, &kv.reported, sent_at, decode);
+                confirmed = true;
+                r
+            }
             Err(e) => {
+                // A stale cached session is the cache's failure, not the hops'.
+                let refill = token_ids.len() + generated_ids.len();
+                let stale = e.downcast_ref::<KvRefused>().is_some();
+                let why = stale_reason(confirmed, &e);
+                let fallback = if stale {
+                    turn.fallback(why.clone(), refill)
+                } else {
+                    turn.rebuilt(&e, refill)
+                };
+                let uncounted = stale && fallback.is_some();
+                if let Some(r) = fallback {
+                    let _ = tx.send(ShardRunEvent::Cache(r)).await;
+                }
+                confirmed = false;
                 // Rebuild the path and re-prefill in a fresh session, matching
                 // cmd_shard_run's recovery behaviour.
                 emit_progress(sink, || {
+                    let cause = if uncounted {
+                        why.clone()
+                    } else {
+                        format!("{e:#}")
+                    };
                     let mut ev = InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
                         .token(token_ctx)
                         .attempt(path_attempt + 1)
                         .msg(format!(
-                            "{e:#} — rebuilding path and re-prefilling {} token(s) in a new session",
-                            token_ids.len() + generated_ids.len()
+                            "{cause} — rebuilding path and re-prefilling {refill} token(s) in a new session"
                         ));
-                    ev.block_start = e.downcast_ref::<ChainPositionError>().map(|c| c.block);
+                    ev.block_start = e
+                        .downcast_ref::<ChainPositionError>()
+                        .map(|c| c.block)
+                        .or_else(|| e.downcast_ref::<KvRefused>().map(|k| k.block));
                     ev
                 });
-                unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
-                pinned_path =
-                    build_pinned_path_ranked(&chain, total_blocks, &failed_peers, &unreached)?;
+                // A resumed turn skipped discovery; the rebuild needs it.
+                if chain.is_none() {
+                    chain = Some(route.chain(&mut client, sink).await?);
+                }
+                let c = chain.as_deref().unwrap_or_default();
+                unreached = unreached_peers(&mut client, c, &our_peer_id).await;
+                pinned_path = build_pinned_path_ranked(c, total_blocks, &failed_peers, &unreached)?;
                 path_attempt += 1;
                 emit_progress(sink, || {
                     InferenceProgress::new(run_started, ProgressPhase::ChainPinned)
@@ -2807,8 +2801,13 @@ async fn run_streaming_inner(
                         .attempt(path_attempt)
                         .msg(format!("{} hop(s)", pinned_path.len()))
                 });
-                cur.restart(&generated_ids)
-                    .map_err(|r| anyhow::anyhow!("{e:#}; {r}"))?;
+                if uncounted {
+                    cur.restart_uncounted(&generated_ids);
+                } else {
+                    cur.restart(&generated_ids)
+                        .map_err(|r| anyhow::anyhow!("{e:#}; {r}"))?;
+                }
+                ledger = TurnLedger::fresh(cur.session_id, &pinned_path);
                 continue;
             }
         };
@@ -2821,6 +2820,7 @@ async fn run_streaming_inner(
         if let Ok(piece) = tokenizer.decode(&[next_id]) {
             // If the consumer has dropped, stop generating — they're gone.
             if tx.send(ShardRunEvent::Token(piece)).await.is_err() {
+                let _ = turn.finish(ledger);
                 return Ok(());
             }
         }
@@ -2856,7 +2856,299 @@ async fn run_streaming_inner(
         token_started = std::time::Instant::now();
     }
 
+    if let Some(r) = turn.finish(ledger) {
+        let _ = tx.send(ShardRunEvent::Cache(r)).await;
+    }
     Ok(())
+}
+
+/// Where a run's chain comes from when it has to look: a saved circuit or
+/// DHT discovery, with trust scores and a dial of every entry.
+struct RouteSource {
+    our_peer_id: PeerId,
+    dht_prefix: String,
+    total_blocks: usize,
+    bootstrap_peers: Vec<String>,
+    circuit_id: Option<String>,
+    reputation: Option<Arc<std::sync::Mutex<ReputationStore>>>,
+    started: std::time::Instant,
+}
+
+impl RouteSource {
+    async fn chain(
+        &self,
+        client: &mut P2PClient,
+        sink: Option<&dyn ProgressSink>,
+    ) -> Result<Vec<BlockServerEntry>> {
+        let mut chain = match self.circuit_id {
+            Some(ref cid) => self.circuit(client, cid, sink).await?,
+            None => self.discover(client, sink).await?,
+        };
+        // Enrich with reputation scores if enabled (mirrors cmd_shard_run).
+        if let Some(store) = self.reputation.as_ref().and_then(|r| r.lock().ok()) {
+            for entry in &mut chain {
+                entry.trust_score = Some(store.score(&entry.peer_id.to_base58()).score);
+            }
+        }
+        // Best-effort: an entry that fails here may still answer its hop.
+        dial_entries(client, &chain, self, sink).await;
+        Ok(chain)
+    }
+
+    async fn circuit(
+        &self,
+        client: &mut P2PClient,
+        cid: &str,
+        sink: Option<&dyn ProgressSink>,
+    ) -> Result<Vec<BlockServerEntry>> {
+        let mut circuit = load_circuit_by_id(cid)?;
+        circuit.last_used_epoch = now_epoch();
+        let mut all = load_circuits();
+        if let Some(c) = all.iter_mut().find(|c| c.id == circuit.id) {
+            c.last_used_epoch = circuit.last_used_epoch;
+        }
+        let _ = save_circuits(&all);
+        let mut entries: Vec<BlockServerEntry> =
+            circuit.chain.iter().filter_map(|e| e.to_entry()).collect();
+        refresh_circuit_addrs(
+            &mut entries,
+            client,
+            &self.our_peer_id,
+            &self.dht_prefix,
+            self.total_blocks,
+            &self.bootstrap_peers,
+        )
+        .await;
+        emit_progress(sink, || {
+            InferenceProgress::new(self.started, ProgressPhase::CircuitLoaded)
+                .circuit(cid)
+                .peer_count(entries.len())
+                .msg(format!("circuit {cid} · {} peers", entries.len()))
+        });
+        Ok(entries)
+    }
+
+    /// Poll the DHT up to 30 s for peers serving this model. Each round is
+    /// reported, so a client can tell "still looking" from "wedged".
+    async fn discover(
+        &self,
+        client: &mut P2PClient,
+        sink: Option<&dyn ProgressSink>,
+    ) -> Result<Vec<BlockServerEntry>> {
+        let (dht_prefix, total_blocks) = (&self.dht_prefix, self.total_blocks);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut attempt = 0usize;
+        let chain = loop {
+            attempt += 1;
+            emit_progress(sink, || {
+                InferenceProgress::new(self.started, ProgressPhase::DiscoveryStart)
+                    .attempt(attempt)
+                    .dht_prefix(dht_prefix)
+                    .msg(format!("DHT lookup for {dht_prefix} (round {attempt})"))
+            });
+            let found = discover_chain(
+                client,
+                &self.our_peer_id,
+                dht_prefix,
+                total_blocks,
+                &self.bootstrap_peers,
+            )
+            .await;
+            emit_progress(sink, || {
+                let covered = covered_block_count(&found, total_blocks);
+                InferenceProgress::new(self.started, ProgressPhase::DiscoveryResult)
+                    .attempt(attempt)
+                    .peer_count(found.len())
+                    .covered(covered)
+                    .total_blocks(total_blocks)
+                    .msg(if found.is_empty() {
+                        "no peers found".to_string()
+                    } else {
+                        format!(
+                            "{} peer(s), {covered}/{total_blocks} blocks covered",
+                            found.len()
+                        )
+                    })
+            });
+            if !found.is_empty() || std::time::Instant::now() >= deadline {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        if chain.is_empty() {
+            bail!("no peers serving model {dht_prefix} (waited 30s)");
+        }
+        Ok(chain)
+    }
+}
+
+/// Dial every entry, announcing each; returns the ones that failed. Our own
+/// node is never dialed, so it never fails.
+async fn dial_entries<'a>(
+    client: &mut P2PClient,
+    entries: &'a [BlockServerEntry],
+    route: &RouteSource,
+    sink: Option<&dyn ProgressSink>,
+) -> Vec<&'a BlockServerEntry> {
+    let mut failed = Vec::new();
+    for entry in entries {
+        let is_self = entry.peer_id == route.our_peer_id;
+        // Announced first because the dial itself can take tens of seconds
+        // to time out, during which the result-only event would leave the
+        // client unable to say who is being waited on.
+        emit_progress(sink, || {
+            InferenceProgress::new(route.started, ProgressPhase::PeerDialStart)
+                .peer(entry, is_self)
+                .msg("dialing")
+        });
+        let dial_started = std::time::Instant::now();
+        let dialed = is_self
+            || client
+                .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
+                .await
+                .is_ok();
+        emit_progress(sink, || {
+            InferenceProgress::new(route.started, ProgressPhase::PeerDial)
+                .peer(entry, is_self)
+                .ok(dialed)
+                .ms(dial_started.elapsed().as_secs_f64() * 1000.0)
+                .msg(if dialed { "dialed" } else { "dial failed" })
+        });
+        if !dialed {
+            failed.push(entry);
+        }
+    }
+    failed
+}
+
+/// A resumable session, as [`CacheTurn::begin`] found it.
+struct Resume {
+    ledger: TurnLedger,
+    at: usize,
+}
+
+/// One turn's use of the conversation cache: the decision, any fallback,
+/// and the entry stored for the next turn.
+struct CacheTurn<'a> {
+    conversation: Option<(&'a str, &'a ConversationCache)>,
+    /// From [`ConversationCache::take`]: lets only this conversation's latest turn store.
+    ticket: u64,
+    model: String,
+    mode: RouteMode,
+    state: CacheState,
+    cached_tokens: usize,
+    reused: usize,
+    prefill_tokens: usize,
+    expires_at: Option<std::time::Instant>,
+    miss_reason: Option<String>,
+    resume: Option<Resume>,
+    /// Set once the turn fell back from a cached session; it does so once.
+    fell_back: bool,
+}
+
+impl<'a> CacheTurn<'a> {
+    fn begin(
+        conversation: Option<(&'a str, &'a ConversationCache)>,
+        model: &str,
+        mode: RouteMode,
+        tokens: &[u32],
+    ) -> Self {
+        let (ticket, entry) = conversation.map_or((0, None), |(id, c)| c.take(id));
+        let d = decide(
+            entry.as_ref(),
+            model,
+            mode,
+            tokens,
+            std::time::Instant::now(),
+        );
+        let expires_at = entry.as_ref().and_then(|e| e.expires_at());
+        let resume = entry.zip(d.resume_at).and_then(|(e, at)| {
+            let ledger = TurnLedger::resumed(e, at)?;
+            Some(Resume { ledger, at })
+        });
+        let reused = resume.as_ref().map_or(0, |r| r.at);
+        let mut turn = Self {
+            conversation,
+            ticket,
+            model: model.to_string(),
+            mode,
+            state: d.state,
+            cached_tokens: d.cached_tokens,
+            reused,
+            prefill_tokens: tokens.len() - reused,
+            expires_at,
+            miss_reason: d.miss_reason,
+            resume,
+            fell_back: false,
+        };
+        if d.resume_at.is_some() && turn.resume.is_none() {
+            let _ = turn.fallback("no checkpoint to resume from".into(), tokens.len());
+        }
+        turn
+    }
+
+    /// The cached session cannot be used: start fresh, prefilling `refill`
+    /// tokens. `Some` (the report saying so) only for the turn's one fallback.
+    fn fallback(&mut self, why: String, refill: usize) -> Option<CacheReport> {
+        if self.fell_back || !matches!(self.state, CacheState::Hit | CacheState::Partial) {
+            return None;
+        }
+        self.fell_back = true;
+        self.resume = None;
+        self.missed(why, refill)
+    }
+
+    /// A hop failed and the path was rebuilt: nothing cached survives it.
+    fn rebuilt(&mut self, e: &anyhow::Error, refill: usize) -> Option<CacheReport> {
+        if self.reused == 0 {
+            return None;
+        }
+        self.missed(format!("path rebuilt: {e:#}"), refill)
+    }
+
+    fn missed(&mut self, why: String, refill: usize) -> Option<CacheReport> {
+        self.state = CacheState::Miss;
+        self.reused = 0;
+        self.prefill_tokens = refill;
+        self.miss_reason = Some(why);
+        self.report()
+    }
+
+    fn report(&self) -> Option<CacheReport> {
+        let (id, _) = self.conversation?;
+        let now = std::time::Instant::now();
+        Some(CacheReport {
+            conversation_id: id.to_string(),
+            state: self.state,
+            cached_tokens: self.cached_tokens as u32,
+            reused_tokens: self.reused as u32,
+            prefill_tokens: self.prefill_tokens as u32,
+            expires_at_unix_ms: self.expires_at.map(|t| unix_ms(t, now)),
+            miss_reason: self.miss_reason.clone(),
+        })
+    }
+
+    /// Store what the turn confirmed and report it, with the new expiry.
+    fn finish(&mut self, ledger: TurnLedger) -> Option<CacheReport> {
+        let (id, cache) = self.conversation?;
+        let entry = ledger.into_entry(&self.model, self.mode);
+        self.cached_tokens = entry.as_ref().map_or(0, |e| e.fed.len());
+        self.expires_at = entry.as_ref().and_then(|e| e.expires_at());
+        if let Some(e) = entry {
+            cache.put(id, self.ticket, e);
+        }
+        self.report()
+    }
+}
+
+/// Why a turn leaves its session for a hop's KV refusal: stale before any
+/// step landed, lost once one had (an eviction mid-turn).
+fn stale_reason(confirmed: bool, e: &anyhow::Error) -> String {
+    if confirmed {
+        format!("session lost mid-turn: {e:#}")
+    } else {
+        format!("cached session stale: {e:#}")
+    }
 }
 
 /// Snapshot a pinned path as telemetry hops.
@@ -4149,7 +4441,12 @@ async fn cmd_circuit_close(args: CircuitCloseArgs) -> Result<()> {
 }
 
 /// Hand a loaded shard to the RPC handler and tell the daemon it is live.
-async fn publish_shard(cell: &ShardCell, shard: Arc<LoadedShard>) {
+async fn publish_shard(
+    cell: &ShardCell,
+    shard: Arc<LoadedShard>,
+    kv_limits: kwaai_inference::kv::KvLimits,
+) {
+    shard.set_kv_limits(kv_limits);
     *cell.write().await = Some(shard.clone());
 
     // Signal daemon that inference is live — daemon will re-announce
@@ -4180,6 +4477,7 @@ async fn start_synthetic_shard(
     start_block: usize,
     end_block: usize,
     sc: crate::synthetic::SyntheticConfig,
+    kv_limits: kwaai_inference::kv::KvLimits,
 ) -> Result<()> {
     let me = hex::decode(client.identify().await.context("identify")?)?;
     print_success(&format!(
@@ -4187,7 +4485,7 @@ async fn start_synthetic_shard(
         sc.total_blocks, sc.hidden_dim, sc.vocab
     ));
     let shard = crate::synthetic::SyntheticShard::new(me, start_block as u32, end_block as u32, sc);
-    publish_shard(cell, Arc::new(LoadedShard::Synthetic(shard))).await;
+    publish_shard(cell, Arc::new(LoadedShard::Synthetic(shard)), kv_limits).await;
     Ok(())
 }
 
@@ -4198,6 +4496,7 @@ async fn start_synthetic_shard(
     _: usize,
     _: usize,
     never: std::convert::Infallible,
+    _: kwaai_inference::kv::KvLimits,
 ) -> Result<()> {
     match never {}
 }
@@ -4247,6 +4546,7 @@ async fn run_via_local_bypass(
             data,
             // Local bypass: the logits never cross the network, so sample here.
             sample: None,
+            expect_kv: None,
         };
 
         let response = local_inference_call(port, &request).await?;
@@ -4427,6 +4727,7 @@ async fn start_local_inference_server(
                             error: Some(
                                 "node warming up — model loading in background".to_string(),
                             ),
+                            kv: None,
                         };
                         rmp_serde::to_vec_named(&err_resp).unwrap_or_default()
                     }
@@ -4442,6 +4743,7 @@ async fn start_local_inference_server(
                                     shape: vec![],
                                     data: vec![],
                                     error: Some(e.to_string()),
+                                    kv: None,
                                 };
                                 rmp_serde::to_vec_named(&err_resp).unwrap_or_default()
                             }
@@ -4712,6 +5014,16 @@ impl PrefillCursor {
         self.decoding = true;
     }
 
+    /// A cursor whose session already holds `prompt[..at]`: it sends the rest
+    /// at `at`. `restart` still re-prefills the whole prompt.
+    pub(crate) fn resume(prompt: Vec<u32>, session_id: u64, at: usize, chunk: usize) -> Self {
+        Self {
+            pending: prompt[at..].to_vec(),
+            seq_pos: at,
+            ..Self::new(prompt, session_id, chunk)
+        }
+    }
+
     /// Start over in a new session after a hop failed: re-prefill the prompt
     /// plus every token `generated` so far. Hops that survived the path
     /// rebuild already hold what was sent, and a replacement holds none of it,
@@ -4723,11 +5035,17 @@ impl PrefillCursor {
             bail!("gave up after {MAX_PREFILL_RESTARTS} restarts without a token");
         }
         self.restarts += 1;
+        self.restart_uncounted(generated);
+        Ok(())
+    }
+
+    /// [`Self::restart`] without spending one of its attempts: for a cached
+    /// session found stale, which says nothing about the hops.
+    pub(crate) fn restart_uncounted(&mut self, generated: &[u32]) {
         self.session_id = rand_session_id();
         self.seq_pos = 0;
         self.pending = self.prompt.iter().chain(generated).copied().collect();
         self.decoding = false;
-        Ok(())
     }
 }
 
@@ -4849,6 +5167,60 @@ mod tests {
         assert_eq!(format_user_turn(vocab(&["<s>"]), "Hi"), "Hi");
         // [INST] alone, without its closing token, is not the Mistral template.
         assert_eq!(format_user_turn(vocab(&["[INST]"]), "Hi"), "Hi");
+    }
+
+    /// What a resumed turn can reuse with a real tokenizer: the next turn's
+    /// tokens must start with everything the hops were fed (#339). Run with
+    /// `KWAAINET_CHAT_TOKENIZERS=<tokenizer.json>[:<tokenizer.json>…] cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs real tokenizer.json files"]
+    fn a_rendered_transcript_extends_what_the_hops_hold() {
+        use kwaai_inference::tokenizer::{BpeTokenizer, Tokenizer as _};
+        let paths = std::env::var("KWAAINET_CHAT_TOKENIZERS").expect("KWAAINET_CHAT_TOKENIZERS");
+        let answers = [
+            "The capital of France is Paris.",
+            "Rome.\n\nIt has been Italy's capital since 1871.",
+            "Here is a list:\n\n1. **Madrid** — Spain\n2. Lisbon, Portugal\n\n```python\nprint(\"hi\")\n```",
+            "  Leading spaces, a trailing newline.\n",
+        ];
+        for path in paths.split(':') {
+            let tok = BpeTokenizer::from_file(std::path::Path::new(path)).expect("tokenizer");
+            let has = |t: &str| tok.token_to_id(t).is_some();
+            let encode = |turns: &[Turn]| {
+                let mut ids = tok.encode(&format_chat(has, turns)).expect("encode");
+                ids.splice(0..0, tok.bos_token_id());
+                ids
+            };
+            let mut turns = vec![
+                Turn {
+                    role: Role::System,
+                    content: "Be brief.".into(),
+                },
+                Turn::user("What is the capital of France?"),
+            ];
+            for (i, answer) in answers.iter().enumerate() {
+                // The hops hold the prompt plus every sampled token but the last
+                // (the stop token is sampled, never fed).
+                let mut fed = encode(&turns);
+                let generated = tok.encode(answer).expect("encode answer");
+                fed.extend(&generated);
+                let text = tok.decode(&generated).expect("decode");
+                turns.push(Turn {
+                    role: Role::Assistant,
+                    content: text,
+                });
+                turns.push(Turn::user(format!("Question {}?", i + 2)));
+                let next = encode(&turns);
+                let lcp = next.iter().zip(&fed).take_while(|(a, b)| a == b).count();
+                assert_eq!(
+                    lcp,
+                    fed.len(),
+                    "{path}: turn {} reuses {lcp} of {} fed tokens",
+                    i + 2,
+                    fed.len()
+                );
+            }
+        }
     }
 
     fn convo(turns: &[(&'static str, &'static str)]) -> Vec<Turn> {
@@ -5058,6 +5430,80 @@ mod tests {
             assert_eq!((cur.seq_pos, cur.step()), (0, prompt[..256].to_vec()));
         }
         assert!(cur.restart(&[]).is_err());
+    }
+
+    /// A resumed cursor sends only what the session lacks, at its position;
+    /// a restart from it re-prefills everything in a new session.
+    #[test]
+    fn a_resumed_cursor_sends_the_tail_and_restarts_from_zero() {
+        let prompt: Vec<u32> = (0..300).collect();
+        let mut cur = PrefillCursor::resume(prompt.clone(), 42, 250, 32);
+        assert_eq!((cur.session_id, cur.seq_pos), (42, 250));
+        assert!(cur.prefilling());
+        assert_eq!(cur.step(), prompt[250..282].to_vec());
+        assert!(!cur.advance(32));
+        assert_eq!(cur.step(), prompt[282..].to_vec());
+        assert!(cur.advance(18));
+        cur.push(7);
+        cur.restart(&[7]).unwrap();
+        assert_ne!(cur.session_id, 42);
+        assert_eq!((cur.seq_pos, cur.step()), (0, prompt[..32].to_vec()));
+    }
+
+    /// A stale cached session falls back without spending a restart.
+    #[test]
+    fn an_uncounted_restart_leaves_the_cap_alone() {
+        let mut cur = PrefillCursor::resume(vec![1, 2, 3, 4], 42, 3, 256);
+        cur.restart_uncounted(&[]);
+        assert_eq!((cur.seq_pos, cur.step()), (0, vec![1, 2, 3, 4]));
+        for _ in 0..MAX_PREFILL_RESTARTS {
+            cur.restart(&[]).unwrap();
+        }
+        assert!(cur.restart(&[]).is_err());
+    }
+
+    /// A resumed turn that falls back says so once, as a MISS that now
+    /// prefills everything; later failures are ordinary restarts.
+    #[test]
+    fn a_fallback_reports_a_miss_with_the_full_prefill_once() {
+        use crate::routing::conversation_cache::{CacheState, ConversationCache, TurnLedger};
+        use crate::routing::HopKv;
+        let path = vec![server(PeerId::random(), 0, 32)];
+        let fed: Vec<u32> = (0..100).collect();
+        let mut l = TurnLedger::fresh(5, &path);
+        let kv = kwaai_inference::kv::KvState {
+            len: 100,
+            digest: [1; 32],
+            expires_in_s: 600,
+        };
+        let r = [HopKv {
+            peer_id: path[0].peer_id,
+            start_block: 0,
+            kv: Some(kv),
+        }];
+        l.record(0, &fed, &r, std::time::Instant::now(), false);
+        let cache = ConversationCache::default();
+        let (ticket, _) = cache.take("c");
+        cache.put("c", ticket, l.into_entry("m", RouteMode::Star).unwrap());
+
+        let mut tokens = fed.clone();
+        tokens.push(7);
+        let mut turn = CacheTurn::begin(Some(("c", &cache)), "m", RouteMode::Star, &tokens);
+        let first = turn.report().unwrap();
+        assert_eq!(
+            (first.state, first.reused_tokens, first.prefill_tokens),
+            (CacheState::Hit, 100, 1)
+        );
+        let why = stale_reason(true, &anyhow::anyhow!("KV_MISS"));
+        assert!(why.starts_with("session lost mid-turn"), "{why}");
+        let r = turn.fallback(why.clone(), 103).unwrap();
+        assert_eq!(
+            (r.state, r.reused_tokens, r.prefill_tokens),
+            (CacheState::Miss, 0, 103)
+        );
+        assert_eq!(r.miss_reason, Some(why));
+        assert!(turn.fallback("again".into(), 103).is_none());
+        assert!(stale_reason(false, &anyhow::anyhow!("x")).starts_with("cached session stale"));
     }
 
     /// The cap counts restarts without a sampled token, so independent
