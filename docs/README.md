@@ -2,7 +2,7 @@
 
 Welcome to the KwaaiNet docs. This folder helps you understand what KwaaiNet is, how to run a node, how to build on it, and how to contribute to the Layer 8 roadmap.
 
-KwaaiNet is a decentralized AI node architecture for **Layer 8** — the trust and intelligence layer above the traditional network stack — developed by the [Kwaai Foundation](https://www.kwaai.ai), a 501(c)(3) nonprofit AI lab.
+KwaaiNet is a decentralized AI node architecture for **Layer 8** — the trust and intelligence layer above the traditional network stack — developed by the [Kwaai Foundation](https://www.kwaai.org), a 501(c)(3) nonprofit AI lab.
 
 ---
 
@@ -88,6 +88,6 @@ For deeper context, we recommend:
 
 - **[WHITEPAPER.md](WHITEPAPER.md)** — Layer 8: The Decentralized AI Trust Layer. High-level whitepaper on Layer 8, the trust pipeline, and governance.
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — Technical description of node lobes, CandelEngine, VPK, and P2P networking.
-- **[kwaai.ai/kwaainet](https://www.kwaai.ai/kwaainet)** — Public overview of KwaaiNet and its role in the Kwaai ecosystem.
+- **[kwaai.org/network](https://www.kwaai.org/network)** — Public overview of KwaaiNet and its role in the Kwaai ecosystem.
 
 These docs aim to translate those papers into practical guidance for running nodes, building apps, and extending the Layer 8 stack.

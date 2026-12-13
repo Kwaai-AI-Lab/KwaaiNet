@@ -90,7 +90,7 @@ KwaaiNet is part of a broader movement to build open, decentralized AI infrastru
 
 You can:
 
-- Follow project updates and join discussions via channels listed on [kwaai.ai](https://www.kwaai.ai).
+- Follow project updates and join discussions via channels listed on [kwaai.org](https://www.kwaai.org).
 - Engage with related initiatives through the Linux Foundation Trust Over IP working groups, Mozilla's trustworthy AI communities, SingularityNET forums, and IEEE standards groups.
 
 If you're unsure where to plug in, open an issue titled "How can I help?" with a brief note about your background and interests, and maintainers can help you find a good starting point.

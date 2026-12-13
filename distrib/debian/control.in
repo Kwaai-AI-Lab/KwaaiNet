@@ -7,7 +7,7 @@ Depends: @DEPENDS@
 Recommends: ca-certificates
 Section: net
 Priority: optional
-Homepage: https://kwaai.ai
+Homepage: https://kwaai.org
 Description: node CLI for the KwaaiNet decentralized inference network
  KwaaiNet is a peer-to-peer network for sovereign AI: model inference and
  training run across machines contributed by their owners rather than inside a
