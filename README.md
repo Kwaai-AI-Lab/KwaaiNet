@@ -3,6 +3,8 @@
 
 KwaaiNet is a decentralized AI node architecture for **Layer 8** — the trust and intelligence layer above the traditional network stack — built by the [Kwaai Foundation](https://www.kwaai.ai), a 501(c)(3) nonprofit AI lab focused on democratizing AI.
 
+**πOS™ runs the node. KwaaiNet is the network.** πOS™ is Kwaai's operating system for Personal AI. Install it on a device and that device becomes a KwaaiNet node; KwaaiNet is the network that every device running πOS forms together. This repository holds the node software πOS runs: the `kwaainet` command-line tool and daemon.
+
 Each KwaaiNet node combines:
 
 - A **decentralized trust graph** (cryptographic identity, verifiable credentials, local trust scores).
@@ -864,7 +866,7 @@ KwaaiNet is developed by the **[Kwaai Foundation](https://www.kwaai.ai)**, a 501
 
 - **Mission:** democratize AI by building open, person-anchored infrastructure and Personal AI systems.
 - **Values:** personal control, self-sovereign identity, transparency, openness.
-- **Role of KwaaiNet:** serve as the decentralized AI trust and compute layer (Layer 8) for the broader Kwaai ecosystem and allied open-source projects.
+- **Role of KwaaiNet:** be the network that πOS™ nodes form — the decentralized AI trust and compute layer (Layer 8) for the broader Kwaai ecosystem and allied open-source projects.
 
 Kwaai is working closely with the **[Linux Foundation Trust Over IP (ToIP) – Decentralized Trust Graph Working Group](https://trustoverip.org)**, which defines socio-technical standards for decentralized trust graphs that span people, organizations, and AI agents. This collaboration helps align KwaaiNet's Layer 8 trust fabric with emerging open standards for decentralized identifiers, verifiable credentials, and trust graphs at Internet scale.
 
