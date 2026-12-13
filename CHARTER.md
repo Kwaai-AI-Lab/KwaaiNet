@@ -50,7 +50,9 @@ than saying nothing.
 - *Earned:* a public issue stated a memory cause that one clean run disproved
   within the hour (#341). A subagent's review findings were relayed unchecked,
   and verification changed a third of them (#185). Sampling behaviour was
-  predicted without reading the code.
+  predicted without reading the code. A concern promised for a GUI review
+  turned out false once its code was read, and was dropped before posting
+  (12-13): a point you said you would raise is still a hypothesis.
 
 **2. A tool's finding is a hypothesis.** A subagent's or review tool's output is
 `relayed` evidence until its load-bearing claim has been reproduced in this
@@ -85,10 +87,14 @@ between reading and acting.
 - *Earned:* a whole review pass went stale (2026-09). A node was declared ready
   from yesterday's log line.
 
-**7. Read identifiers fresh; never copy them from old notes.** Peer IDs, SHAs and
-ports change with rebuilds and pushes. Take them from the live source (DHT,
-`gh`, `git rev-parse`) at the time.
+**7. Read identifiers and machine state fresh; never copy them from old notes.**
+Peer IDs, SHAs, ports and which build a node runs change with rebuilds, pushes
+and restarts. Take them from the live source (DHT, `gh`, `git rev-parse`, the
+running process) at the time. To tell builds apart, use a string unique to the
+new code, checked against both the old and the new binary first.
 - *Earned:* build instructions carried a stale peer ID from an older brief (12-12).
+  A hand-off said all nodes ran a test build; one had been restarted on the
+  release within the hour (12-13).
 
 **8. Before timing anything, control the environment.**
 - Links are direct, not relayed.
@@ -117,8 +123,15 @@ churn before reviewing against it. Post incrementally.
 **11. Plan the test from the code path.** Before asking to test, trace how the
 feature is actually reached: which node, which flag, which client. Then plan the
 test.
+Know where the state under test lives before you break something, and fit
+the test inside the timeouts it depends on. Keep time-critical steps where
+the session controls them, not relayed through a person.
 - *Earned:* 12-11 planned a test on a node that never runs the code. 12-12 found
-  first that no CLI sends the field under test, and wrote a client.
+  first that no CLI sends the field under test, and wrote a client. 12-13: a
+  relayed restart took longer than the cache's idle limit, so the test measured
+  expiry instead. Restarting the whole node would also have wiped the client's
+  cache, which lives in the daemon; restarting only the shard child isolated
+  the failure.
 
 **12. Stop and ask when the approved plan stops fitting.** A second unapproved
 change on the Principal's machines is worse than a pause.
