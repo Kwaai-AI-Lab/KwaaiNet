@@ -1,7 +1,7 @@
 # KwaaiNet
 [![How Kwaai Democratizes AI in under 5 minutes](docs/assets/hero-video-thumbnail.png)](https://youtu.be/ES9iQWkAFeY)
 
-KwaaiNet is a decentralized AI node architecture for **Layer 8** — the trust and intelligence layer above the traditional network stack — built by the [Kwaai Foundation](https://www.kwaai.ai), a 501(c)(3) nonprofit AI lab focused on democratizing AI.
+KwaaiNet is a decentralized AI node architecture for **Layer 8** — the trust and intelligence layer above the traditional network stack — built by the [Kwaai Foundation](https://www.kwaai.org), a 501(c)(3) nonprofit AI lab focused on democratizing AI.
 
 **πOS™ runs the node. KwaaiNet is the network.** πOS™ is Kwaai's operating system for Personal AI. Install it on a device and that device becomes a KwaaiNet node; KwaaiNet is the network that every device running πOS forms together. This repository holds the node software πOS runs: the `kwaainet` command-line tool and daemon.
 
@@ -840,7 +840,7 @@ federated forgetting across a trust-gated peer network. Issues tagged
 `dreamrag` are the way in, and the design document ends with the questions we
 have not settled.
 
-Kwaai also runs a [research internship](https://www.kwaai.ai/membership/internship)
+Kwaai also runs a [research internship](https://www.kwaai.org/internship)
 whose current cohort is working this line toward a paper.
 
 ---
@@ -862,7 +862,7 @@ See **[docs/roadmap.md](docs/roadmap.md)** for the full living roadmap with cont
 
 ## Who is building KwaaiNet?
 
-KwaaiNet is developed by the **[Kwaai Foundation](https://www.kwaai.ai)**, a 501(c)(3) nonprofit AI lab and proud signatory of the [GliaNet Fiduciary Pledge](https://www.glianetalliance.org/pledge).
+KwaaiNet is developed by the **[Kwaai Foundation](https://www.kwaai.org)**, a 501(c)(3) nonprofit AI lab and proud signatory of the [GliaNet Fiduciary Pledge](https://www.glianetalliance.org/pledge).
 
 - **Mission:** democratize AI by building open, person-anchored infrastructure and Personal AI systems.
 - **Values:** personal control, self-sovereign identity, transparency, openness.
@@ -876,7 +876,7 @@ Kwaai is also collaborating with:
 - **[SingularityNET](https://singularitynet.io)** — exploring best-of-breed combinations of decentralized AI infrastructure and open model ecosystems.
 - **[IEEE P7012](https://standards.ieee.org/ieee/P7012)** — Standard for Machine Readable Personal Privacy Terms, bringing Layer 8's person-anchored agents and trust fabric into conversation with machine-readable privacy and consent standards.
 
-Learn more at [kwaai.ai](https://www.kwaai.ai) and the [Kwaai-AI-Lab GitHub organization](https://github.com/Kwaai-AI-Lab).
+Learn more at [kwaai.org](https://www.kwaai.org) and the [Kwaai-AI-Lab GitHub organization](https://github.com/Kwaai-AI-Lab).
 
 ---
 
@@ -913,4 +913,4 @@ KwaaiNet welcomes contributions from node operators, application developers, pro
 
 - Read **[docs/contributor-guide.md](docs/contributor-guide.md)** for "1 hour / 1 day / 1 week" entry points mapped to the roadmap.
 - Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for the development workflow and code contribution guidelines.
-- Explore [open issues](https://github.com/Kwaai-AI-Lab/KwaaiNet/issues) and join Kwaai community channels at [kwaai.ai](https://www.kwaai.ai).
+- Explore [open issues](https://github.com/Kwaai-AI-Lab/KwaaiNet/issues) and join Kwaai community channels at [kwaai.org](https://www.kwaai.org).
