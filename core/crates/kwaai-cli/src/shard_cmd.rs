@@ -2685,6 +2685,18 @@ async fn run_streaming_inner(
         .as_deref()
         .zip(opts.conversations.as_deref());
     let mut turn = CacheTurn::begin(conversation, &model_ref, mode, &token_ids);
+    let local_route = cfg.shard.local_route();
+    if let Some(why) = turn
+        .resume
+        .as_ref()
+        .and_then(|r| local_route_violation(r.ledger.path(), &our_peer_id, local_route))
+    {
+        emit_progress(sink, || {
+            InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
+                .msg(format!("{why} — discovering a new path"))
+        });
+        let _ = turn.fallback(why, token_ids.len());
+    }
     if let Some(resume) = &turn.resume {
         let failed = dial_entries(&mut client, resume.ledger.path(), &route, sink).await;
         if let Some(name) = failed.first().map(|e| e.public_name.clone()) {
@@ -4120,8 +4132,8 @@ pub fn build_pinned_path_ranked(
     }) {
         Ok(path) => Ok(path),
         Err(gap) if mode == LocalRoute::Only => anyhow::bail!(
-            "This node does not serve block {gap} and shard.local_route is 'only' \
-             — it must serve the whole model"
+            "This node does not serve block {gap}, or its hop failed, and \
+             shard.local_route is 'only' — it must serve the whole model"
         ),
         Err(gap) => {
             // Name the setting when our own shard would have closed the gap.
@@ -4145,6 +4157,25 @@ pub fn build_pinned_path_ranked(
                 }
             )
         }
+    }
+}
+
+/// Why a path pinned earlier (a cached turn) breaks `never` or `only`, if
+/// it does. `neutral` and `prefer` accept any path, so its KV is kept.
+fn local_route_violation(
+    path: &[BlockServerEntry],
+    our_peer_id: &PeerId,
+    mode: LocalRoute,
+) -> Option<String> {
+    let ours = |e: &BlockServerEntry| e.peer_id == *our_peer_id;
+    match mode {
+        LocalRoute::Never if path.iter().any(ours) => {
+            Some("cached route uses this node but shard.local_route is 'never'".into())
+        }
+        LocalRoute::Only if !path.iter().all(ours) => {
+            Some("cached route uses other peers but shard.local_route is 'only'".into())
+        }
+        _ => None,
     }
 }
 
@@ -5850,6 +5881,24 @@ mod tests {
         assert!(err.contains("block 16") && err.contains("'only'"), "{err}");
         let chain = vec![server(us, 0, 16), server(us, 16, 32), server(r, 0, 32)];
         assert_eq!(pin(&chain, LocalRoute::Only).unwrap(), [(us, 0), (us, 16)]);
+    }
+
+    #[test]
+    fn a_cached_path_is_dropped_only_when_it_breaks_never_or_only() {
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let mixed = vec![server(us, 0, 16), server(r, 16, 32)];
+        let local = vec![server(us, 0, 32)];
+        let remote = vec![server(r, 0, 32)];
+        let v = |p: &[BlockServerEntry], m| local_route_violation(p, &us, m).is_some();
+
+        for m in [LocalRoute::Neutral, LocalRoute::Prefer] {
+            assert!(!v(&mixed, m) && !v(&local, m) && !v(&remote, m), "{m:?}");
+        }
+        assert!(v(&mixed, LocalRoute::Never) && v(&local, LocalRoute::Never));
+        assert!(!v(&remote, LocalRoute::Never));
+        assert!(v(&mixed, LocalRoute::Only) && v(&remote, LocalRoute::Only));
+        assert!(!v(&local, LocalRoute::Only));
     }
 
     #[test]
