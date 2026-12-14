@@ -244,18 +244,21 @@ async fn run_inference(
     let mut client_guard = state.client.lock().await;
     let mut failed_peers: std::collections::HashSet<libp2p::PeerId> =
         std::collections::HashSet::new();
-    let mut unreached =
-        crate::shard_cmd::unreached_peers(&mut client_guard, &state.chain, &state.our_peer_id)
-            .await;
+    let mut unreached = std::collections::HashSet::new();
 
     // Pin peer path for this request so KV-caches stay coherent.
-    let mut pinned_path = match crate::shard_cmd::build_pinned_path_ranked(
+    let mut pinned_path = match crate::shard_cmd::pin_and_dial(
+        &mut client_guard,
         &state.chain,
         state.total_blocks,
         &failed_peers,
-        &unreached,
-        Some((&state.our_peer_id, state.local_route)),
-    ) {
+        &mut unreached,
+        &state.our_peer_id,
+        state.local_route,
+        None,
+    )
+    .await
+    {
         Ok(p) => p,
         Err(e) => {
             let _ = tx.send(Piece::Error(format!("chain error: {e}"))).await;
@@ -312,19 +315,18 @@ async fn run_inference(
             Ok(r) => r,
             Err(e) => {
                 // Try rebuilding path excluding failed peer
-                unreached = crate::shard_cmd::unreached_peers(
+                match crate::shard_cmd::pin_and_dial(
                     &mut client_guard,
-                    &state.chain,
-                    &state.our_peer_id,
-                )
-                .await;
-                match crate::shard_cmd::build_pinned_path_ranked(
                     &state.chain,
                     state.total_blocks,
                     &failed_peers,
-                    &unreached,
-                    Some((&state.our_peer_id, state.local_route)),
-                ) {
+                    &mut unreached,
+                    &state.our_peer_id,
+                    state.local_route,
+                    None,
+                )
+                .await
+                {
                     Ok(new_path) => {
                         pinned_path = new_path;
                         // Re-prefill everything so far in a fresh session.
@@ -947,13 +949,6 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         );
     }
     println!();
-
-    // Pre-connect to all block-server peers
-    for entry in &chain {
-        let _ = client
-            .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
-            .await;
-    }
 
     // Detect llama.cpp fast path (full model on this node + GGUF available)
     #[cfg(feature = "llama-cpp")]
