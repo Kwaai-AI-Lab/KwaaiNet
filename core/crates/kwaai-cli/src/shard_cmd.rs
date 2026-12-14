@@ -39,7 +39,7 @@ use crate::cli::{
     CircuitAction, CircuitCloseArgs, CircuitCreateArgs, ShardAction, ShardArgs, ShardChainArgs,
     ShardDownloadArgs, ShardRunArgs, ShardServeArgs,
 };
-use crate::config::{KwaaiNetConfig, DEFAULT_MAX_TOKENS};
+use crate::config::{KwaaiNetConfig, LocalRoute, DEFAULT_MAX_TOKENS};
 use crate::display::*;
 use crate::hf;
 use crate::reputation::ReputationStore;
@@ -1708,7 +1708,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
         total_blocks,
         &failed_peers,
         &unreached,
-        Some(&our_peer_id),
+        Some((&our_peer_id, cfg.shard.local_route())),
     )?;
 
     println!("  Pinned path:");
@@ -1812,7 +1812,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
                     total_blocks,
                     &failed_peers,
                     &unreached,
-                    Some(&our_peer_id),
+                    Some((&our_peer_id, cfg.shard.local_route())),
                 )?;
                 // Discard the partial hops from the attempt that failed, so the
                 // stats table reports only the path that actually produced the
@@ -2714,7 +2714,7 @@ async fn run_streaming_inner(
                 total_blocks,
                 &failed_peers,
                 &unreached,
-                Some(&our_peer_id),
+                Some((&our_peer_id, cfg.shard.local_route())),
             )?;
             chain = Some(c);
             let cur = PrefillCursor::new(token_ids.clone(), rand_session_id(), chunk);
@@ -2849,7 +2849,7 @@ async fn run_streaming_inner(
                     total_blocks,
                     &failed_peers,
                     &unreached,
-                    Some(&our_peer_id),
+                    Some((&our_peer_id, cfg.shard.local_route())),
                 )?;
                 path_attempt += 1;
                 emit_progress(sink, || {
@@ -4089,8 +4089,10 @@ fn unreached_in(
 /// Pin a deterministic, non-overlapping path covering `[0, total_blocks)`.
 ///
 /// The cheapest path wins, compared in order: fewest unreached hops (a hint,
-/// not proof, so a last resort), fewest blocks served by anyone but us, fewest
-/// hops. `failed_peers` are skipped.
+/// not proof, so a last resort), then — under [`LocalRoute::Prefer`] — fewest
+/// blocks served by anyone but us, then fewest hops. `failed_peers` are
+/// skipped; `local` (our peer id and `shard.local_route`) may also exclude
+/// our shard or everyone else's. `None` is [`LocalRoute::Neutral`].
 ///
 /// Each hop starts where the previous ended: a request carries no block
 /// range, so a hop starting earlier would re-apply layers and silently
@@ -4100,12 +4102,65 @@ pub fn build_pinned_path_ranked(
     total_blocks: usize,
     failed_peers: &std::collections::HashSet<PeerId>,
     unreached: &std::collections::HashSet<PeerId>,
-    our_peer_id: Option<&PeerId>,
+    local: Option<(&PeerId, LocalRoute)>,
 ) -> Result<Vec<BlockServerEntry>> {
+    let (us, mode) = local.map_or((None, LocalRoute::Neutral), |(p, m)| (Some(p), m));
+    let is_us = |e: &BlockServerEntry| us == Some(&e.peer_id);
+    let usable = |e: &&BlockServerEntry| {
+        !failed_peers.contains(&e.peer_id)
+            && match mode {
+                LocalRoute::Never => !is_us(e),
+                LocalRoute::Only => is_us(e),
+                LocalRoute::Neutral | LocalRoute::Prefer => true,
+            }
+    };
+    let prefer_us = mode == LocalRoute::Prefer;
+    match cheapest_path(chain, total_blocks, unreached, usable, |e| {
+        prefer_us && is_us(e)
+    }) {
+        Ok(path) => Ok(path),
+        Err(gap) if mode == LocalRoute::Only => anyhow::bail!(
+            "This node does not serve block {gap} and shard.local_route is 'only' \
+             — it must serve the whole model"
+        ),
+        Err(gap) => {
+            // Name the setting when our own shard would have closed the gap.
+            let ours_would_cover = mode == LocalRoute::Never
+                && cheapest_path(
+                    chain,
+                    total_blocks,
+                    unreached,
+                    |e| !failed_peers.contains(&e.peer_id),
+                    |_| false,
+                )
+                .is_ok();
+            anyhow::bail!(
+                "No server covers block {} — chain has a gap \
+                 (or all candidates blacklisted){}",
+                gap,
+                if ours_would_cover {
+                    "; this node could, but shard.local_route is 'never'"
+                } else {
+                    ""
+                }
+            )
+        }
+    }
+}
+
+/// The DP behind [`build_pinned_path_ranked`]; `free` marks entries whose
+/// blocks cost nothing. A gap returns the furthest position reached.
+fn cheapest_path(
+    chain: &[BlockServerEntry],
+    total_blocks: usize,
+    unreached: &std::collections::HashSet<PeerId>,
+    usable: impl Fn(&&BlockServerEntry) -> bool,
+    free: impl Fn(&BlockServerEntry) -> bool,
+) -> std::result::Result<Vec<BlockServerEntry>, usize> {
     let mut edges: Vec<&BlockServerEntry> = chain
         .iter()
         .filter(|e| e.start_block < total_blocks && e.end_block > e.start_block)
-        .filter(|e| !failed_peers.contains(&e.peer_id))
+        .filter(usable)
         .collect();
     // Positions ascend, so every hop into a position is relaxed before any
     // hop out of it; ties keep the first, which this order makes stable.
@@ -4116,20 +4171,19 @@ pub fn build_pinned_path_ranked(
             .then_with(|| a.peer_id.to_bytes().cmp(&b.peer_id.to_bytes()))
     });
 
-    // (unreached hops, remote blocks, hops); tuples compare in that order.
+    // (unreached hops, costed blocks, hops); tuples compare in that order.
     type Cost = (usize, usize, usize);
     // best[pos] = (cost to reach pos, index into `edges` of the hop that did).
     let mut best: Vec<Option<(Cost, Option<usize>)>> = vec![None; total_blocks + 1];
     best[0] = Some(((0, 0, 0), None));
     for (i, e) in edges.iter().enumerate() {
-        let Some(((unr, remote, hops), _)) = best[e.start_block] else {
+        let Some(((unr, blocks, hops), _)) = best[e.start_block] else {
             continue;
         };
         let end = e.end_block.min(total_blocks);
-        let ours = our_peer_id == Some(&e.peer_id);
         let cost = (
             unr + usize::from(unreached.contains(&e.peer_id)),
-            remote + if ours { 0 } else { end - e.start_block },
+            blocks + if free(e) { 0 } else { end - e.start_block },
             hops + 1,
         );
         if best[end].is_none_or(|(held, _)| cost < held) {
@@ -4139,15 +4193,10 @@ pub fn build_pinned_path_ranked(
 
     if best[total_blocks].is_none() {
         // The furthest position reached with no way on is where the gap is.
-        let gap = (0..total_blocks)
+        return Err((0..total_blocks)
             .rev()
             .find(|&p| best[p].is_some())
-            .unwrap_or(0);
-        anyhow::bail!(
-            "No server covers block {} — chain has a gap \
-             (or all candidates blacklisted)",
-            gap
-        );
+            .unwrap_or(0));
     }
     let mut path = Vec::new();
     let mut pos = total_blocks;
@@ -4383,7 +4432,7 @@ async fn cmd_circuit_create(args: CircuitCreateArgs) -> Result<()> {
         total_blocks,
         &failed_peers,
         &unreached,
-        Some(&our_peer_id),
+        Some((&our_peer_id, cfg.shard.local_route())),
     )?;
 
     // Generate circuit ID
@@ -5718,7 +5767,14 @@ mod tests {
         let none = std::collections::HashSet::new();
         let skip: std::collections::HashSet<PeerId> = [u].into_iter().collect();
         let pin = |chain: &[BlockServerEntry], unreached, failed| {
-            let path = build_pinned_path_ranked(chain, 32, failed, unreached, Some(&us)).unwrap();
+            let path = build_pinned_path_ranked(
+                chain,
+                32,
+                failed,
+                unreached,
+                Some((&us, LocalRoute::Prefer)),
+            )
+            .unwrap();
             assert_contiguous(&path, 32);
             path.iter()
                 .map(|e| (e.peer_id, e.start_block))
@@ -5753,6 +5809,47 @@ mod tests {
         let chain = vec![server(us, 0, 32), server(r, 0, 32)];
         let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
         assert_eq!(pin(&chain, &none, &failed), [(r, 0)]);
+    }
+
+    #[test]
+    fn local_route_never_neutral_and_only() {
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let none = std::collections::HashSet::new();
+        let pin = |chain: &[BlockServerEntry], mode| {
+            build_pinned_path_ranked(chain, 32, &none, &none, Some((&us, mode))).map(|p| {
+                p.iter()
+                    .map(|e| (e.peer_id, e.start_block))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Prefer takes ours at the cost of a hop; the others take the one-hop path.
+        let chain = vec![server(r, 0, 32), server(us, 0, 16), server(r, 16, 32)];
+
+        assert_eq!(pin(&chain, LocalRoute::Prefer).unwrap(), [(us, 0), (r, 16)]);
+        assert_eq!(pin(&chain, LocalRoute::Neutral).unwrap(), [(r, 0)]);
+        assert_eq!(pin(&chain, LocalRoute::Never).unwrap(), [(r, 0)]);
+
+        // Neutral leaves ours in play where it is the shorter path.
+        let chain = vec![server(us, 0, 32), server(r, 0, 16), server(r, 16, 32)];
+        assert_eq!(pin(&chain, LocalRoute::Neutral).unwrap(), [(us, 0)]);
+        assert_eq!(pin(&chain, LocalRoute::Never).unwrap(), [(r, 0), (r, 16)]);
+        assert_eq!(pin(&chain, LocalRoute::Only).unwrap(), [(us, 0)]);
+
+        // Never names the setting when only our shard closes the gap.
+        let chain = vec![server(us, 0, 16), server(r, 16, 32)];
+        let err = pin(&chain, LocalRoute::Never).unwrap_err().to_string();
+        assert!(err.contains("block 0") && err.contains("'never'"), "{err}");
+        let err = pin(&[server(r, 16, 32)], LocalRoute::Never)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("'never'"), "{err}");
+
+        // Only fails unless our own entries cover the whole model.
+        let err = pin(&chain, LocalRoute::Only).unwrap_err().to_string();
+        assert!(err.contains("block 16") && err.contains("'only'"), "{err}");
+        let chain = vec![server(us, 0, 16), server(us, 16, 32), server(r, 0, 32)];
+        assert_eq!(pin(&chain, LocalRoute::Only).unwrap(), [(us, 0), (us, 16)]);
     }
 
     #[test]
