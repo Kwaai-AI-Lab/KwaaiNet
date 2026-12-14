@@ -168,7 +168,7 @@ impl MlxAttention {
     fn forward(
         &mut self,
         x: &Array,
-        kv: &mut Option<(Array, Array)>,
+        kv: &mut Option<KvCache>,
         sp: usize,
     ) -> InferenceResult<Array> {
         let (b, s) = (x.shape()[0], x.shape()[1]);
@@ -220,16 +220,7 @@ impl MlxAttention {
         )
         .map_err(err)?;
 
-        // KV-cache append — the sequence is axis 2 in this layout, not axis 1.
-        let (k, v): (Array, Array) = if let Some((ck, cv)) = kv.take() {
-            (
-                mlx_rs::ops::concatenate(&[&ck, &k], 2).map_err(err)?,
-                mlx_rs::ops::concatenate(&[&cv, &v], 2).map_err(err)?,
-            )
-        } else {
-            (k, v)
-        };
-        *kv = Some((k.clone(), v.clone()));
+        let (k, v) = KvCache::append(kv, &k, &v)?;
 
         // fast::scaled_dot_product_attention — fused Metal kernel
         // Handles GQA (different Q vs KV head counts) internally
@@ -311,7 +302,7 @@ impl MlxBlock {
     fn forward(
         &mut self,
         x: &Array,
-        kv: &mut Option<(Array, Array)>,
+        kv: &mut Option<KvCache>,
         sp: usize,
     ) -> InferenceResult<Array> {
         // fast::rms_norm — optimized Metal kernel
@@ -410,8 +401,65 @@ fn compiled_block_forward(inputs: &[Array]) -> Result<Vec<Array>, mlx_rs::error:
     Ok(vec![x_out, k, v])
 }
 
+/// KV buffers grow by this many positions, as mlx-lm's `KVCache` does.
+const KV_STEP: i32 = 256;
+
+/// One block's KV cache: buffers with spare capacity, filled to `len`.
+/// Appending writes in place, so a decode step costs O(1) in context length
+/// instead of re-concatenating the whole cache (#355).
+#[derive(Clone)]
+struct KvCache {
+    k: Array,
+    v: Array,
+    len: i32,
+}
+impl KvCache {
+    /// Append `[b, heads, s, dim]` K/V and return views of the filled cache.
+    fn append(slot: &mut Option<KvCache>, k: &Array, v: &Array) -> InferenceResult<(Array, Array)> {
+        use mlx_rs::ops::indexing::TryIndexMutOp;
+        let s = k.shape()[2];
+        let mut c = match slot.take() {
+            Some(c) if c.len + s <= c.k.shape()[2] => c,
+            old => {
+                let len = old.as_ref().map_or(0, |c| c.len);
+                let cap = (len + s + KV_STEP - 1) / KV_STEP * KV_STEP;
+                let grow = |cur: Option<&Array>, new: &Array| -> InferenceResult<Array> {
+                    let sh = new.shape();
+                    let z =
+                        mlx_rs::ops::zeros_dtype(&[sh[0], sh[1], cap - len, sh[3]], new.dtype())
+                            .map_err(err)?;
+                    match cur {
+                        Some(a) => {
+                            let a = a.index((.., .., ..len, ..));
+                            mlx_rs::ops::concatenate(&[&a, &z], 2).map_err(err)
+                        }
+                        None => Ok(z),
+                    }
+                };
+                KvCache {
+                    k: grow(old.as_ref().map(|c| &c.k), k)?,
+                    v: grow(old.as_ref().map(|c| &c.v), v)?,
+                    len,
+                }
+            }
+        };
+        let end = c.len + s;
+        c.k.try_index_mut((.., .., c.len..end, ..), k)
+            .map_err(err)?;
+        c.v.try_index_mut((.., .., c.len..end, ..), v)
+            .map_err(err)?;
+        c.len = end;
+        let views = (
+            c.k.index((.., .., ..end, ..)),
+            c.v.index((.., .., ..end, ..)),
+        );
+        *slot = Some(c);
+        Ok(views)
+    }
+}
+
 struct MlxSession {
-    kv: Vec<Option<(Array, Array)>>,
+    kv: Vec<Option<KvCache>>,
     ledger: KvLedger,
 }
 impl KvSession for MlxSession {
@@ -427,19 +475,28 @@ impl MlxSession {
         }
     }
     /// Cut every block's cache back to `len` positions. The uncompiled path
-    /// caches `[b, heads, seq, dim]`, the compiled one `[b, seq, heads, dim]`.
+    /// keeps its buffers unless that leaves over `KV_STEP` of slack; the
+    /// compiled one caches exact-size `[b, seq, heads, dim]` arrays.
     fn truncate(&mut self, len: usize, compiled: bool) {
         let n = len as i32;
-        let cut = |a: &Array| {
-            if compiled {
-                a.index((.., ..n, .., ..))
-            } else {
-                a.index((.., .., ..n, ..))
-            }
-        };
         for c in &mut self.kv {
             *c = match c.take() {
-                Some((k, v)) if len > 0 => Some((cut(&k), cut(&v))),
+                Some(c) if n > 0 && compiled => Some(KvCache {
+                    k: c.k.index((.., ..n, .., ..)),
+                    v: c.v.index((.., ..n, .., ..)),
+                    len: n,
+                }),
+                // Over a step of slack, cut to size: the next append then
+                // regrows into a fresh buffer and the large one is freed.
+                Some(c) if n > 0 && c.k.shape()[2] - n > KV_STEP => Some(KvCache {
+                    k: c.k.index((.., .., ..n, ..)),
+                    v: c.v.index((.., .., ..n, ..)),
+                    len: n,
+                }),
+                Some(c) if n > 0 => Some(KvCache {
+                    len: n.min(c.len),
+                    ..c
+                }),
                 _ => None,
             };
         }
@@ -758,6 +815,7 @@ impl MlxTransformerShard {
         for (i, b) in self.blocks.iter().enumerate() {
             let (kv_k, kv_v) = s.kv[i]
                 .take()
+                .map(|c| (c.k, c.v))
                 .unwrap_or_else(|| (empty_kv.clone(), empty_kv.clone()));
 
             let inputs: Vec<Array> = vec![
@@ -778,7 +836,11 @@ impl MlxTransformerShard {
             let out = COMPILED_FN.with_borrow_mut(|f| f(&inputs)).map_err(err)?;
 
             x = out[0].clone();
-            s.kv[i] = Some((out[1].clone(), out[2].clone()));
+            s.kv[i] = Some(KvCache {
+                k: out[1].clone(),
+                v: out[2].clone(),
+                len: out[1].shape()[1],
+            });
         }
 
         x.eval().map_err(err)?;
@@ -1366,7 +1428,7 @@ mod tests {
             .map(|i| ((i * 5) % 7) as f32 / 7.0 - 0.3)
             .collect();
         let run = |attn: &mut super::MlxAttention,
-                   kv: &mut Option<(Array, Array)>,
+                   kv: &mut Option<super::KvCache>,
                    from: usize,
                    to: usize| {
             let x = Array::from_slice(
@@ -1398,10 +1460,111 @@ mod tests {
         let mut sess = super::MlxSession::new(1, KvLedger::new(1, 0, 1));
         sess.kv[0] = kv;
         sess.truncate(split, false);
-        let (k, v) = sess.kv[0].as_ref().unwrap();
-        assert_eq!((k.shape()[2], v.shape()[2]), (split as i32, split as i32));
+        assert_eq!(sess.kv[0].as_ref().unwrap().len, split as i32);
         let again = run(&mut attn, &mut sess.kv[0], split, seq);
         assert_eq!(again, chunked[split * hid..].to_vec());
+    }
+
+    /// #355: one-token decode steps that cross a `KV_STEP` boundary give the
+    /// same output as one step, and a rewind past the boundary replays exactly.
+    #[test]
+    fn test_decode_across_kv_step_matches_one_step() {
+        let (hid, nh, nkv, hd) = (8usize, 2usize, 1usize, 4usize);
+        let seq = super::KV_STEP as usize + 20;
+        let qd = nh * hd;
+        let cfg = super::MlxShardConfig {
+            num_total_blocks: 1,
+            hidden_dim: hid,
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            intermediate_dim: 16,
+            vocab_size: 16,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+        };
+        let w = |n_out: usize, n_in: usize, seed: usize| -> Vec<f32> {
+            (0..n_out * n_in)
+                .map(|i| ((i * 7 + seed * 3) % 11) as f32 / 11.0 - 0.5)
+                .collect()
+        };
+        let mut attn = super::MlxAttention::new(&cfg).unwrap();
+        *attn.q_proj.weight = Array::from_slice(&w(qd, hid, 1), &[qd as i32, hid as i32]);
+        *attn.k_proj.weight =
+            Array::from_slice(&w(nkv * hd, hid, 2), &[(nkv * hd) as i32, hid as i32]);
+        *attn.v_proj.weight =
+            Array::from_slice(&w(nkv * hd, hid, 3), &[(nkv * hd) as i32, hid as i32]);
+        *attn.o_proj.weight = Array::from_slice(&w(hid, qd, 4), &[hid as i32, qd as i32]);
+        attn.pretranspose().unwrap();
+        let xs: Vec<f32> = (0..seq * hid)
+            .map(|i| ((i * 5) % 13) as f32 / 13.0 - 0.4)
+            .collect();
+        let run = |attn: &mut super::MlxAttention,
+                   kv: &mut Option<super::KvCache>,
+                   from: usize,
+                   to: usize| {
+            let x = Array::from_slice(
+                &xs[from * hid..to * hid],
+                &[1, (to - from) as i32, hid as i32],
+            );
+            let y = attn.forward(&x, kv, from).unwrap();
+            y.eval().unwrap();
+            y.as_slice::<f32>().to_vec()
+        };
+
+        let mut kv = None;
+        let whole = run(&mut attn, &mut kv, 0, seq);
+        let mut kv = None;
+        let mut stepped = run(&mut attn, &mut kv, 0, 3);
+        for t in 3..seq {
+            stepped.extend(run(&mut attn, &mut kv, t, t + 1));
+        }
+        let c = kv.as_ref().unwrap();
+        assert_eq!(c.len, seq as i32);
+        assert_eq!(c.k.shape()[2], 2 * super::KV_STEP, "grew by one step");
+        for (i, (a, b)) in whole.iter().zip(&stepped).enumerate() {
+            assert!((a - b).abs() < 1e-4, "pos {}: {a} vs {b}", i / hid);
+        }
+
+        let close = |a: &[f32], b: &[f32], what: &str| {
+            assert_eq!(a.len(), b.len(), "{what}");
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert!((x - y).abs() < 1e-4, "{what} pos {}: {x} vs {y}", i / hid);
+            }
+        };
+        let cap = |s: &super::MlxSession| s.kv[0].as_ref().unwrap().k.shape()[2];
+        let mut sess = super::MlxSession::new(1, KvLedger::new(1, 0, 1));
+        sess.kv[0] = kv;
+
+        // A short rewind keeps the buffer and refills it in place.
+        let near = seq - 5;
+        sess.truncate(near, false);
+        assert_eq!(cap(&sess), 2 * super::KV_STEP);
+        let mut again = Vec::new();
+        for t in near..seq {
+            again.extend(run(&mut attn, &mut sess.kv[0], t, t + 1));
+        }
+        assert_eq!(cap(&sess), 2 * super::KV_STEP);
+        assert_eq!(again, stepped[near * hid..].to_vec());
+
+        // A rewind leaving over a step of slack cuts the buffer to size, and
+        // a multi-token chunk past the next step boundary regrows it.
+        let back = 10;
+        sess.truncate(back, false);
+        assert_eq!(cap(&sess), back as i32);
+        let chunk = run(&mut attn, &mut sess.kv[0], back, seq);
+        assert_eq!(cap(&sess), 2 * super::KV_STEP);
+        close(&chunk, &whole[back * hid..], "chunk after cut");
+
+        // A prefill that fills the buffer exactly: the first decode step grows it.
+        let full = super::KV_STEP as usize;
+        let mut kv = None;
+        let mut exact = run(&mut attn, &mut kv, 0, full);
+        assert_eq!(kv.as_ref().unwrap().k.shape()[2], super::KV_STEP);
+        for t in full..seq {
+            exact.extend(run(&mut attn, &mut kv, t, t + 1));
+        }
+        close(&exact, &whole, "exact-fill prefill then decode");
     }
 
     #[test]
