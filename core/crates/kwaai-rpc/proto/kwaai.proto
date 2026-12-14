@@ -489,6 +489,9 @@ message BlockPeer {
     // Trust tier label ("UNKNOWN" / "KNOWN" / "VERIFIED" / "TRUSTED").
     // Empty when the local reputation system is disabled.
     string trust_tier = 7;
+
+    // This entry is the answering node's own shard.
+    bool is_self = 8;
 }
 
 // Snapshot of which peers cover which blocks of the model.
