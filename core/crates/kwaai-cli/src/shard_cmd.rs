@@ -3946,7 +3946,7 @@ fn version_meets_minimum(version_str: &str) -> bool {
 }
 
 /// The valid block counts a node may serve.
-const VALID_BLOCK_COUNTS: [usize; 5] = [4, 8, 16, 24, 32];
+const VALID_BLOCK_COUNTS: [usize; 6] = [4, 8, 16, 24, 32, 40];
 
 /// Whether the rebalancer should run for this node.
 ///
@@ -5676,7 +5676,10 @@ mod tests {
         assert_eq!(snap_to_valid_blocks(28), 24);
         assert_eq!(snap_to_valid_blocks(29), 32);
         assert_eq!(snap_to_valid_blocks(32), 32);
-        assert_eq!(snap_to_valid_blocks(64), 32);
+        assert_eq!(snap_to_valid_blocks(36), 32);
+        assert_eq!(snap_to_valid_blocks(37), 40);
+        assert_eq!(snap_to_valid_blocks(40), 40);
+        assert_eq!(snap_to_valid_blocks(64), 40);
     }
 
     // ── The consumer's half of the announcement decode ──────────────────────
