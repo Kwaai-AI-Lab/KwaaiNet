@@ -524,12 +524,12 @@ impl KwaaiNet for KwaaiNetService {
 
                     client_frame::Body::MediaChunk(chunk) => {
                         let body = kwaai_rpc::v1::worker_in::Body::Chunk(chunk);
-                        crate::media_relay::route(id, body, &media_ops, &out_tx).await;
+                        crate::media_relay::route(id, body, &media_ops).await;
                     }
 
                     client_frame::Body::MediaText(text) => {
                         let body = kwaai_rpc::v1::worker_in::Body::Text(text);
-                        crate::media_relay::route(id, body, &media_ops, &out_tx).await;
+                        crate::media_relay::route(id, body, &media_ops).await;
                     }
 
                     client_frame::Body::MediaStatus(req) => {
@@ -6687,10 +6687,24 @@ mod tests {
             "{r:?}"
         );
 
-        // The op is gone, so its input has nowhere to go.
+        // Input after the op ended is dropped, not answered with a second Error.
         send(&tx, 3, pcm_chunk(&[0; 1600], false)).await;
-        let r = replies_for(&mut inbound, 3).await;
-        assert_eq!(error_code(&r[0]), Some(ErrorCode::NotFound), "{r:?}");
+        // A download cannot run without a worker, so it must not report "missing".
+        let fetch = kwaai_rpc::v1::MediaStatusRequest { fetch_models: true };
+        send(&tx, 4, client_frame::Body::MediaStatus(fetch)).await;
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(10), inbound.message())
+                .await
+                .expect("reply within 10 s")
+                .expect("stream ok")
+                .expect("stream open");
+            assert_eq!(f.id, 4, "late input was answered: {f:?}");
+            let body = f.body.expect("body");
+            if let server_frame::Body::Error(_) | server_frame::Body::Done(_) = &body {
+                assert_eq!(error_code(&body), Some(ErrorCode::Unavailable), "{body:?}");
+                break;
+            }
+        }
     }
 
     /// Starts `media serve` in-process against this test's KWAAINET_HOME.
