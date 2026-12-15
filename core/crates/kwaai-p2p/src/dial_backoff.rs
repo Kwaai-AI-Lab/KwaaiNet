@@ -54,19 +54,22 @@ pub enum Cause {
     Lookup,
 }
 
-/// Classify a whole dial. Gone only if every address said so; relay-side refusals
-/// and wrong-peer answers are about the relay or the address, not the peer.
+/// Classify a whole dial. Gone only if every address said so. Any attempt that
+/// says nothing about the peer (a relay's own refusal) makes the whole dial say
+/// nothing: the peer's working path was never tested, and the direct addresses
+/// beside a circuit are usually a NATed peer's LAN address or stale NAT port,
+/// whose failure is no news. Wrong-peer answers are about the address.
 pub fn classify(error: &DialError) -> Verdict {
     let verdicts: Vec<Verdict> = attempt_verdicts(error)
         .into_iter()
         .map(|(_, v)| v)
         .collect();
-    if !verdicts.is_empty() && verdicts.iter().all(|v| *v == Verdict::Gone) {
-        Verdict::Gone
-    } else if verdicts.contains(&Verdict::Failed) {
-        Verdict::Failed
-    } else {
+    if verdicts.is_empty() || verdicts.contains(&Verdict::Ignore) {
         Verdict::Ignore
+    } else if verdicts.iter().all(|v| *v == Verdict::Gone) {
+        Verdict::Gone
+    } else {
+        Verdict::Failed
     }
 }
 
@@ -550,6 +553,29 @@ mod tests {
             attempt(CIRCUIT_B, relay(ConnectError::NoReservation)),
         ]);
         assert_eq!(classify(&both), Verdict::Gone);
+    }
+
+    #[test]
+    fn a_relay_refusal_beside_a_failed_direct_address_says_nothing_about_the_peer() {
+        let mixed = DialError::Transport(vec![
+            attempt(DIRECT, refused()),
+            attempt(CIRCUIT_A, relay(ConnectError::ResourceLimitExceeded)),
+        ]);
+        assert_eq!(classify(&mixed), Verdict::Ignore);
+        let mut b = DialBackoff::default();
+        let p = peer();
+        let t0 = Instant::now();
+        assert_eq!(
+            b.record_failure(p, classify(&mixed), Cause::Dial, t0),
+            Duration::ZERO
+        );
+        assert!(b.can_dial(&p, t0), "no window, so the dial is not spent");
+        // Gone beside a failed direct address is still a failure, not Ignore.
+        let gone_and_refused = DialError::Transport(vec![
+            attempt(DIRECT, refused()),
+            attempt(CIRCUIT_A, relay(ConnectError::NoReservation)),
+        ]);
+        assert_eq!(classify(&gone_and_refused), Verdict::Failed);
     }
 
     #[test]
