@@ -219,7 +219,7 @@ async fn an_inbound_connection_clears_the_backoff() {
     let (a, _a_task, a_id) = spawn_isolated();
     let (b, _b_task, b_id) = spawn_isolated();
     let a_addr = first_listen_addr(&a).await;
-    let (dead, accepts) = counting_dead_end();
+    let (dead, _accepts) = counting_dead_end();
 
     a.add_kad_address(b_id, dead)
         .await
@@ -238,7 +238,6 @@ async fn an_inbound_connection_clears_the_backoff() {
         suppressed.to_string().contains("suppressed"),
         "{suppressed}"
     );
-    let before = settled(&accepts).await;
 
     // B reaches A on its own, then leaves.
     within("B dials A", b.connect_peer(&format!("{a_addr}/p2p/{a_id}")))
@@ -258,19 +257,24 @@ async fn an_inbound_connection_clears_the_backoff() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Proven alive, so a routed request is no longer held back: it dials
-    // (reaching B on an address identify taught A, or the dead end again).
-    match within("the routed connect", a.connect_peer(&bare)).await {
-        Ok(reached) => assert_eq!(reached, b_id),
-        Err(e) => {
-            assert!(
-                !e.to_string().contains("suppressed"),
-                "still in backoff: {e}"
-            );
-            assert!(
-                settled(&accepts).await > before,
-                "it failed without dialing"
-            );
-        }
-    }
+    // Forget every address A holds for B (the dead end, and the listen address
+    // identify taught it), so no untried address can let a dial through: only
+    // the cleared window decides what the next request does.
+    a.drop_routing_entry(b_id)
+        .await
+        .expect("drop B's routing entry");
+    let candidates = a.dial_candidates(b_id).await.expect("dial_candidates");
+    assert!(candidates.is_empty(), "A still holds {candidates:?}");
+
+    // Proven alive, so a routed request is no longer held back: with no
+    // address it buys a fresh lookup, which an isolated A cannot complete.
+    let err = within("the routed connect", a.connect_peer(&bare))
+        .await
+        .expect_err("A has no way to reach B");
+    let text = err.to_string();
+    assert!(!text.contains("suppressed"), "still in backoff: {text}");
+    assert!(
+        text.contains("not found in DHT"),
+        "the request did not run its lookup: {text}"
+    );
 }
