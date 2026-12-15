@@ -7,6 +7,7 @@
 //! Model IDs use the standard HuggingFace format: `owner/model-name`
 //! e.g. `unsloth/Llama-3.1-8B-Instruct`
 
+use crate::downloads::DownloadJob;
 use anyhow::{anyhow, bail, Context, Result};
 use futures::StreamExt;
 use std::path::{Path, PathBuf};
@@ -220,6 +221,10 @@ fn cache_roots() -> Result<Vec<PathBuf>> {
 ///
 /// Pass `hf_token` (or set `HF_TOKEN` env var) for private/gated models.
 pub async fn download(model_id: &str, hf_token: Option<&str>) -> Result<PathBuf> {
+    recording_failure(model_id, download_all(model_id, hf_token)).await
+}
+
+async fn download_all(model_id: &str, hf_token: Option<&str>) -> Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("cannot determine home directory"))?;
 
     let cache_root = if let Ok(hf_home) = std::env::var("HF_HOME") {
@@ -296,32 +301,7 @@ pub async fn download(model_id: &str, hf_token: Option<&str>) -> Result<PathBuf>
     println!("  Dest:   {}", snapshot_dir.display());
     println!();
 
-    let n = files.len();
-    for (i, fname) in files.iter().enumerate() {
-        let dest = snapshot_dir.join(fname);
-
-        if dest.exists() {
-            let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-            println!(
-                "  [{:2}/{n}] {fname}  — already cached ({})",
-                i + 1,
-                fmt_bytes(size)
-            );
-            continue;
-        }
-
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let url = format!(
-            "https://huggingface.co/{}/resolve/{}/{}",
-            model_id, sha, fname
-        );
-        download_file(&client, &url, &dest, i + 1, n, fname)
-            .await
-            .with_context(|| format!("Failed to download '{}'", fname))?;
-    }
+    fetch_snapshot_files(&client, model_id, &sha, &snapshot_dir, &files, model_id).await?;
 
     Ok(snapshot_dir)
 }
@@ -346,6 +326,40 @@ pub async fn download_for_blocks(
     is_first: bool,
     is_last: bool,
     hf_token: Option<&str>,
+) -> Result<PathBuf> {
+    let label = format!("{model_id} blocks [{start_block}, {end_block})");
+    let fetch = download_blocks(
+        model_id,
+        start_block,
+        end_block,
+        is_first,
+        is_last,
+        hf_token,
+        &label,
+    );
+    recording_failure(&label, fetch).await
+}
+
+/// Lists a failed download so clients see why the model never arrived.
+async fn recording_failure<T>(
+    label: &str,
+    fetch: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let r = fetch.await;
+    if let Err(e) = &r {
+        DownloadJob::start(label, 0).fail(e);
+    }
+    r
+}
+
+async fn download_blocks(
+    model_id: &str,
+    start_block: usize,
+    end_block: usize,
+    is_first: bool,
+    is_last: bool,
+    hf_token: Option<&str>,
+    label: &str,
 ) -> Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("cannot determine home directory"))?;
 
@@ -501,32 +515,7 @@ pub async fn download_for_blocks(
     println!("  Dest:   {}", snapshot_dir.display());
     println!();
 
-    let n = files.len();
-    for (i, fname) in files.iter().enumerate() {
-        let dest = snapshot_dir.join(fname);
-
-        if dest.exists() {
-            let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-            println!(
-                "  [{:2}/{n}] {fname}  — already cached ({})",
-                i + 1,
-                fmt_bytes(size)
-            );
-            continue;
-        }
-
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let url = format!(
-            "https://huggingface.co/{}/resolve/{}/{}",
-            model_id, sha, fname
-        );
-        download_file(&client, &url, &dest, i + 1, n, fname)
-            .await
-            .with_context(|| format!("Failed to download '{}'", fname))?;
-    }
+    fetch_snapshot_files(&client, model_id, &sha, &snapshot_dir, &files, label).await?;
 
     Ok(snapshot_dir)
 }
@@ -593,6 +582,46 @@ fn build_hf_client(token: Option<&str>) -> Result<reqwest::Client> {
         .build()?)
 }
 
+/// Fetches the snapshot files not already on disk, reporting through a
+/// [`DownloadJob`] that exists only while something is downloading.
+/// Failures are recorded by [`recording_failure`].
+async fn fetch_snapshot_files(
+    client: &reqwest::Client,
+    model_id: &str,
+    sha: &str,
+    snapshot_dir: &Path,
+    files: &[String],
+    label: &str,
+) -> Result<()> {
+    let n = files.len();
+    let mut job: Option<DownloadJob> = None;
+    for (i, fname) in files.iter().enumerate() {
+        let dest = snapshot_dir.join(fname);
+
+        if dest.exists() {
+            let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "  [{:2}/{n}] {fname}  — already cached ({})",
+                i + 1,
+                fmt_bytes(size)
+            );
+            continue;
+        }
+
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let url = format!("https://huggingface.co/{model_id}/resolve/{sha}/{fname}");
+        let job = job.get_or_insert_with(|| DownloadJob::start(label, n));
+        job.file(i + 1, fname);
+        download_file(client, &url, &dest, i + 1, n, fname, job)
+            .await
+            .with_context(|| format!("Failed to download '{fname}'"))?;
+    }
+    Ok(())
+}
+
 async fn download_file(
     client: &reqwest::Client,
     url: &str,
@@ -600,10 +629,12 @@ async fn download_file(
     idx: usize,
     total: usize,
     fname: &str,
+    job: &mut DownloadJob,
 ) -> Result<()> {
     use std::io::Write as _;
 
     let size = stream_to_file(client, url, dest, &mut |downloaded, content_length| {
+        job.progress(downloaded, content_length);
         if let Some(total_bytes) = content_length {
             if let Some(pct) = (downloaded * 100).checked_div(total_bytes) {
                 print!(
