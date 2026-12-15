@@ -82,8 +82,8 @@ impl TtsEngine {
         let mut req = SynthesisRequest::new(text)
             .with_language(self.cfg.language.as_str())
             .with_voice(voice);
-        if let Some(s) = speed {
-            req = req.with_speed(f64::from(s));
+        if let Some(s) = speed.filter(|s| s.is_finite()) {
+            req = req.with_speed(f64::from(s.clamp(0.5, 2.0)));
         }
         self.model
             .synthesize_stream(&req, &mut |chunk| {

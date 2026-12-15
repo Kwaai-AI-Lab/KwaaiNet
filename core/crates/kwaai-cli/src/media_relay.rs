@@ -160,8 +160,8 @@ pub async fn open(id: u64, open: MediaOpen, ops: MediaOps, out_tx: OutTx, cancel
         .await;
         // Dropping the input sender here ends the worker's stream, which
         // is how a cancel or abort reaches it.
-        ops.0.lock().await.remove(&id);
         cancels.lock().await.remove(&id);
+        ops.0.lock().await.remove(&id);
         let frame = match ended {
             Ok(()) => done_frame(id),
             Err((code, msg)) => error_frame(id, code, &msg),
@@ -172,17 +172,10 @@ pub async fn open(id: u64, open: MediaOpen, ops: MediaOps, out_tx: OutTx, cancel
 
 /// `media_chunk` / `media_text`: input for an open op. Never waits: a full
 /// queue means the engine has fallen behind real time, which ends the op.
-pub async fn route(id: u64, body: worker_in::Body, ops: &MediaOps, out_tx: &OutTx) {
+pub async fn route(id: u64, body: worker_in::Body, ops: &MediaOps) {
     let mut map = ops.0.lock().await;
+    // Input racing the op's end is expected; it has nowhere to go.
     let Some(op) = map.get_mut(&id) else {
-        drop(map);
-        let _ = out_tx
-            .send(Ok(error_frame(
-                id,
-                ErrorCode::NotFound,
-                "no open media op with this id",
-            )))
-            .await;
         return;
     };
     let full = match op.input.try_send(WorkerIn { body: Some(body) }) {
@@ -210,7 +203,12 @@ pub async fn status(id: u64, req: MediaStatusRequest, out_tx: OutTx) {
             ..Default::default()
         };
         let ended: Result<(), (ErrorCode, String)> = async {
-            let Ok(mut client) = connect().await else {
+            let client = connect().await;
+            if req.fetch_models {
+                // Nothing here can download; saying "missing" would loop the client.
+                client.as_ref().map_err(Clone::clone)?;
+            }
+            let Ok(mut client) = client else {
                 let frame = ServerFrame {
                     id,
                     body: Some(server_frame::Body::MediaStatus(fallback)),
@@ -269,17 +267,16 @@ mod tests {
                 abort: Some(abort),
             },
         );
-        let (out_tx, _out_rx) = mpsc::channel(8);
         let chunk = || worker_in::Body::Chunk(MediaChunk::default());
 
         for _ in 0..INPUT_QUEUE {
-            route(9, chunk(), &ops, &out_tx).await;
+            route(9, chunk(), &ops).await;
         }
         assert!(
             abort_rx.try_recv().is_err(),
             "a full queue is not an overrun yet"
         );
-        route(9, chunk(), &ops, &out_tx).await;
+        route(9, chunk(), &ops).await;
         let (code, msg) = abort_rx.try_recv().expect("the next chunk aborts the op");
         assert_eq!(code, ErrorCode::InvalidArgument);
         assert!(msg.contains("overran"), "{msg}");

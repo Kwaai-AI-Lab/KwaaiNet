@@ -164,7 +164,8 @@ message ClientFrame {
 
         // Opens a media op (speech-to-text, text-to-speech). Replies are
         // media_event / media_chunk bodies on the same id, then Done.
-        // Builds without the `voice` feature answer UNIMPLEMENTED.
+        // UNAVAILABLE when the worker is not running, including builds
+        // without the `voice` feature (MediaStatus.available tells which).
         MediaOpen media_open = 30;
 
         // Input for an open media op, e.g. microphone PCM for STT.
