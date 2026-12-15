@@ -1719,29 +1719,45 @@ impl NetworkService {
 
     /// Count our own routed dial's failure against `peer`, remembering what it tried.
     fn record_routed_dial_failure(&mut self, peer: PeerId, error: &DialError) {
-        let now = Instant::now();
-        let window_open = self.routed_backoff.remaining(&peer, now).is_some();
-        let delay = self.routed_backoff.record_failure(
+        let delay = self.record_routed_failure(
             peer,
             dial_backoff::classify(error),
             Cause::Dial,
-            now,
+            failed_addresses(error),
         );
+        if !delay.is_zero() {
+            debug!(%peer, secs = delay.as_secs(), "routed dial failed — backing off");
+        }
+    }
+
+    /// Count a routed failure against `peer`, adding `tried` to its window's
+    /// tried addresses. Whatever opens a new window, dial or lookup, starts
+    /// that set afresh: what an earlier window tried is old news.
+    fn record_routed_failure(
+        &mut self,
+        peer: PeerId,
+        verdict: Verdict,
+        cause: Cause,
+        tried: Vec<Multiaddr>,
+    ) -> Duration {
+        let now = Instant::now();
+        let window_open = self.routed_backoff.remaining(&peer, now).is_some();
+        let delay = self
+            .routed_backoff
+            .record_failure(peer, verdict, cause, now);
         if delay.is_zero() {
-            return;
+            return delay;
         }
         if !window_open {
-            // A new window: what earlier windows tried is old news. Drop
-            // peers no longer in backoff so the map follows `routed_backoff`.
+            // Drop peers no longer in backoff so the map follows `routed_backoff`.
             let backoff = &self.routed_backoff;
             self.routed_tried
                 .retain(|p, _| backoff.remaining(p, now).is_some() && *p != peer);
         }
-        self.routed_tried
-            .entry(peer)
-            .or_default()
-            .extend(failed_addresses(error));
-        debug!(%peer, secs = delay.as_secs(), "routed dial failed — backing off");
+        if !tried.is_empty() {
+            self.routed_tried.entry(peer).or_default().extend(tried);
+        }
+        delay
     }
 
     /// Dial `peer` for its parked routed requests; `false` means nothing is in
@@ -1948,12 +1964,7 @@ impl NetworkService {
 
         debug!(%peer, "find_peer produced no usable addresses — failing parked requests");
         if found_nothing {
-            self.routed_backoff.record_failure(
-                peer,
-                Verdict::Failed,
-                Cause::Lookup,
-                Instant::now(),
-            );
+            self.record_routed_failure(peer, Verdict::Failed, Cause::Lookup, Vec::new());
         }
         self.fail_routed(
             peer,
