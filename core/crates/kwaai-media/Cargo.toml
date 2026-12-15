@@ -1,0 +1,24 @@
+[package]
+name = "kwaai-media"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Local media engines for KwaaiNet: speech-to-text with voice activity detection, and text-to-speech"
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# Engines are opt-in: without them the crate is the pure, model-free logic.
+whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend"] }
+any-tts = { version = "0.2", optional = true, default-features = false, features = ["kokoro"] }
+
+[dev-dependencies]
+hound = "3.5"
+
+[features]
+stt = ["dep:whisper-rs"]
+tts = ["dep:any-tts"]
+metal = ["whisper-rs?/metal", "any-tts?/metal"]
+cuda = ["whisper-rs?/cuda", "any-tts?/cuda"]
