@@ -61,12 +61,28 @@ impl TtsEngine {
         self.model.sample_rate()
     }
 
+    /// Whether `voice` has a voice file next to the model.
+    pub fn voice_available(&self, voice: &str) -> bool {
+        crate::models::kokoro_voice_present(&self.cfg.model_dir, voice)
+    }
+
     /// Speaks one sentence; `on_chunk` gets s16 PCM at [`Self::sample_rate`].
     pub fn synthesize(&self, text: &str, on_chunk: &mut dyn FnMut(Vec<i16>)) -> Result<()> {
+        self.synthesize_as(text, &self.cfg.voice, self.cfg.speed, on_chunk)
+    }
+
+    /// As [`Self::synthesize`], with the voice and speed chosen per request.
+    pub fn synthesize_as(
+        &self,
+        text: &str,
+        voice: &str,
+        speed: Option<f32>,
+        on_chunk: &mut dyn FnMut(Vec<i16>),
+    ) -> Result<()> {
         let mut req = SynthesisRequest::new(text)
             .with_language(self.cfg.language.as_str())
-            .with_voice(self.cfg.voice.as_str());
-        if let Some(s) = self.cfg.speed {
+            .with_voice(voice);
+        if let Some(s) = speed {
             req = req.with_speed(f64::from(s));
         }
         self.model
