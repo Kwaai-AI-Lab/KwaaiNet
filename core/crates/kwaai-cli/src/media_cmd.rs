@@ -44,15 +44,28 @@ pub async fn fetch_missing(
     progress: &mut (dyn FnMut(&str, u64, Option<u64>) + Send),
 ) -> Result<()> {
     let models = ModelSet::new(media_models_dir());
-    for f in models.missing(wanted_files(&models, media)?) {
+    let missing = models.missing(wanted_files(&models, media)?);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut job = crate::downloads::DownloadJob::start("speech models", missing.len());
+    for (i, f) in missing.iter().enumerate() {
         let name = f.dest.display().to_string();
-        crate::hf::fetch_file(
+        job.file(i + 1, &name);
+        let r = crate::hf::fetch_file(
             f.repo,
             &f.file,
             &models.root().join(&f.dest),
-            &mut |d, t| progress(&name, d, t),
+            &mut |d, t| {
+                job.progress(d, t);
+                progress(&name, d, t)
+            },
         )
-        .await?;
+        .await;
+        if let Err(e) = r {
+            job.fail(&e);
+            return Err(e);
+        }
     }
     Ok(())
 }
