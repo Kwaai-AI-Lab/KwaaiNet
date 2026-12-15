@@ -49,10 +49,11 @@ use kwaai_rpc::v1::{
     kwaai_net_server::{KwaaiNet, KwaaiNetServer},
     server_frame, BlockCoverageRequest, BlockCoverageUpdate, BlockPeer, Cancel, ChatMessage,
     ChatToken, ClientFrame, ConnectReply, ConnectRequest, ConnectedPeer, DhtRecordsReply,
-    DhtRecordsRequest, Done, Error as RpcError, GenerateRequest, HopFailure, InferenceEvent,
-    InferenceHop, InferencePhase, NetworkRequest, NetworkUpdate, PeerConnKind, PingReply,
-    PingRequest, RoutingPeer, SelfStatus, ServerFrame, ShardRunRequest, StatusReply,
-    StorageDiscoveryRequest, StoragePeer, StorageReachability, StorageUpdate, UpdateReason,
+    DhtRecordsRequest, Done, Download, DownloadsRequest, DownloadsUpdate, Error as RpcError,
+    GenerateRequest, HopFailure, InferenceEvent, InferenceHop, InferencePhase, NetworkRequest,
+    NetworkUpdate, PeerConnKind, PingReply, PingRequest, RoutingPeer, SelfStatus, ServerFrame,
+    ShardRunRequest, StatusReply, StorageDiscoveryRequest, StoragePeer, StorageReachability,
+    StorageUpdate, UpdateReason,
 };
 #[cfg(feature = "rag")]
 use kwaai_rpc::v1::{
@@ -377,6 +378,10 @@ impl KwaaiNet for KwaaiNetService {
                             cancels.clone(),
                         )
                         .await;
+                    }
+
+                    client_frame::Body::Downloads(req) => {
+                        spawn_session_downloads(id, req, out_tx.clone(), cancels.clone()).await;
                     }
 
                     client_frame::Body::BlockCoverage(req) => {
@@ -2427,6 +2432,73 @@ async fn spawn_session_block_coverage(
 
         cancels_for_cleanup.lock().await.remove(&id);
     });
+}
+
+/// How often a downloads subscription re-reads `run/downloads/`.
+const DOWNLOADS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Serve a `downloads` op: the node's downloads once, or on every change
+/// (and at least once a minute) until cancelled.
+async fn spawn_session_downloads(
+    id: u64,
+    req: DownloadsRequest,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+    cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+) {
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    cancels.lock().await.insert(id, cancel_tx);
+    tokio::spawn(async move {
+        let mut last: Option<DownloadsUpdate> = None;
+        let mut last_at = std::time::Instant::now();
+        loop {
+            let update = tokio::task::spawn_blocking(downloads_update)
+                .await
+                .unwrap_or_default();
+            if last.as_ref() != Some(&update) || last_at.elapsed() >= HEARTBEAT {
+                last = Some(update.clone());
+                last_at = std::time::Instant::now();
+                let frame = ServerFrame {
+                    id,
+                    body: Some(server_frame::Body::Downloads(update)),
+                };
+                if out_tx.send(Ok(frame)).await.is_err() {
+                    break;
+                }
+            }
+            if !req.subscribe {
+                let _ = out_tx.send(Ok(done_frame(id))).await;
+                break;
+            }
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = out_tx
+                        .send(Ok(error_frame(id, ErrorCode::Cancelled, "cancelled by client")))
+                        .await;
+                    break;
+                }
+                _ = tokio::time::sleep(DOWNLOADS_POLL) => {}
+            }
+        }
+        cancels.lock().await.remove(&id);
+    });
+}
+
+fn downloads_update() -> DownloadsUpdate {
+    DownloadsUpdate {
+        downloads: crate::downloads::active()
+            .into_iter()
+            .map(|r| Download {
+                label: r.label,
+                file: r.file,
+                file_index: r.file_index,
+                file_count: r.file_count,
+                done: r.done,
+                total: r.total.unwrap_or(0),
+                started_unix: r.started_unix,
+                error: r.error,
+            })
+            .collect(),
+    }
 }
 
 /// Assemble a [`BlockCoverageUpdate`] from a discovered chain, enriching
@@ -6591,6 +6663,20 @@ mod tests {
         .expect("session open");
     }
 
+    /// The next reply body for `id`, skipping other ops' frames.
+    async fn next_body(inbound: &mut tonic::Streaming<ServerFrame>, id: u64) -> server_frame::Body {
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(10), inbound.message())
+                .await
+                .expect("reply within 10 s")
+                .expect("stream ok")
+                .expect("stream open");
+            if f.id == id {
+                return f.body.expect("body");
+            }
+        }
+    }
+
     /// Every reply body for `id` up to and including its Done or Error.
     async fn replies_for(
         inbound: &mut tonic::Streaming<ServerFrame>,
@@ -6667,6 +6753,50 @@ mod tests {
         assert_eq!(st.available, cfg!(voice));
         assert!(!st.worker_running);
         assert!(matches!(r[1], server_frame::Body::Done(_)));
+    }
+
+    #[tokio::test]
+    async fn downloads_lists_jobs_and_follows_them_when_subscribed() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(tmp.path());
+        let port = ephemeral_port();
+        let _handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+        assert!(wait_for(Duration::from_secs(2), || tcp_accepting(port)).await);
+        let (tx, mut inbound) = media_session(port).await;
+
+        let mut job = crate::downloads::DownloadJob::start("some/model", 3);
+        job.file(2, "model-00002.safetensors");
+        send(&tx, 1, client_frame::Body::Downloads(Default::default())).await;
+        let r = replies_for(&mut inbound, 1).await;
+        let server_frame::Body::Downloads(u) = &r[0] else {
+            panic!("{r:?}")
+        };
+        assert_eq!(u.downloads.len(), 1);
+        assert_eq!(u.downloads[0].label, "some/model");
+        assert_eq!(
+            (u.downloads[0].file_index, u.downloads[0].file_count),
+            (2, 3)
+        );
+        assert!(matches!(r[1], server_frame::Body::Done(_)));
+
+        let subscribe = DownloadsRequest { subscribe: true };
+        send(&tx, 2, client_frame::Body::Downloads(subscribe)).await;
+        let server_frame::Body::Downloads(u) = next_body(&mut inbound, 2).await else {
+            panic!("expected downloads")
+        };
+        assert_eq!(u.downloads.len(), 1);
+        drop(job);
+        let server_frame::Body::Downloads(u) = next_body(&mut inbound, 2).await else {
+            panic!("expected downloads")
+        };
+        assert!(u.downloads.is_empty(), "{u:?}");
+
+        send(&tx, 3, client_frame::Body::Cancel(Cancel { target_id: 2 })).await;
+        let server_frame::Body::Error(e) = next_body(&mut inbound, 2).await else {
+            panic!("expected the subscription to end")
+        };
+        assert_eq!(e.code, ErrorCode::Cancelled as i32);
     }
 
     #[tokio::test]
