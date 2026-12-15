@@ -38,6 +38,16 @@ service KwaaiNet {
     rpc Ping(PingRequest) returns (PingReply);
 }
 
+// Internal: run-node relays Session media ops to the `media serve` child
+// over loopback with this service. Not for clients — use Session.
+service MediaWorker {
+    // First WorkerIn must be `open`; the stream ending is the op's Done,
+    // a gRPC error status its Error.
+    rpc Open(stream WorkerIn) returns (stream WorkerOut);
+    // MODEL_PROGRESS events while missing models download, then the status.
+    rpc Status(MediaStatusRequest) returns (stream WorkerOut);
+}
+
 // =====================================================================
 // Session envelope types
 // =====================================================================
@@ -151,6 +161,21 @@ message ClientFrame {
         // DhtRecordsReply, then Done. Reads the local store only — see
         // DhtRecordsRequest for why there is no network-wide listing.
         DhtRecordsRequest dht_records = 26;
+
+        // Opens a media op (speech-to-text, text-to-speech). Replies are
+        // media_event / media_chunk bodies on the same id, then Done.
+        // Builds without the `voice` feature answer UNIMPLEMENTED.
+        MediaOpen media_open = 30;
+
+        // Input for an open media op, e.g. microphone PCM for STT.
+        MediaChunk media_chunk = 31;
+
+        // Text for an open TTS op, appended as reply tokens arrive.
+        MediaText media_text = 32;
+
+        // Which media models are present and loaded. One media_status
+        // reply, then Done; with fetch_models, MODEL_PROGRESS events first.
+        MediaStatusRequest media_status = 33;
     }
 }
 
@@ -238,6 +263,15 @@ message ServerFrame {
         // without a conversation_id. Tags 27-28 are reserved by
         // parked branches.
         ConversationCache conversation_cache = 29;
+
+        // Speech start/end, transcripts, TTS segment starts, model progress.
+        MediaEvent media_event = 30;
+
+        // Output of a media op, e.g. synthesized speech.
+        MediaChunk media_chunk = 31;
+
+        // Reply to MediaStatusRequest.
+        MediaStatus media_status = 32;
     }
 }
 
@@ -1630,4 +1664,132 @@ message ChatToken {
     string text = 1;
     bool done = 2;
     optional string finish_reason = 3;
+}
+
+// =====================================================================
+// Media: speech-to-text, text-to-speech (and later video)
+// =====================================================================
+//
+// An op is one task over one or more timed streams. Every chunk carries
+// its stream, kind, format and capture time, so synchronized audio and
+// video can share an op later without a new envelope.
+
+message MediaOpen {
+    oneof task {
+        SttTask stt = 1;
+        TtsTask tts = 2;
+    }
+}
+
+// Speech-to-text. Send 16 kHz mono PCM_S16LE media_chunks; a chunk with
+// `end` set finalises any utterance in progress and finishes the op.
+message SttTask {
+    // ISO 639-1; unset lets the model decide (English-only models ignore it).
+    optional string language = 1;
+    // Emit PARTIAL events while speech is in progress.
+    bool partials = 2;
+    // Silence that ends an utterance; daemon default when unset.
+    optional uint32 vad_silence_ms = 3;
+}
+
+// Text-to-speech. Send media_text as the text arrives; speech is returned
+// a sentence at a time as media_chunks, each sentence announced by a
+// SEGMENT_START event. A media_text with `end` set finishes the op.
+message TtsTask {
+    optional string voice = 1;
+    optional float speed = 2;
+}
+
+message MediaText {
+    string text = 1;
+    bool end = 2;
+}
+
+enum MediaKind {
+    MEDIA_KIND_UNSPECIFIED = 0;
+    MEDIA_KIND_AUDIO = 1;
+    MEDIA_KIND_VIDEO = 2;
+}
+
+enum MediaFormat {
+    MEDIA_FORMAT_UNSPECIFIED = 0;
+    // Interleaved signed 16-bit little-endian.
+    MEDIA_FORMAT_PCM_S16LE = 1;
+}
+
+message MediaChunk {
+    // Distinguishes streams within one op, e.g. audio 0 and video 1.
+    uint32 stream_id = 1;
+    MediaKind kind = 2;
+    MediaFormat format = 3;
+    // Capture time on one monotonic clock per op, for cross-stream sync.
+    uint64 capture_ts_us = 4;
+    uint32 sample_rate = 5;
+    uint32 channels = 6;
+    uint32 width = 7;
+    uint32 height = 8;
+    // Last chunk of this stream.
+    bool end = 9;
+    oneof payload {
+        bytes data = 10;
+        // 11 is reserved for a shared-memory reference.
+    }
+}
+
+enum MediaEventKind {
+    MEDIA_EVENT_UNSPECIFIED = 0;
+    SPEECH_START = 1;
+    // Best guess so far at the utterance in progress; replaced by later events.
+    PARTIAL = 2;
+    SPEECH_END = 3;
+    // The utterance's transcript; follows its SPEECH_END.
+    FINAL = 4;
+    // TTS: the media_chunks that follow speak `text`.
+    SEGMENT_START = 5;
+    // Model download: `done` of `total` bytes of file `text`.
+    MODEL_PROGRESS = 6;
+}
+
+message MediaEvent {
+    MediaEventKind kind = 1;
+    string text = 2;
+    // Milliseconds of media since the op started.
+    uint64 t_ms = 3;
+    uint32 stream_id = 4;
+    uint64 done = 5;
+    uint64 total = 6;
+}
+
+message MediaStatusRequest {
+    // Download any missing default models first.
+    bool fetch_models = 1;
+}
+
+message MediaStatus {
+    // False when the daemon was built without the `voice` feature.
+    bool available = 1;
+    // The `media serve` child is up and answering.
+    bool worker_running = 2;
+    bool stt_models_present = 3;
+    bool tts_models_present = 4;
+    bool stt_loaded = 5;
+    bool tts_loaded = 6;
+    string stt_model = 7;
+    string tts_voice = 8;
+}
+
+message WorkerIn {
+    oneof body {
+        MediaOpen open = 1;
+        MediaChunk chunk = 2;
+        MediaText text = 3;
+    }
+}
+
+message WorkerOut {
+    oneof body {
+        MediaEvent event = 1;
+        MediaChunk chunk = 2;
+        MediaStatus status = 3;
+    }
 }

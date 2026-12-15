@@ -272,6 +272,7 @@ impl KwaaiNet for KwaaiNetService {
         let rag = self.rag.clone();
         #[cfg(feature = "rag")]
         let rag_uploads: RagUploads = Arc::new(Mutex::new(HashMap::new()));
+        let media_ops = crate::media_relay::MediaOps::default();
 
         tokio::spawn(async move {
             loop {
@@ -508,8 +509,36 @@ impl KwaaiNet for KwaaiNetService {
                     // Its ingest was already answered UNIMPLEMENTED.
                     #[cfg(not(feature = "rag"))]
                     client_frame::Body::RagIngestData(_) => {}
+
+                    // --- Media ops: relayed to the `media serve` child ---
+                    client_frame::Body::MediaOpen(open) => {
+                        crate::media_relay::open(
+                            id,
+                            open,
+                            media_ops.clone(),
+                            out_tx.clone(),
+                            cancels.clone(),
+                        )
+                        .await;
+                    }
+
+                    client_frame::Body::MediaChunk(chunk) => {
+                        let body = kwaai_rpc::v1::worker_in::Body::Chunk(chunk);
+                        crate::media_relay::route(id, body, &media_ops, &out_tx).await;
+                    }
+
+                    client_frame::Body::MediaText(text) => {
+                        let body = kwaai_rpc::v1::worker_in::Body::Text(text);
+                        crate::media_relay::route(id, body, &media_ops, &out_tx).await;
+                    }
+
+                    client_frame::Body::MediaStatus(req) => {
+                        crate::media_relay::status(id, req, out_tx.clone()).await;
+                    }
                 }
             }
+
+            crate::media_relay::end_session(&media_ops).await;
 
             // Uploads still waiting on pieces can never get them now.
             #[cfg(feature = "rag")]
@@ -594,14 +623,14 @@ fn now_rfc3339() -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn done_frame(id: u64) -> ServerFrame {
+pub(crate) fn done_frame(id: u64) -> ServerFrame {
     ServerFrame {
         id,
         body: Some(server_frame::Body::Done(Done {})),
     }
 }
 
-fn error_frame(id: u64, code: ErrorCode, msg: &str) -> ServerFrame {
+pub(crate) fn error_frame(id: u64, code: ErrorCode, msg: &str) -> ServerFrame {
     ServerFrame {
         id,
         body: Some(server_frame::Body::Error(RpcError {
@@ -6536,5 +6565,291 @@ mod tests {
         assert_eq!(d.len(), 64);
         assert!(d.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')), "{d}");
         assert_eq!(d, &format!("{}ab", "0".repeat(62)));
+    }
+
+    // ── Media ops ─────────────────────────────────────────────────────────
+
+    type MediaSession = (mpsc::Sender<ClientFrame>, tonic::Streaming<ServerFrame>);
+
+    async fn media_session(port: u16) -> MediaSession {
+        let (tx, rx) = mpsc::channel(256);
+        let inbound = authed_client(port)
+            .await
+            .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .expect("open session")
+            .into_inner();
+        (tx, inbound)
+    }
+
+    async fn send(tx: &mpsc::Sender<ClientFrame>, id: u64, body: client_frame::Body) {
+        tx.send(ClientFrame {
+            id,
+            body: Some(body),
+        })
+        .await
+        .expect("session open");
+    }
+
+    /// Every reply body for `id` up to and including its Done or Error.
+    async fn replies_for(
+        inbound: &mut tonic::Streaming<ServerFrame>,
+        id: u64,
+    ) -> Vec<server_frame::Body> {
+        let mut out = Vec::new();
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(120), inbound.message())
+                .await
+                .expect("reply within 120 s")
+                .expect("stream ok")
+                .expect("stream open");
+            if f.id != id {
+                continue;
+            }
+            let body = f.body.expect("body");
+            let last = matches!(
+                body,
+                server_frame::Body::Done(_) | server_frame::Body::Error(_)
+            );
+            out.push(body);
+            if last {
+                return out;
+            }
+        }
+    }
+
+    fn stt_open() -> client_frame::Body {
+        client_frame::Body::MediaOpen(kwaai_rpc::v1::MediaOpen {
+            task: Some(kwaai_rpc::v1::media_open::Task::Stt(
+                kwaai_rpc::v1::SttTask::default(),
+            )),
+        })
+    }
+
+    fn pcm_chunk(samples: &[i16], end: bool) -> client_frame::Body {
+        use kwaai_rpc::v1::{media_chunk, MediaChunk, MediaFormat, MediaKind};
+        client_frame::Body::MediaChunk(MediaChunk {
+            kind: MediaKind::Audio as i32,
+            format: MediaFormat::PcmS16le as i32,
+            sample_rate: 16_000,
+            channels: 1,
+            end,
+            payload: Some(media_chunk::Payload::Data(kwaai_media::pcm::i16_to_s16le(
+                samples,
+            ))),
+            ..Default::default()
+        })
+    }
+
+    fn error_code(b: &server_frame::Body) -> Option<ErrorCode> {
+        match b {
+            server_frame::Body::Error(e) => ErrorCode::try_from(e.code).ok(),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn media_status_without_a_worker_says_not_running() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(tmp.path());
+        let port = ephemeral_port();
+        let _handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+        assert!(wait_for(Duration::from_secs(2), || tcp_accepting(port)).await);
+        let (tx, mut inbound) = media_session(port).await;
+
+        send(&tx, 7, client_frame::Body::MediaStatus(Default::default())).await;
+        let r = replies_for(&mut inbound, 7).await;
+        assert_eq!(r.len(), 2, "{r:?}");
+        let server_frame::Body::MediaStatus(st) = &r[0] else {
+            panic!("{r:?}")
+        };
+        assert_eq!(st.available, cfg!(feature = "voice"));
+        assert!(!st.worker_running);
+        assert!(matches!(r[1], server_frame::Body::Done(_)));
+    }
+
+    #[tokio::test]
+    async fn media_open_without_a_worker_is_unavailable() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(tmp.path());
+        let port = ephemeral_port();
+        let _handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+        assert!(wait_for(Duration::from_secs(2), || tcp_accepting(port)).await);
+        let (tx, mut inbound) = media_session(port).await;
+
+        send(&tx, 3, stt_open()).await;
+        let r = replies_for(&mut inbound, 3).await;
+        assert_eq!(
+            error_code(r.last().unwrap()),
+            Some(ErrorCode::Unavailable),
+            "{r:?}"
+        );
+
+        // The op is gone, so its input has nowhere to go.
+        send(&tx, 3, pcm_chunk(&[0; 1600], false)).await;
+        let r = replies_for(&mut inbound, 3).await;
+        assert_eq!(error_code(&r[0]), Some(ErrorCode::NotFound), "{r:?}");
+    }
+
+    /// Starts `media serve` in-process against this test's KWAAINET_HOME.
+    #[cfg(feature = "voice")]
+    async fn start_worker(media: crate::config::MediaConfig) -> tokio::task::JoinHandle<()> {
+        let mgr = crate::daemon::MediaManager::new();
+        let task = tokio::spawn(async move {
+            let _ = crate::media_worker::serve(media).await;
+        });
+        assert!(
+            wait_for(Duration::from_secs(10), || async {
+                mgr.read_port().is_some()
+            })
+            .await,
+            "media worker never wrote its port"
+        );
+        task
+    }
+
+    #[cfg(feature = "voice")]
+    #[tokio::test]
+    async fn media_open_without_models_says_how_to_fetch_them() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(tmp.path());
+        let worker = start_worker(Default::default()).await;
+        let port = ephemeral_port();
+        let _handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+        assert!(wait_for(Duration::from_secs(2), || tcp_accepting(port)).await);
+        let (tx, mut inbound) = media_session(port).await;
+
+        send(&tx, 5, stt_open()).await;
+        send(&tx, 5, pcm_chunk(&[0; 1600], true)).await;
+        let r = replies_for(&mut inbound, 5).await;
+        let server_frame::Body::Error(e) = r.last().unwrap() else {
+            panic!("{r:?}")
+        };
+        assert_eq!(
+            ErrorCode::try_from(e.code),
+            Ok(ErrorCode::NotFound),
+            "{e:?}"
+        );
+        assert!(e.message.contains("media models --fetch"), "{e:?}");
+
+        send(&tx, 6, client_frame::Body::MediaStatus(Default::default())).await;
+        let r = replies_for(&mut inbound, 6).await;
+        let server_frame::Body::MediaStatus(st) = &r[0] else {
+            panic!("{r:?}")
+        };
+        assert!(st.available && st.worker_running);
+        assert!(!st.stt_models_present && !st.tts_models_present);
+        worker.abort();
+    }
+
+    /// TTS speaks through Session, then STT hears it back, both via the relay
+    /// and the worker. `KWAAI_MEDIA_MODELS=<root> cargo test -p kwaainet
+    /// --features voice -- --ignored media_round_trip`
+    #[cfg(feature = "voice")]
+    #[tokio::test]
+    #[ignore = "needs model files"]
+    async fn media_round_trip_through_session() {
+        use kwaai_rpc::v1::{media_chunk, MediaEventKind, MediaText};
+        let models = std::env::var("KWAAI_MEDIA_MODELS").expect("set KWAAI_MEDIA_MODELS");
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(tmp.path());
+        let dir = crate::config::media_models_dir();
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&models, &dir).unwrap();
+        let worker = start_worker(Default::default()).await;
+        let port = ephemeral_port();
+        let _handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+        assert!(wait_for(Duration::from_secs(2), || tcp_accepting(port)).await);
+        let (tx, mut inbound) = media_session(port).await;
+
+        // TTS, with the text arriving in pieces as reply tokens would.
+        send(
+            &tx,
+            1,
+            client_frame::Body::MediaOpen(kwaai_rpc::v1::MediaOpen {
+                task: Some(kwaai_rpc::v1::media_open::Task::Tts(Default::default())),
+            }),
+        )
+        .await;
+        for (piece, end) in [
+            ("Hello from the ", false),
+            ("network. Speech works", false),
+            (" well.", true),
+        ] {
+            send(
+                &tx,
+                1,
+                client_frame::Body::MediaText(MediaText {
+                    text: piece.into(),
+                    end,
+                }),
+            )
+            .await;
+        }
+        let r = replies_for(&mut inbound, 1).await;
+        assert!(
+            matches!(r.last(), Some(server_frame::Body::Done(_))),
+            "{:?}",
+            r.last()
+        );
+        let segments: Vec<&str> = r
+            .iter()
+            .filter_map(|b| match b {
+                server_frame::Body::MediaEvent(e)
+                    if e.kind == MediaEventKind::SegmentStart as i32 =>
+                {
+                    Some(e.text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(segments, ["Hello from the network.", "Speech works well."]);
+        let mut pcm24 = Vec::new();
+        for b in &r {
+            if let server_frame::Body::MediaChunk(c) = b {
+                assert_eq!(c.sample_rate, 24_000);
+                if let Some(media_chunk::Payload::Data(d)) = &c.payload {
+                    pcm24.extend(kwaai_media::pcm::s16le_to_i16(d).unwrap());
+                }
+            }
+        }
+        assert!(pcm24.len() > 24_000, "at least a second of speech");
+
+        // STT on that speech, 100 ms at a time, with silence either side.
+        let mut pcm = vec![0i16; 8_000];
+        pcm.extend(kwaai_media::pcm::resample_linear(&pcm24, 24_000, 16_000));
+        pcm.extend(vec![0i16; 16_000]);
+        send(&tx, 2, stt_open()).await;
+        let chunks: Vec<&[i16]> = pcm.chunks(1600).collect();
+        for (i, c) in chunks.iter().enumerate() {
+            send(&tx, 2, pcm_chunk(c, i + 1 == chunks.len())).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let r = replies_for(&mut inbound, 2).await;
+        assert!(
+            matches!(r.last(), Some(server_frame::Body::Done(_))),
+            "{:?}",
+            r.last()
+        );
+        let finals: Vec<String> = r
+            .iter()
+            .filter_map(|b| match b {
+                server_frame::Body::MediaEvent(e) if e.kind == MediaEventKind::Final as i32 => {
+                    Some(e.text.to_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        let heard = finals.join(" ");
+        assert!(
+            heard.contains("hello from the") && heard.contains("speech works"),
+            "{finals:?}"
+        );
+        worker.abort();
     }
 }

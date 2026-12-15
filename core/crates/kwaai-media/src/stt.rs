@@ -80,6 +80,14 @@ impl SttEngine {
     }
 
     pub fn session(&self) -> Result<SttSession> {
+        self.session_with(|_| {})
+    }
+
+    /// A session with per-session settings (language, VAD, partials) adjusted.
+    /// Model and device settings are the engine's and ignored here.
+    pub fn session_with(&self, adjust: impl FnOnce(&mut SttConfig)) -> Result<SttSession> {
+        let mut cfg = self.cfg.clone();
+        adjust(&mut cfg);
         let state = self
             .ctx
             .create_state()
@@ -92,8 +100,8 @@ impl SttEngine {
         Ok(SttSession {
             state,
             vad,
-            tracker: VadTracker::new(self.cfg.vad),
-            cfg: self.cfg.clone(),
+            tracker: VadTracker::new(cfg.vad),
+            cfg,
             buf: Vec::new(),
             base: 0,
             processed: 0,

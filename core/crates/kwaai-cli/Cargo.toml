@@ -102,6 +102,10 @@ uuid = { workspace = true, optional = true }
 # Where `rag_ingest` spools an uploaded document for the parsers, which read
 # files, and the updater's private work directory beside the install.
 tempfile = "3"
+# Media model layout and defaults; its engines come with the `voice` feature.
+kwaai-media = { workspace = true }
+# WAV in/out for the `media` subcommands.
+hound = "3.5"
 
 # Trust graph dependencies
 dirs = { workspace = true }
@@ -122,6 +126,7 @@ llama-cpp-2 = { version = "0.1", optional = true }
 # Cargo merges features from target-specific sections with the base [dependencies] entry.
 [target.'cfg(target_os = "macos")'.dependencies]
 kwaai-inference = { workspace = true, features = ["metal"] }
+kwaai-media = { workspace = true, features = ["metal"] }
 
 [package.metadata.dist]
 dist = true
@@ -145,10 +150,10 @@ tower = { version = "0.4", features = ["util"] }
 
 [features]
 default = ["storage", "rag", "ipv6"]
-cuda = ["kwaai-inference/flash-attn"]
+cuda = ["kwaai-inference/flash-attn", "kwaai-media/cuda"]
 # CUDA without flash-attn: what a Jetson builds (docs/JETSON.md), and the only
 # CUDA Windows can build (flash-attn needs Linux nvcc).
-cuda-no-flash = ["kwaai-inference/cuda"]
+cuda-no-flash = ["kwaai-inference/cuda", "kwaai-media/cuda"]
 cuda-windows = ["cuda-no-flash"]
 llama-cpp = ["llama-cpp-2"]
 # mlx: serve blocks with MLX on Apple Silicon, kernels embedded. Needs Xcode's
@@ -165,6 +170,10 @@ rag = ["kwaai-rag", "uuid"]
 # package — hence a feature, off by default, never enabled by a manifest.
 #   cargo build --release -p kwaainet --features kad-multi-protocol
 kad-multi-protocol = ["kwaai-p2p/kad-multi-protocol"]
+# Speech-to-text and text-to-speech in a `media serve` child. Builds whisper.cpp
+# (cmake, C++): release builds set GGML_NATIVE=OFF, and on Linux link libstdc++
+# statically (see crates/kwaai-media/README.md).
+voice = ["kwaai-media/stt", "kwaai-media/tts"]
 # Synthetic shards: weightless block servers whose payloads every hop and the
 # originator validate. For routing tests on the bed; never in a release build.
 synthetic = []

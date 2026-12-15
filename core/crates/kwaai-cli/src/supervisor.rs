@@ -1,4 +1,4 @@
-//! `run-node` owns its `shard serve` and `storage serve` children.
+//! `run-node` owns its `shard serve`, `storage serve` and `media serve` children.
 //!
 //! The children used to be spawned detached by the short-lived `kwaainet
 //! start` process and tracked by PID file only: nothing waited on them, a
@@ -46,6 +46,7 @@ pub enum Decision {
 pub struct ChildPlan {
     pub shard: Decision,
     pub storage: Decision,
+    pub media: Decision,
 }
 
 pub fn model_is_locally_available(model: &str) -> bool {
@@ -124,7 +125,22 @@ fn plan_with(
         Decision::Skip("Storage serving is off (contribute.storage / --no-contribute).".into())
     };
 
-    ChildPlan { shard, storage }
+    // Local speech for this machine's GUI, not a network contribution.
+    let media = if !cfg!(feature = "voice") {
+        Decision::Skip(
+            "Built without the voice feature — no speech-to-text or text-to-speech.".into(),
+        )
+    } else if cfg.media.enabled() {
+        Decision::Start
+    } else {
+        Decision::Skip("Speech is off (media.enabled).".into())
+    };
+
+    ChildPlan {
+        shard,
+        storage,
+        media,
+    }
 }
 
 struct ChildSpec {
@@ -141,6 +157,18 @@ const SHARD: ChildSpec = ChildSpec {
     log: "shard.log",
     stop_orphan: || {
         let m = crate::daemon::ShardManager::new();
+        m.is_running() && {
+            m.stop_process();
+            true
+        }
+    },
+};
+const MEDIA: ChildSpec = ChildSpec {
+    name: "media serve",
+    args: &["media", "serve"],
+    log: "media_serve.log",
+    stop_orphan: || {
+        let m = crate::daemon::MediaManager::new();
         m.is_running() && {
             m.stop_process();
             true
@@ -171,7 +199,11 @@ impl Supervisor {
     pub fn start(plan: &ChildPlan) -> Self {
         let (stop, rx) = watch::channel(false);
         let mut tasks = Vec::new();
-        for (decision, spec) in [(&plan.shard, &SHARD), (&plan.storage, &STORAGE)] {
+        for (decision, spec) in [
+            (&plan.shard, &SHARD),
+            (&plan.storage, &STORAGE),
+            (&plan.media, &MEDIA),
+        ] {
             match decision {
                 Decision::Start => tasks.push(tokio::spawn(supervise(spec, rx.clone()))),
                 Decision::Skip(why) => {
@@ -602,6 +634,7 @@ mod tests {
             let plan = ChildPlan {
                 shard: Decision::Skip("no".into()),
                 storage: Decision::Skip("no".into()),
+                media: Decision::Skip("no".into()),
             };
             let s = Supervisor::start(&plan);
             assert!(s.tasks.is_empty());

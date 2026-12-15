@@ -415,6 +415,10 @@ pub struct KwaaiNetConfig {
     #[serde(default, skip_serializing_if = "shard_config_is_default")]
     pub shard: ShardConfig,
 
+    /// Speech-to-text and text-to-speech served by the `media serve` child.
+    #[serde(default, skip_serializing_if = "media_config_is_default")]
+    pub media: MediaConfig,
+
     // ── RAG (Bob role) ────────────────────────────────────────────────────────
     /// Named RAG knowledge bases. Key = KB name (e.g. "default", "work", "research").
     /// Use `kwaainet rag init --kb <name>` to create additional KBs.
@@ -559,6 +563,104 @@ impl std::str::FromStr for LocalRoute {
 
 fn shard_config_is_default(s: &ShardConfig) -> bool {
     *s == ShardConfig::default()
+}
+
+/// `media:` — every key optional; read through the accessors for defaults.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MediaConfig {
+    /// Run the `media serve` child (builds with the `voice` feature only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Seconds without use before loaded models are dropped from memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_unload_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "media_stt_is_default")]
+    pub stt: MediaSttConfig,
+    #[serde(default, skip_serializing_if = "media_tts_is_default")]
+    pub tts: MediaTtsConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MediaSttConfig {
+    /// Whisper model name, e.g. `base.en`, `small`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Vocabulary hint for whisper, e.g. names it would otherwise mishear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad_silence_ms: Option<u32>,
+    /// 0 turns partial transcripts off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_interval_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MediaTtsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
+}
+
+fn media_config_is_default(m: &MediaConfig) -> bool {
+    *m == MediaConfig::default()
+}
+fn media_stt_is_default(m: &MediaSttConfig) -> bool {
+    *m == MediaSttConfig::default()
+}
+fn media_tts_is_default(m: &MediaTtsConfig) -> bool {
+    *m == MediaTtsConfig::default()
+}
+
+// Only the `media serve` worker reads most of these.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+impl MediaConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+    pub fn idle_unload_secs(&self) -> u64 {
+        self.idle_unload_secs.unwrap_or(600)
+    }
+    pub fn stt_model(&self) -> &str {
+        self.stt
+            .model
+            .as_deref()
+            .unwrap_or(kwaai_media::models::DEFAULT_STT_MODEL)
+    }
+    pub fn stt_prompt(&self) -> &str {
+        self.stt.prompt.as_deref().unwrap_or("KwaaiNet, Kwaai.")
+    }
+    /// Off by default: base.en is real-time on CPU, and the GPU is the shard's.
+    pub fn stt_gpu(&self) -> bool {
+        self.stt.gpu.unwrap_or(false)
+    }
+    pub fn vad_silence_ms(&self) -> u32 {
+        self.stt.vad_silence_ms.unwrap_or(500)
+    }
+    pub fn partial_interval_ms(&self) -> u32 {
+        self.stt.partial_interval_ms.unwrap_or(700)
+    }
+    pub fn tts_voice(&self) -> &str {
+        self.tts
+            .voice
+            .as_deref()
+            .unwrap_or(kwaai_media::models::DEFAULT_TTS_VOICE)
+    }
+    pub fn tts_gpu(&self) -> bool {
+        self.tts.gpu.unwrap_or(true)
+    }
+}
+
+/// `$KWAAINET_HOME/models/media`: STT and TTS model files.
+pub fn media_models_dir() -> PathBuf {
+    kwaainet_dir().join("models").join("media")
 }
 
 /// Forward-chain routing: a token step travels server to server and only the
@@ -1132,6 +1234,7 @@ impl Default for KwaaiNetConfig {
             reputation: ReputationConfig::default(),
             contribute: ContributeConfig::default(),
             shard: ShardConfig::default(),
+            media: MediaConfig::default(),
             rag_kbs: std::collections::HashMap::new(),
             rag: None,
         }
@@ -1505,6 +1608,50 @@ impl KwaaiNetConfig {
                     .context("shard.kv_max_sessions must be a whole number of at least 1")?;
                 self.shard.kv_max_sessions = Some(n)
             }
+            "media.enabled" => self.media.enabled = Some(parse_bool(value)?),
+            "media.idle_unload_secs" => {
+                self.media.idle_unload_secs = Some(
+                    value
+                        .parse()
+                        .context("media.idle_unload_secs must be a number")?,
+                )
+            }
+            "media.stt.model" => {
+                // Validates the name the same way the worker will use it.
+                kwaai_media::models::ModelSet::new("").whisper_path(value)?;
+                self.media.stt.model = Some(value.to_string())
+            }
+            "media.stt.language" => self.media.stt.language = Some(value.to_string()),
+            "media.stt.prompt" => self.media.stt.prompt = Some(value.to_string()),
+            "media.stt.gpu" => self.media.stt.gpu = Some(parse_bool(value)?),
+            "media.stt.vad_silence_ms" => {
+                let n: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (100..=5000).contains(n))
+                    .context("media.stt.vad_silence_ms must be 100 to 5000")?;
+                self.media.stt.vad_silence_ms = Some(n)
+            }
+            "media.stt.partial_interval_ms" => {
+                self.media.stt.partial_interval_ms = Some(
+                    value
+                        .parse()
+                        .context("media.stt.partial_interval_ms must be a number (0 = off)")?,
+                )
+            }
+            "media.tts.voice" => {
+                kwaai_media::models::ModelSet::new("").tts_files(value)?;
+                self.media.tts.voice = Some(value.to_string())
+            }
+            "media.tts.speed" => {
+                let x: f32 = value
+                    .parse()
+                    .ok()
+                    .filter(|x| (0.5..=2.0).contains(x))
+                    .context("media.tts.speed must be 0.5 to 2.0")?;
+                self.media.tts.speed = Some(x)
+            }
+            "media.tts.gpu" => self.media.tts.gpu = Some(parse_bool(value)?),
             "use_gpu" => self.use_gpu = parse_bool(value)?,
             "log_level" => {
                 self.log_level = parse_log_level(value)
