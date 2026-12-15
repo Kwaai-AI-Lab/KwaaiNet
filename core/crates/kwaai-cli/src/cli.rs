@@ -173,6 +173,9 @@ A coordinator discovers the chain via DHT and orchestrates inference hop-by-hop.
     /// Build and query a local RAG knowledge base
     Rag(RagArgs),
 
+    /// Speech-to-text and text-to-speech (needs the `voice` build feature)
+    Media(MediaArgs),
+
     /// Internal: run the node in the foreground (used by daemon mode)
     #[command(hide = true)]
     RunNode(RunNodeArgs),
@@ -752,6 +755,39 @@ pub enum TenantAction {
         #[arg(long)]
         yes: bool,
     },
+}
+
+// ---------------------------------------------------------------------------
+// media
+// ---------------------------------------------------------------------------
+
+#[derive(Args)]
+pub struct MediaArgs {
+    #[command(subcommand)]
+    pub action: MediaAction,
+}
+
+#[derive(Subcommand)]
+pub enum MediaAction {
+    /// Show which speech models are present; --fetch downloads missing ones
+    Models {
+        #[arg(long)]
+        fetch: bool,
+    },
+    /// Transcribe a WAV file offline (no daemon needed)
+    Transcribe { wav: std::path::PathBuf },
+    /// Speak text into a WAV file offline (no daemon needed)
+    Say {
+        text: String,
+        #[arg(short, long)]
+        out: std::path::PathBuf,
+        #[arg(long)]
+        voice: Option<String>,
+    },
+    /// Stream a WAV file through the running daemon, as the GUI's microphone would
+    Listen { wav: std::path::PathBuf },
+    /// Run the media worker in the foreground (the daemon runs this itself)
+    Serve,
 }
 
 // ---------------------------------------------------------------------------

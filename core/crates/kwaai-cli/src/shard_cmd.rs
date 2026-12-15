@@ -5615,7 +5615,7 @@ mod tests {
         // The daemon lists neither: it never lists itself, and `other` is down.
         let connected = std::collections::HashSet::new();
         let unreached = unreached_in(&chain, &connected, &us);
-        assert_eq!(unreached, [other].into_iter().collect());
+        assert_eq!(unreached, std::collections::HashSet::from([other]));
     }
 
     #[test]
