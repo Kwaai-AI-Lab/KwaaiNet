@@ -481,6 +481,72 @@ impl StorageApiManager {
     }
 }
 
+/// The `media serve` child: its PID, and the loopback port and token the
+/// daemon's relay uses to reach it.
+pub struct MediaManager {
+    pub pid_file: PathBuf,
+    pub port_file: PathBuf,
+    pub token_file: PathBuf,
+}
+
+impl MediaManager {
+    pub fn new() -> Self {
+        let run = run_dir();
+        std::fs::create_dir_all(&run).ok();
+        Self {
+            pid_file: run.join("media_serve.pid"),
+            port_file: run.join("media.port"),
+            token_file: run.join("media.token"),
+        }
+    }
+
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    pub fn write_pid(&self, pid: u32) {
+        let _ = std::fs::write(&self.pid_file, pid.to_string());
+    }
+
+    pub fn read_pid(&self) -> Option<u32> {
+        std::fs::read_to_string(&self.pid_file)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+    }
+
+    pub fn read_port(&self) -> Option<u16> {
+        std::fs::read_to_string(&self.port_file)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+    }
+
+    /// Removes the PID, port and token files.
+    pub fn clear(&self) {
+        for f in [&self.pid_file, &self.port_file, &self.token_file] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        match self.read_pid() {
+            Some(pid) => {
+                let mut sys = System::new();
+                sys.refresh_process(Pid::from_u32(pid));
+                let alive = sys.process(Pid::from_u32(pid)).is_some();
+                if !alive {
+                    self.clear();
+                }
+                alive
+            }
+            None => false,
+        }
+    }
+
+    pub fn stop_process(&self) {
+        let Some(pid) = self.read_pid() else { return };
+        info!("Stopping media serve PID {}", pid);
+        stop_pid(pid, Duration::from_secs(5));
+        self.clear();
+    }
+}
+
 /// SIGTERM, wait up to `grace` for the process to go, then SIGKILL. Liveness
 /// is a PID probe that counts a zombie as gone, so it is right whether or not
 /// the process is our child — the old `waitpid` version returned ECHILD for
@@ -533,6 +599,10 @@ pub fn remove_own_child_state() {
         let _ = std::fs::remove_file(ShardManager::ready_file());
     }
     remove_pid_file_if_ours(&StorageApiManager::new().pid_file, me);
+    let media = MediaManager::new();
+    if remove_pid_file_if_ours(&media.pid_file, me) {
+        media.clear();
+    }
 }
 
 /// Whether `pid` is a live, non-zombie process. Unix only: on Windows a PID

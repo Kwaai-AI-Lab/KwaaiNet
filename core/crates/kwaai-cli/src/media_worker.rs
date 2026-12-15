@@ -1,0 +1,524 @@
+//! `kwaainet media serve`: the child that runs the speech engines.
+//!
+//! The daemon relays Session media ops here over loopback gRPC, so a crash
+//! in whisper.cpp or candle takes down this process, not the node.
+// Errors here are tonic `Status`es bound for the wire; boxing them buys nothing.
+#![allow(clippy::result_large_err)]
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use kwaai_media::models::ModelSet;
+use kwaai_media::stt::{SttConfig, SttEngine, SttEvent};
+use kwaai_media::text::Speakable;
+use kwaai_media::tts::{TtsConfig, TtsEngine};
+use kwaai_media::{MediaError, STT_SAMPLE_RATE};
+use kwaai_rpc::tonic::{self, Request, Response, Status, Streaming};
+use kwaai_rpc::v1::media_worker_server::{MediaWorker, MediaWorkerServer};
+use kwaai_rpc::v1::{
+    media_chunk, media_open, worker_in, worker_out, MediaChunk, MediaEvent, MediaEventKind,
+    MediaFormat, MediaKind, MediaStatus, MediaStatusRequest, SttTask, TtsTask, WorkerIn, WorkerOut,
+};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tracing::{info, warn};
+
+use crate::config::{media_models_dir, MediaConfig};
+
+/// Input queued between the gRPC stream and an engine thread (~6 s of 100 ms chunks).
+const INPUT_QUEUE: usize = 64;
+const OUTPUT_QUEUE: usize = 64;
+
+type Out = mpsc::Sender<Result<WorkerOut, Status>>;
+
+struct Worker {
+    media: MediaConfig,
+    models: ModelSet,
+    stt: Mutex<Option<Arc<SttEngine>>>,
+    tts: Mutex<Option<Arc<TtsEngine>>>,
+    last_used: Mutex<Instant>,
+    fetching: tokio::sync::Mutex<()>,
+}
+
+impl Worker {
+    fn touch(&self) {
+        *self.last_used.lock().unwrap() = Instant::now();
+    }
+
+    /// Loads on first use; blocking, so call it from an engine thread.
+    fn stt(&self) -> Result<Arc<SttEngine>, Status> {
+        self.touch();
+        let mut slot = self.stt.lock().unwrap();
+        if let Some(e) = &*slot {
+            return Ok(e.clone());
+        }
+        let t = Instant::now();
+        let e = Arc::new(SttEngine::load(stt_config(&self.media, &self.models)?).map_err(status)?);
+        info!(
+            "STT model {} loaded in {:?}",
+            self.media.stt_model(),
+            t.elapsed()
+        );
+        *slot = Some(e.clone());
+        Ok(e)
+    }
+
+    fn tts(&self) -> Result<Arc<TtsEngine>, Status> {
+        self.touch();
+        let mut slot = self.tts.lock().unwrap();
+        if let Some(e) = &*slot {
+            return Ok(e.clone());
+        }
+        let t = Instant::now();
+        let e = Arc::new(TtsEngine::load(tts_config(&self.media, &self.models)).map_err(status)?);
+        info!(
+            "TTS voice {} loaded in {:?}",
+            self.media.tts_voice(),
+            t.elapsed()
+        );
+        *slot = Some(e.clone());
+        Ok(e)
+    }
+
+    /// Drops engines no op holds once they have been idle long enough.
+    fn unload_idle(&self) {
+        let idle = Duration::from_secs(self.media.idle_unload_secs());
+        if self.last_used.lock().unwrap().elapsed() < idle {
+            return;
+        }
+        for (name, freed) in [
+            ("STT", take_if_unused(&self.stt)),
+            ("TTS", take_if_unused(&self.tts)),
+        ] {
+            if freed {
+                info!("{name} model unloaded after {idle:?} idle");
+            }
+        }
+    }
+
+    fn status(&self) -> MediaStatus {
+        let present = |files: kwaai_media::Result<Vec<_>>| {
+            files.is_ok_and(|f| self.models.missing(f).is_empty())
+        };
+        MediaStatus {
+            available: true,
+            worker_running: true,
+            stt_models_present: present(self.models.stt_files(self.media.stt_model())),
+            tts_models_present: present(self.models.tts_files(self.media.tts_voice())),
+            stt_loaded: self.stt.lock().unwrap().is_some(),
+            tts_loaded: self.tts.lock().unwrap().is_some(),
+            stt_model: self.media.stt_model().into(),
+            tts_voice: self.media.tts_voice().into(),
+        }
+    }
+}
+
+fn take_if_unused<T>(slot: &Mutex<Option<Arc<T>>>) -> bool {
+    let mut s = slot.lock().unwrap();
+    if s.as_ref().is_some_and(|e| Arc::strong_count(e) == 1) {
+        *s = None;
+        return true;
+    }
+    false
+}
+
+fn stt_config(media: &MediaConfig, models: &ModelSet) -> Result<SttConfig, Status> {
+    let mut c = SttConfig::new(
+        models.whisper_path(media.stt_model()).map_err(status)?,
+        models.vad_path(),
+    );
+    c.language = media.stt.language.clone();
+    c.initial_prompt = Some(media.stt_prompt().to_string());
+    c.vad.hang_ms = u64::from(media.vad_silence_ms());
+    c.partial_interval_ms = u64::from(media.partial_interval_ms());
+    c.use_gpu = media.stt_gpu();
+    Ok(c)
+}
+
+fn tts_config(media: &MediaConfig, models: &ModelSet) -> TtsConfig {
+    let mut c = TtsConfig::new(models.kokoro_dir(), media.tts_voice());
+    c.speed = media.tts.speed;
+    c.use_gpu = media.tts_gpu();
+    c
+}
+
+fn status(e: MediaError) -> Status {
+    match e {
+        MediaError::ModelMissing(path) => Status::not_found(format!(
+            "speech models are not downloaded ({path} missing) — run `kwaainet media models --fetch`"
+        )),
+        MediaError::Input(m) => Status::invalid_argument(m),
+        MediaError::Load(m) | MediaError::Inference(m) => Status::internal(m),
+    }
+}
+
+struct Svc(Arc<Worker>);
+
+#[tonic::async_trait]
+impl MediaWorker for Svc {
+    type OpenStream = ReceiverStream<Result<WorkerOut, Status>>;
+    type StatusStream = ReceiverStream<Result<WorkerOut, Status>>;
+
+    async fn open(
+        &self,
+        request: Request<Streaming<WorkerIn>>,
+    ) -> Result<Response<Self::OpenStream>, Status> {
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("stream closed before open"))?;
+        let Some(worker_in::Body::Open(open)) = first.body else {
+            return Err(Status::invalid_argument("first message must be open"));
+        };
+        let (out, rx) = mpsc::channel(OUTPUT_QUEUE);
+        let worker = self.0.clone();
+        match open.task {
+            Some(media_open::Task::Stt(task)) => run_stt(worker, task, inbound, out),
+            Some(media_open::Task::Tts(task)) => run_tts(worker, task, inbound, out),
+            None => return Err(Status::invalid_argument("open names no task")),
+        }
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn status(
+        &self,
+        request: Request<MediaStatusRequest>,
+    ) -> Result<Response<Self::StatusStream>, Status> {
+        let (out, rx) = mpsc::channel(OUTPUT_QUEUE);
+        let worker = self.0.clone();
+        let fetch = request.into_inner().fetch_models;
+        tokio::spawn(async move {
+            if fetch {
+                let _one_at_a_time = worker.fetching.lock().await;
+                let progress_out = out.clone();
+                let mut last_pct = u64::MAX;
+                let r = crate::media_cmd::fetch_missing(&worker.media, &mut |file, done, total| {
+                    let pct = total.and_then(|t| (done * 100).checked_div(t)).unwrap_or(0);
+                    if pct != last_pct {
+                        last_pct = pct;
+                        // Lossy on purpose: a slow reader skips progress, not the download.
+                        let _ = progress_out.try_send(Ok(event(
+                            MediaEventKind::ModelProgress,
+                            file,
+                            0,
+                            done,
+                            total.unwrap_or(0),
+                        )));
+                    }
+                })
+                .await;
+                if let Err(e) = r {
+                    let _ = out
+                        .send(Err(Status::unavailable(format!(
+                            "model download failed: {e:#}"
+                        ))))
+                        .await;
+                    return;
+                }
+            }
+            let _ = out
+                .send(Ok(WorkerOut {
+                    body: Some(worker_out::Body::Status(worker.status())),
+                }))
+                .await;
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+fn event(kind: MediaEventKind, text: &str, t_ms: u64, done: u64, total: u64) -> WorkerOut {
+    WorkerOut {
+        body: Some(worker_out::Body::Event(MediaEvent {
+            kind: kind as i32,
+            text: text.to_string(),
+            t_ms,
+            done,
+            total,
+            ..Default::default()
+        })),
+    }
+}
+
+fn stt_event(e: SttEvent) -> WorkerOut {
+    match e {
+        SttEvent::SpeechStart { t_ms } => event(MediaEventKind::SpeechStart, "", t_ms, 0, 0),
+        SttEvent::Partial { text, t_ms } => event(MediaEventKind::Partial, &text, t_ms, 0, 0),
+        SttEvent::SpeechEnd { t_ms } => event(MediaEventKind::SpeechEnd, "", t_ms, 0, 0),
+        SttEvent::Final { text, t_ms } => event(MediaEventKind::Final, &text, t_ms, 0, 0),
+    }
+}
+
+/// Checks a chunk is 16 kHz mono s16 audio and decodes it.
+fn stt_pcm(c: &MediaChunk) -> Result<Vec<i16>, Status> {
+    let ok = c.kind == MediaKind::Audio as i32
+        && c.format == MediaFormat::PcmS16le as i32
+        && c.sample_rate == STT_SAMPLE_RATE
+        && c.channels == 1;
+    if !ok {
+        return Err(Status::invalid_argument(
+            "speech-to-text takes AUDIO chunks of PCM_S16LE, 16000 Hz, 1 channel",
+        ));
+    }
+    match &c.payload {
+        Some(media_chunk::Payload::Data(d)) => kwaai_media::pcm::s16le_to_i16(d).map_err(status),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Moves inbound messages onto a queue an engine thread can block on. The
+/// queue closing without an end marker means the op was cancelled.
+fn forward<T: Send + 'static>(
+    mut inbound: Streaming<WorkerIn>,
+    out: Out,
+    mut decode: impl FnMut(worker_in::Body) -> Result<(T, bool), Status> + Send + 'static,
+) -> mpsc::Receiver<T> {
+    let (tx, rx) = mpsc::channel(INPUT_QUEUE);
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = inbound.message().await {
+            let Some(body) = msg.body else { continue };
+            match decode(body) {
+                Ok((item, end)) => {
+                    if tx.send(item).await.is_err() || end {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = out.send(Err(e)).await;
+                    return;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn run_stt(worker: Arc<Worker>, task: SttTask, inbound: Streaming<WorkerIn>, out: Out) {
+    let mut input = forward(inbound, out.clone(), |body| match body {
+        worker_in::Body::Chunk(c) => Ok((stt_pcm(&c).map(|p| (p, c.end))?, c.end)),
+        _ => Err(Status::invalid_argument(
+            "speech-to-text takes media_chunk input",
+        )),
+    });
+    tokio::task::spawn_blocking(move || {
+        let result = (|| {
+            let engine = worker.stt()?;
+            let mut session = engine
+                .session_with(|c| {
+                    if task.language.is_some() {
+                        c.language.clone_from(&task.language);
+                    }
+                    if let Some(ms) = task.vad_silence_ms {
+                        c.vad.hang_ms = u64::from(ms.clamp(100, 5000));
+                    }
+                    if !task.partials {
+                        c.partial_interval_ms = 0;
+                    }
+                })
+                .map_err(status)?;
+            while let Some((pcm, end)) = input.blocking_recv() {
+                let mut events = session.push(&pcm).map_err(status)?;
+                if end {
+                    events.extend(session.finish().map_err(status)?);
+                }
+                for e in events {
+                    if out.blocking_send(Ok(stt_event(e))).is_err() {
+                        return Ok(());
+                    }
+                }
+                if end {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        worker.touch();
+        if let Err(e) = result {
+            let _ = out.blocking_send(Err(e));
+        }
+    });
+}
+
+fn run_tts(worker: Arc<Worker>, task: TtsTask, inbound: Streaming<WorkerIn>, out: Out) {
+    let mut input = forward(inbound, out.clone(), |body| match body {
+        worker_in::Body::Text(t) => Ok(((t.text, t.end), t.end)),
+        _ => Err(Status::invalid_argument(
+            "text-to-speech takes media_text input",
+        )),
+    });
+    tokio::task::spawn_blocking(move || {
+        let result = (|| {
+            let engine = worker.tts()?;
+            let voice = task.voice.as_deref().unwrap_or(worker.media.tts_voice());
+            if !engine.voice_available(voice) {
+                return Err(Status::not_found(format!(
+                    "voice {voice:?} is not downloaded — set media.tts.voice and run `kwaainet media models --fetch`"
+                )));
+            }
+            let speed = task.speed.or(worker.media.tts.speed);
+            let rate = engine.sample_rate();
+            let mut spoken: u64 = 0;
+            let mut text = Speakable::new();
+            while let Some((piece, end)) = input.blocking_recv() {
+                let mut sentences = text.push(&piece);
+                if end {
+                    sentences.extend(text.finish());
+                }
+                for s in sentences {
+                    let t_ms = spoken * 1000 / u64::from(rate);
+                    if out
+                        .blocking_send(Ok(event(MediaEventKind::SegmentStart, &s, t_ms, 0, 0)))
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    let mut gone = false;
+                    engine
+                        .synthesize_as(&s, voice, speed, &mut |pcm| {
+                            let chunk = audio_out(&pcm, rate, spoken);
+                            spoken += pcm.len() as u64;
+                            gone |= out.blocking_send(Ok(chunk)).is_err();
+                        })
+                        .map_err(status)?;
+                    if gone {
+                        return Ok(());
+                    }
+                }
+                if end {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        worker.touch();
+        if let Err(e) = result {
+            let _ = out.blocking_send(Err(e));
+        }
+    });
+}
+
+fn audio_out(pcm: &[i16], rate: u32, samples_before: u64) -> WorkerOut {
+    WorkerOut {
+        body: Some(worker_out::Body::Chunk(MediaChunk {
+            kind: MediaKind::Audio as i32,
+            format: MediaFormat::PcmS16le as i32,
+            capture_ts_us: samples_before * 1_000_000 / u64::from(rate),
+            sample_rate: rate,
+            channels: 1,
+            payload: Some(media_chunk::Payload::Data(kwaai_media::pcm::i16_to_s16le(
+                pcm,
+            ))),
+            ..Default::default()
+        })),
+    }
+}
+
+pub async fn serve(media: MediaConfig) -> Result<()> {
+    let mgr = crate::daemon::MediaManager::new();
+    crate::supervisor::watch_parent_from_start();
+    mgr.write_pid(std::process::id());
+
+    let worker = Arc::new(Worker {
+        models: ModelSet::new(media_models_dir()),
+        media,
+        stt: Mutex::new(None),
+        tts: Mutex::new(None),
+        last_used: Mutex::new(Instant::now()),
+        fetching: tokio::sync::Mutex::new(()),
+    });
+    let idle = worker.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            idle.unload_idle();
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .context("binding the media worker port")?;
+    let port = listener.local_addr()?.port();
+    let token = kwaai_rpc::auth::generate().context("generating media worker token")?;
+    kwaai_rpc::auth::write_token_file(&mgr.token_file, &token)
+        .context("writing media worker token")?;
+    // Port last: a relay that can read it can also read the token.
+    std::fs::write(&mgr.port_file, port.to_string()).context("writing media worker port")?;
+    info!("media worker listening on 127.0.0.1:{port}");
+
+    let svc = MediaWorkerServer::with_interceptor(
+        Svc(worker),
+        kwaai_rpc::auth::RequireBearer::new(&token),
+    );
+    let served = tonic::transport::Server::builder()
+        .add_service(svc)
+        .serve_with_incoming_shutdown(
+            tokio_stream::wrappers::TcpListenerStream::new(listener),
+            crate::supervisor::stop_requested(),
+        )
+        .await;
+    mgr.clear();
+    if let Err(e) = &served {
+        warn!("media worker stopped with an error: {e}");
+    }
+    info!("media worker stopped");
+    Ok(served?)
+}
+
+/// `kwaainet media transcribe`: the whole file through one streaming session.
+pub fn transcribe_file(media: &MediaConfig, wav: &std::path::Path) -> Result<()> {
+    let models = ModelSet::new(media_models_dir());
+    let mut cfg = stt_config(media, &models).map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+    cfg.partial_interval_ms = 0;
+    let engine = SttEngine::load(cfg)?;
+    let pcm = crate::media_cmd::read_wav_16k(wav)?;
+    let mut session = engine.session()?;
+    let mut events = Vec::new();
+    for c in pcm.chunks(STT_SAMPLE_RATE as usize / 10) {
+        events.extend(session.push(c)?);
+    }
+    events.extend(session.finish()?);
+    for e in events {
+        if let SttEvent::Final { text, t_ms } = e {
+            println!("[{t_ms:>6} ms] {text}");
+        }
+    }
+    Ok(())
+}
+
+/// `kwaainet media say`: speaks `text` a sentence at a time into a WAV.
+pub fn say_to_file(
+    media: &MediaConfig,
+    text: &str,
+    voice: Option<&str>,
+    out: &std::path::Path,
+) -> Result<()> {
+    let models = ModelSet::new(media_models_dir());
+    let engine = TtsEngine::load(tts_config(media, &models))?;
+    let voice = voice.unwrap_or(media.tts_voice());
+    anyhow::ensure!(
+        engine.voice_available(voice),
+        "voice {voice:?} is not downloaded"
+    );
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: engine.sample_rate(),
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(out, spec)?;
+    let mut sp = Speakable::new();
+    let mut sentences = sp.push(text);
+    sentences.extend(sp.finish());
+    for s in sentences {
+        let mut pcm = Vec::new();
+        engine.synthesize_as(&s, voice, media.tts.speed, &mut |c| pcm.extend(c))?;
+        for x in pcm {
+            w.write_sample(x)?;
+        }
+    }
+    w.finalize()?;
+    println!("wrote {}", out.display());
+    Ok(())
+}

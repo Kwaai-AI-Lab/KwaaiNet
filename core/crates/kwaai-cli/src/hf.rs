@@ -603,6 +603,57 @@ async fn download_file(
 ) -> Result<()> {
     use std::io::Write as _;
 
+    let size = stream_to_file(client, url, dest, &mut |downloaded, content_length| {
+        if let Some(total_bytes) = content_length {
+            if let Some(pct) = (downloaded * 100).checked_div(total_bytes) {
+                print!(
+                    "\r  [{idx:2}/{total}] {fname}  {pct}%  ({}/{})",
+                    fmt_bytes(downloaded),
+                    fmt_bytes(total_bytes)
+                );
+                let _ = std::io::stdout().flush();
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("downloading {fname}"))?;
+    // \r moves to column 0; \x1b[K clears to end-of-line (works on all modern
+    // terminals incl. Windows Terminal / PowerShell; harmless on others).
+    print!(
+        "\r\x1b[K  [{idx:2}/{total}] {fname}  ✓  {}\n",
+        fmt_bytes(size)
+    );
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+/// Fetches `file` from the `main` revision of public repo `repo` to `dest`,
+/// reporting `(bytes so far, content length)` as it goes.
+pub async fn fetch_file(
+    repo: &str,
+    file: &str,
+    dest: &Path,
+    on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<u64> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let token = std::env::var("HF_TOKEN").ok();
+    let client = build_hf_client(token.as_deref())?;
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+    stream_to_file(&client, &url, dest, on_progress)
+        .await
+        .with_context(|| format!("downloading {repo}/{file}"))
+}
+
+/// Streams `url` into `<dest>.download`, then renames it into place, so a
+/// partial file never sits at `dest`. Returns the size written.
+async fn stream_to_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<u64> {
     let tmp = dest.with_file_name(format!(
         "{}.download",
         dest.file_name().unwrap_or_default().to_string_lossy()
@@ -613,7 +664,7 @@ async fn download_file(
 
     let resp = client.get(url).send().await?;
     if !resp.status().is_success() {
-        bail!("HTTP {} downloading {}", resp.status(), fname);
+        bail!("HTTP {}", resp.status());
     }
 
     let content_length = resp.content_length();
@@ -625,17 +676,7 @@ async fn download_file(
         let chunk = chunk?;
         file.write_all(chunk.as_ref()).await?;
         downloaded += chunk.len() as u64;
-
-        if let Some(total_bytes) = content_length {
-            if let Some(pct) = (downloaded * 100).checked_div(total_bytes) {
-                print!(
-                    "\r  [{idx:2}/{total}] {fname}  {pct}%  ({}/{})",
-                    fmt_bytes(downloaded),
-                    fmt_bytes(total_bytes)
-                );
-                let _ = std::io::stdout().flush();
-            }
-        }
+        on_progress(downloaded, content_length);
     }
     file.flush().await?;
     drop(file);
@@ -643,18 +684,9 @@ async fn download_file(
     let size = std::fs::metadata(&tmp)
         .map(|m| m.len())
         .unwrap_or(downloaded);
-    // \r moves to column 0; \x1b[K clears to end-of-line (works on all modern
-    // terminals incl. Windows Terminal / PowerShell; harmless on others).
-    print!(
-        "\r\x1b[K  [{idx:2}/{total}] {fname}  ✓  {}\n",
-        fmt_bytes(size)
-    );
-    let _ = std::io::stdout().flush();
-
     std::fs::rename(&tmp, dest)
         .with_context(|| format!("Failed to rename {} -> {}", tmp.display(), dest.display()))?;
-
-    Ok(())
+    Ok(size)
 }
 
 fn fmt_bytes(bytes: u64) -> String {

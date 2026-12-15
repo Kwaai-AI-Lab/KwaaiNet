@@ -97,6 +97,15 @@ impl ModelSet {
     }
 }
 
+/// Whether `voice` has a voice file in the Kokoro directory `kokoro_dir`.
+pub fn kokoro_voice_present(kokoro_dir: &Path, voice: &str) -> bool {
+    check_name(voice).is_ok()
+        && kokoro_dir
+            .join("voices")
+            .join(format!("{voice}.pt"))
+            .is_file()
+}
+
 fn whisper_file(model: &str) -> crate::Result<String> {
     check_name(model)?;
     Ok(format!("ggml-{model}.bin"))

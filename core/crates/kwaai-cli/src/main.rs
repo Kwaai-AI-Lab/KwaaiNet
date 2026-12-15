@@ -23,6 +23,10 @@ mod identity;
 mod inference_mux;
 mod llama_local;
 mod map;
+mod media_cmd;
+mod media_relay;
+#[cfg(feature = "voice")]
+mod media_worker;
 mod monitor;
 mod net;
 mod node;
@@ -136,6 +140,12 @@ async fn launch_daemon(
         supervisor::Decision::Start => {
             print_success("Storage serving: the daemon starts and supervises it");
             print_info("Storage logs: kwaainet logs --storage");
+        }
+        supervisor::Decision::Skip(why) => print_info(why),
+    }
+    match &plan.media {
+        supervisor::Decision::Start => {
+            print_success("Speech (media serve): the daemon starts and supervises it");
         }
         supervisor::Decision::Skip(why) => print_info(why),
     }
@@ -1693,6 +1703,13 @@ async fn main() -> Result<()> {
         #[cfg(not(feature = "rag"))]
         Command::Rag(_) => {
             print_error("RAG support not compiled. Rebuild with: cargo build --features rag");
+        }
+
+        // -------------------------------------------------------------------
+        // media
+        // -------------------------------------------------------------------
+        Command::Media(args) => {
+            media_cmd::run(args).await?;
         }
 
         // -------------------------------------------------------------------
