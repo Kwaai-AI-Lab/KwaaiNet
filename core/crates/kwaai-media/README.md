@@ -12,17 +12,13 @@ With no features enabled, the crate is just the model-free logic: VAD hysteresis
 
 ## Release builds with `voice`
 
-whisper.cpp is C++ and is built by cmake. Release builds need two settings:
+whisper.cpp is C++ and is built by cmake. Release builds set one variable; the rest is automatic:
 
 - **`GGML_NATIVE=OFF`.** ggml detects the build machine's CPU by default, which ties the binary to that CPU. In Docker on aarch64 the detection also fails to compile (`vfmaq_f16 … target specific option mismatch`). `whisper-rs-sys` forwards every `GGML_*` environment variable to cmake.
   - On aarch64, add `GGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod` to choose a baseline. In a Linux VM this cut transcription time from 1.2 s to 0.8 s compared with the armv8.0 default. Pi 4-class CPUs (armv8.0) would then need their own build.
-- **Static libstdc++ on Linux.** `whisper-rs-sys` emits `rustc-link-lib=dylib=stdc++`, which wins over `-static-libstdc++`. To keep the binary's dynamic links to `libgcc_s`, `libm` and `libc`, as without `voice`, put a directory holding only `libstdc++.a` first on the search path:
+- **Static libstdc++ on Linux.** `whisper-rs-sys` emits `rustc-link-lib=dylib=stdc++`, which wins over `-static-libstdc++`. This crate's build script puts a directory holding only `libstdc++.a` on the search path, so the binary's dynamic links stay `libgcc_s`, `libm` and `libc`, as without `voice`. If the compiler has no static libstdc++ it warns and links dynamically.
 
-  ```sh
-  mkdir -p /tmp/static-cxx
-  ln -sf "$(g++ -print-file-name=libstdc++.a)" /tmp/static-cxx/
-  RUSTFLAGS="-L native=/tmp/static-cxx" cargo build --release -p kwaainet --features voice
-  ```
+On musl (no C++ runtime) the engines are left out: `stt` and `tts` are inert there, and `voice` builds a node without speech.
 
 On macOS the only extra link is the system `libc++`, which every Mac ships.
 

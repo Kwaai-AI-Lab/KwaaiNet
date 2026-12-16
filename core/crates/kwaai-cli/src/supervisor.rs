@@ -126,7 +126,7 @@ fn plan_with(
     };
 
     // Local speech for this machine's GUI, not a network contribution.
-    let media = if !cfg!(feature = "voice") {
+    let media = if !cfg!(voice) {
         Decision::Skip(
             "Built without the voice feature — no speech-to-text or text-to-speech.".into(),
         )
