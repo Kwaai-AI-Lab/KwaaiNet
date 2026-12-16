@@ -6820,7 +6820,10 @@ mod tests {
         // Input after the op ended is dropped, not answered with a second Error.
         send(&tx, 3, pcm_chunk(&[0; 1600], false)).await;
         // A download cannot run without a worker, so it must not report "missing".
-        let fetch = kwaai_rpc::v1::MediaStatusRequest { fetch_models: true };
+        let fetch = kwaai_rpc::v1::MediaStatusRequest {
+            fetch_models: true,
+            ..Default::default()
+        };
         send(&tx, 4, client_frame::Body::MediaStatus(fetch)).await;
         loop {
             let f = tokio::time::timeout(Duration::from_secs(10), inbound.message())
