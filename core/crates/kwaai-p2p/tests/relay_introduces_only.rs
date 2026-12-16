@@ -6,18 +6,22 @@
 //!   but only after the requests already on it finish.
 //! - A failed punch leaves the relayed connection up and working.
 //! - A peer we exchange requests with is not idled out between them.
+//! - A live raw stream holds its relayed connection, through a punch and past
+//!   the short hold, until its owner drops it; then the relay goes.
 //!
 //! Loopback has no NAT, so a punch always succeeds unless the peers have no
 //! listener for it to reach; the "failed punch" rig below uses exactly that.
 
 use std::time::Duration;
 
-use kwaai_p2p::{is_circuit, NetworkConfig, NetworkHandle, NetworkService, PeerInfo};
+use futures::io::{AsyncReadExt, AsyncWriteExt};
+use kwaai_p2p::{is_circuit, NetworkConfig, NetworkHandle, NetworkService, PeerInfo, RawStream};
 use libp2p::{identity::Keypair, multiaddr::Protocol, Multiaddr, PeerId};
 
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const APP_PROTO: &str = "kwaai.test.echo";
+const RAW_PROTO: &str = "kwaai.test.raw_echo";
 
 async fn eventually<T, F, Fut>(what: &str, mut f: F) -> T
 where
@@ -432,5 +436,130 @@ async fn a_direct_active_peer_keeps_the_full_lease() {
     assert!(
         connected_after(&bob, alice_id, Duration::from_secs(5)).await,
         "a direct connection is held for the full lease, not the relay hold"
+    );
+}
+
+/// Echo every byte back on each inbound raw stream, for as long as it lives.
+async fn serve_raw_echo(handle: &NetworkHandle) {
+    let (mut inbound, refused) = handle
+        .accept_streams(vec![RAW_PROTO.to_string()])
+        .await
+        .expect("register raw handler");
+    assert!(refused.is_empty(), "{refused:?}");
+    tokio::spawn(async move {
+        while let Some(s) = inbound.recv().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.stream.split();
+                let _ = futures::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+}
+
+/// Open a raw stream from Bob to Alice over the circuit (the first connection,
+/// since Bob knows no other address) and check it carries bytes.
+async fn open_raw_over_circuit(r: &Rig) -> RawStream {
+    r.bob
+        .add_kad_address(r.alice_id, r.circuit.clone())
+        .await
+        .expect("seed the circuit");
+    let (_, mut stream) = r
+        .bob
+        .open_raw_stream(r.alice_id, vec![RAW_PROTO.to_string()])
+        .await
+        .expect("open a raw stream over the circuit");
+    raw_round_trip(&mut stream, b"hello").await;
+    stream
+}
+
+async fn raw_round_trip(stream: &mut RawStream, msg: &[u8]) {
+    stream.write_all(msg).await.expect("raw write");
+    stream.flush().await.expect("raw flush");
+    let mut back = vec![0u8; msg.len()];
+    tokio::time::timeout(SETTLE_TIMEOUT, stream.read_exact(&mut back))
+        .await
+        .expect("raw echo timed out")
+        .expect("raw read");
+    assert_eq!(back, msg);
+}
+
+#[tokio::test]
+async fn an_open_raw_stream_holds_the_relay_through_the_upgrade_until_dropped() {
+    let r = rig(NetworkConfig::for_tests).await;
+    serve_raw_echo(&r.alice).await;
+    let mut stream = open_raw_over_circuit(&r).await;
+
+    eventually("the direct connection beside the relayed one", || async {
+        let conns = conns_to(&r.bob, r.alice_id).await;
+        (conns.iter().any(|p| !relayed(p)) && conns.iter().any(relayed)).then_some(())
+    })
+    .await;
+
+    // The stream is idle but alive: the node cannot tell that from a request
+    // waiting on a slow reply, so the relayed connection under it stays up.
+    // Longer than a retiring connection's quiet period plus a check interval.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let conns = conns_to(&r.bob, r.alice_id).await;
+        assert!(
+            conns.iter().any(relayed),
+            "a live raw stream's relayed connection must not be cut: {conns:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    raw_round_trip(&mut stream, b"still here").await;
+
+    // Its owner lets go; the relay is released.
+    drop(stream);
+    eventually("the relayed connection to close", || async {
+        let conns = conns_to(&r.bob, r.alice_id).await;
+        (!conns.is_empty() && !conns.iter().any(relayed)).then_some(())
+    })
+    .await;
+    let bob = r.bob.network_snapshot().await.expect("snapshot").hole_punch;
+    let alice = r
+        .alice
+        .network_snapshot()
+        .await
+        .expect("snapshot")
+        .hole_punch;
+    assert!(
+        bob.relayed_released + alice.relayed_released >= 1,
+        "{bob:?} {alice:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_open_raw_stream_holds_a_quiet_circuit_past_the_hold_until_dropped() {
+    let r = rig(short_relay_hold).await;
+    serve_raw_echo(&r.alice).await;
+    let mut stream = open_raw_over_circuit(&r).await;
+
+    // Quiet for well over the two-second hold, but the stream is alive.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        conns_to(&r.bob, r.alice_id).await.len(),
+        1,
+        "a live raw stream's circuit must outlast the hold"
+    );
+    let s = r.bob.network_snapshot().await.expect("snapshot").hole_punch;
+    assert_eq!(s.relayed_idled, 0, "{s:?}");
+    raw_round_trip(&mut stream, b"still here").await;
+
+    drop(stream);
+    eventually("the quiet circuit to close", || async {
+        conns_to(&r.bob, r.alice_id).await.is_empty().then_some(())
+    })
+    .await;
+    let bob = r.bob.network_snapshot().await.expect("snapshot").hole_punch;
+    let alice = r
+        .alice
+        .network_snapshot()
+        .await
+        .expect("snapshot")
+        .hole_punch;
+    assert!(
+        bob.relayed_idled + alice.relayed_idled >= 1,
+        "{bob:?} {alice:?}"
     );
 }
