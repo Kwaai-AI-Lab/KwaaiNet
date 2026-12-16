@@ -16,15 +16,15 @@ pub async fn run(args: MediaArgs) -> Result<()> {
     match args.action {
         MediaAction::Models { fetch } => models(&cfg.media, fetch).await,
         MediaAction::Listen { wav } => listen(&wav).await,
-        #[cfg(feature = "voice")]
+        #[cfg(voice)]
         MediaAction::Transcribe { wav } => crate::media_worker::transcribe_file(&cfg.media, &wav),
-        #[cfg(feature = "voice")]
+        #[cfg(voice)]
         MediaAction::Say { text, out, voice } => {
             crate::media_worker::say_to_file(&cfg.media, &text, voice.as_deref(), &out)
         }
-        #[cfg(feature = "voice")]
+        #[cfg(voice)]
         MediaAction::Serve => crate::media_worker::serve(cfg.media).await,
-        #[cfg(not(feature = "voice"))]
+        #[cfg(not(voice))]
         MediaAction::Transcribe { .. } | MediaAction::Say { .. } | MediaAction::Serve => {
             bail!("built without speech support; rebuild with: cargo build --features voice")
         }

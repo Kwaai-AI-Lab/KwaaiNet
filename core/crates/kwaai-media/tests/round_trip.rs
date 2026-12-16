@@ -1,6 +1,6 @@
 //! TTS speaks, streaming STT hears it back. Needs real models:
 //! `KWAAI_MEDIA_MODELS=<root> cargo test -p kwaai-media --features stt,tts -- --ignored`
-#![cfg(all(feature = "stt", feature = "tts"))]
+#![cfg(all(stt_engine, tts_engine))]
 
 use kwaai_media::models::{ModelSet, DEFAULT_STT_MODEL, DEFAULT_TTS_VOICE};
 use kwaai_media::stt::{SttConfig, SttEngine, SttEvent};

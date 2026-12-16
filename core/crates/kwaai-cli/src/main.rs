@@ -25,7 +25,7 @@ mod llama_local;
 mod map;
 mod media_cmd;
 mod media_relay;
-#[cfg(feature = "voice")]
+#[cfg(voice)]
 mod media_worker;
 mod monitor;
 mod net;

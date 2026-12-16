@@ -130,7 +130,7 @@ kwaai-media = { workspace = true, features = ["metal"] }
 
 [package.metadata.dist]
 dist = true
-features = ["storage", "mlx"]
+features = ["storage", "mlx", "voice"]
 
 # Test-only deps. tempfile gives the gRPC server lifecycle tests a private
 # HOME/KWAAINET_HOME so they don't touch the developer's real
@@ -171,8 +171,7 @@ rag = ["kwaai-rag", "uuid"]
 #   cargo build --release -p kwaainet --features kad-multi-protocol
 kad-multi-protocol = ["kwaai-p2p/kad-multi-protocol"]
 # Speech-to-text and text-to-speech in a `media serve` child. Builds whisper.cpp
-# (cmake, C++): release builds set GGML_NATIVE=OFF, and on Linux link libstdc++
-# statically (see crates/kwaai-media/README.md).
+# (cmake, C++; release builds set GGML_NATIVE=OFF). Inert on musl, so releases enable it.
 voice = ["kwaai-media/stt", "kwaai-media/tts"]
 # Synthetic shards: weightless block servers whose payloads every hop and the
 # originator validate. For routing tests on the bed; never in a release build.
