@@ -2339,7 +2339,8 @@ async fn spawn_session_block_coverage(
                 )
                 .await;
 
-                let update = build_coverage_update(&cfg, &dht_prefix, total_blocks, &chain);
+                let update =
+                    build_coverage_update(&cfg, &dht_prefix, total_blocks, &chain, our_peer_id);
 
                 // Suppress updates that would tell the client nothing new.
                 //
@@ -2405,6 +2406,7 @@ fn build_coverage_update(
     dht_prefix: &str,
     total_blocks: usize,
     chain: &[crate::shard_cmd::BlockServerEntry],
+    our_peer_id: &libp2p::PeerId,
 ) -> BlockCoverageUpdate {
     let rep_store = if cfg.reputation.enabled {
         Some(crate::reputation::ReputationStore::load())
@@ -2437,6 +2439,7 @@ fn build_coverage_update(
                 throughput: e.throughput,
                 trust_score,
                 trust_tier,
+                is_self: e.peer_id == *our_peer_id,
             }
         })
         .collect();
@@ -4544,17 +4547,21 @@ mod tests {
         };
 
         // Gap at block 3: [0,3) + [4,8).
-        let update = build_coverage_update(&cfg, "Model-X", 8, &[entry(0, 3), entry(4, 8)]);
+        let us = libp2p::PeerId::random();
+        let mut ours = entry(0, 3);
+        ours.peer_id = us;
+        let update = build_coverage_update(&cfg, "Model-X", 8, &[ours, entry(4, 8)], &us);
         assert_eq!(update.dht_prefix, "Model-X");
         assert_eq!(update.total_blocks, 8);
         assert_eq!(update.covered_blocks, 7);
         assert!(!update.full_coverage);
         assert_eq!(update.peers.len(), 2);
         assert!(update.peers[0].trust_tier.is_empty());
+        assert!(update.peers[0].is_self && !update.peers[1].is_self);
 
         // Overlapping ranges cover fully, and an end past total_blocks
         // must clamp for the bitmap while surviving verbatim on the peer.
-        let update = build_coverage_update(&cfg, "Model-X", 8, &[entry(0, 5), entry(3, 12)]);
+        let update = build_coverage_update(&cfg, "Model-X", 8, &[entry(0, 5), entry(3, 12)], &us);
         assert_eq!(update.covered_blocks, 8);
         assert!(update.full_coverage);
         assert_eq!(update.peers[1].end_block, 12);
@@ -4660,6 +4667,7 @@ mod tests {
             throughput: 1.0,
             trust_score: 0.5,
             trust_tier: String::new(),
+            is_self: false,
         };
         let update = |time: &str, peers: Vec<BlockPeer>| BlockCoverageUpdate {
             server_time: time.to_string(),
