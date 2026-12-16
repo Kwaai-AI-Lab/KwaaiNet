@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tracing::info;
+use tracing::{info, warn};
 
 fn err(msg: impl std::fmt::Display) -> InferenceError {
     InferenceError::InferenceFailed(msg.to_string())
@@ -504,6 +504,33 @@ impl MlxSession {
     }
 }
 
+/// How much freed memory MLX may keep for reuse, by default.
+///
+/// MLX's own default is about 0.95 × RAM, so a shard's footprint only ever
+/// grew (#341). A step's temporaries are reused from the cache; what is over
+/// the limit goes back to the OS. `KWAAINET_MLX_CACHE_MB` overrides it.
+pub const DEFAULT_MLX_CACHE_MB: usize = 512;
+
+fn mlx_cache_limit_mb() -> usize {
+    let Ok(v) = std::env::var("KWAAINET_MLX_CACHE_MB") else {
+        return DEFAULT_MLX_CACHE_MB;
+    };
+    v.trim().parse().unwrap_or_else(|_| {
+        warn!("KWAAINET_MLX_CACHE_MB={v:?} is not a number of MB; using {DEFAULT_MLX_CACHE_MB}");
+        DEFAULT_MLX_CACHE_MB
+    })
+}
+
+/// MLX's active and cached memory, for the log.
+fn memory_report() -> String {
+    let mb = |r: mlx_rs::error::Result<usize>| r.map_or(-1, |b| (b >> 20) as i64);
+    format!(
+        "active {} MB, cached {} MB",
+        mb(mlx_rs::memory::active_memory()),
+        mb(mlx_rs::memory::cache_memory())
+    )
+}
+
 /// `KWAAINET_MLX_COMPILE=1` opts into the compiled block forward.
 fn compiled_forward() -> bool {
     std::env::var("KWAAINET_MLX_COMPILE").as_deref() == Ok("1")
@@ -530,11 +557,17 @@ impl MlxSessions {
     }
     /// Evict idle sessions. Never contends with a forward:
     /// `run_blocks` takes its session out of the table while it runs.
+    ///
+    /// An evicted session's KV goes back to MLX's buffer cache (up to the
+    /// cache limit), not to the OS, so the cache is cleared here: otherwise
+    /// the footprint stays up after a long conversation ends (#341).
     pub fn gc(&self) {
-        let mut s = self.lock();
-        let gone = s.gc();
+        let gone = self.lock().gc();
         if gone > 0 {
-            info!("MLX GC: {gone}");
+            if let Err(e) = mlx_rs::memory::clear_cache() {
+                warn!("MLX GC: clear_cache failed: {e}");
+            }
+            info!("MLX GC: {gone} — {}", memory_report());
         }
     }
     /// Set the idle timeout and session cap.
@@ -551,6 +584,10 @@ impl MlxTransformerShard {
         end: usize,
     ) -> InferenceResult<Self> {
         ensure_metallib()?;
+        // Process-wide, and set before the weights load so their temporaries
+        // are held to it too; a shard process holds one shard.
+        let cache_mb = mlx_cache_limit_mb();
+        mlx_rs::memory::set_cache_limit(cache_mb << 20).map_err(load_err)?;
         #[derive(serde::Deserialize)]
         struct Hf {
             num_hidden_layers: usize,
@@ -701,7 +738,11 @@ impl MlxTransformerShard {
         // Enable MLX global compilation — caches compiled graphs automatically
         mlx_rs::transforms::compile::enable_compile();
         let compiled = std::env::var("KWAAINET_MLX_COMPILE").as_deref() == Ok("1");
-        info!("MLX: Shard [{start}..{end}) ready — emb={is_f} head={is_l} compiled={compiled}");
+        info!(
+            "MLX: Shard [{start}..{end}) ready — emb={is_f} head={is_l} compiled={compiled} \
+             cache_limit={cache_mb} MB, {}",
+            memory_report()
+        );
         Ok(Self {
             embedding,
             blocks,
@@ -1463,6 +1504,56 @@ mod tests {
         assert_eq!(sess.kv[0].as_ref().unwrap().len, split as i32);
         let again = run(&mut attn, &mut sess.kv[0], split, seq);
         assert_eq!(again, chunked[split * hid..].to_vec());
+    }
+
+    /// #341: GC hands an evicted session's KV back to the OS instead of
+    /// leaving it in MLX's buffer cache. MLX's memory counters are
+    /// process-wide, so any MLX test running beside it skews them: run it
+    /// alone with `cargo test --release --features mlx -- --ignored
+    /// --test-threads=1 test_gc_returns`.
+    #[test]
+    #[ignore = "reads process-wide MLX counters; run alone with --test-threads=1"]
+    fn test_gc_returns_evicted_kv_to_the_os() {
+        use crate::kv::{KvLimits, KvTable};
+        use mlx_rs::memory;
+        let table = super::MlxSessions(std::sync::Arc::new(std::sync::Mutex::new(
+            KvTable::default(),
+        )));
+        table.set_limits(KvLimits {
+            idle_secs: 0,
+            max_sessions: 4,
+        });
+        let mut sess = super::MlxSession::new(1, KvLedger::new(1, 0, 1));
+        // One block: 1,000 positions of distinct K and V, [1, 8, _, 128] f32,
+        // in buffers of 1,024 (4 MiB each), as a prefill leaves them.
+        let k_in = Array::ones::<f32>(&[1, 8, 1000, 128]).unwrap();
+        let v_in = Array::zeros::<f32>(&[1, 8, 1000, 128]).unwrap();
+        let (k, v) = super::KvCache::append(&mut sess.kv[0], &k_in, &v_in).unwrap();
+        k.eval().unwrap();
+        v.eval().unwrap();
+        let c = sess.kv[0].as_ref().unwrap();
+        c.k.eval().unwrap();
+        c.v.eval().unwrap();
+        drop((k, v, k_in, v_in));
+        table.lock().insert(1, sess);
+        // A finished command buffer releases its arrays from a completion
+        // handler, so wait for the GPU before the baseline: after this only
+        // the session holds its KV.
+        // SAFETY: no arguments; it blocks until the default stream is idle.
+        assert_eq!(unsafe { mlx_sys::mlx_synchronize_default() }, 0);
+        memory::clear_cache().unwrap();
+        let active = memory::active_memory().unwrap();
+
+        table.gc();
+
+        assert!(table.lock().get(1).is_none(), "an idle session is evicted");
+        let freed = active.saturating_sub(memory::active_memory().unwrap());
+        assert!(freed >= 6 << 20, "its KV is freed ({freed} bytes)");
+        assert_eq!(
+            memory::cache_memory().unwrap(),
+            0,
+            "and not kept in MLX's buffer cache"
+        );
     }
 
     /// #355: one-token decode steps that cross a `KV_STEP` boundary give the
