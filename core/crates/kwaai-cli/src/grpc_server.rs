@@ -6664,7 +6664,7 @@ mod tests {
         let server_frame::Body::MediaStatus(st) = &r[0] else {
             panic!("{r:?}")
         };
-        assert_eq!(st.available, cfg!(feature = "voice"));
+        assert_eq!(st.available, cfg!(voice));
         assert!(!st.worker_running);
         assert!(matches!(r[1], server_frame::Body::Done(_)));
     }
@@ -6708,7 +6708,7 @@ mod tests {
     }
 
     /// Starts `media serve` in-process against this test's KWAAINET_HOME.
-    #[cfg(feature = "voice")]
+    #[cfg(voice)]
     async fn start_worker(media: crate::config::MediaConfig) -> tokio::task::JoinHandle<()> {
         let mgr = crate::daemon::MediaManager::new();
         let task = tokio::spawn(async move {
@@ -6724,7 +6724,7 @@ mod tests {
         task
     }
 
-    #[cfg(feature = "voice")]
+    #[cfg(voice)]
     #[tokio::test]
     async fn media_open_without_models_says_how_to_fetch_them() {
         let _serial = TEST_LOCK.lock().await;
@@ -6762,7 +6762,7 @@ mod tests {
     /// TTS speaks through Session, then STT hears it back, both via the relay
     /// and the worker. `KWAAI_MEDIA_MODELS=<root> cargo test -p kwaainet
     /// --features voice -- --ignored media_round_trip`
-    #[cfg(feature = "voice")]
+    #[cfg(voice)]
     #[tokio::test]
     #[ignore = "needs model files"]
     async fn media_round_trip_through_session() {

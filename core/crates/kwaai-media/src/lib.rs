@@ -9,9 +9,9 @@ pub mod pcm;
 pub mod text;
 pub mod vad;
 
-#[cfg(feature = "stt")]
+#[cfg(stt_engine)]
 pub mod stt;
-#[cfg(feature = "tts")]
+#[cfg(tts_engine)]
 pub mod tts;
 
 /// Sample rate the STT path consumes: 16 kHz mono s16.

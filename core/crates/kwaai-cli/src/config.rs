@@ -620,7 +620,7 @@ fn media_tts_is_default(m: &MediaTtsConfig) -> bool {
 }
 
 // Only the `media serve` worker reads most of these.
-#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+#[cfg_attr(not(voice), allow(dead_code))]
 impl MediaConfig {
     pub fn enabled(&self) -> bool {
         self.enabled.unwrap_or(true)

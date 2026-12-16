@@ -41,7 +41,7 @@ type Client = MediaWorkerClient<InterceptedService<Channel, kwaai_rpc::auth::Bea
 
 async fn connect() -> Result<Client, (ErrorCode, String)> {
     let unavailable = |why: String| {
-        let hint = if cfg!(feature = "voice") {
+        let hint = if cfg!(voice) {
             "is media.enabled off, or is the worker still starting?"
         } else {
             "this daemon was built without the 'voice' feature"
@@ -199,7 +199,7 @@ pub async fn route(id: u64, body: worker_in::Body, ops: &MediaOps) {
 pub async fn status(id: u64, req: MediaStatusRequest, out_tx: OutTx) {
     tokio::spawn(async move {
         let fallback = MediaStatus {
-            available: cfg!(feature = "voice"),
+            available: cfg!(voice),
             ..Default::default()
         };
         let ended: Result<(), (ErrorCode, String)> = async {
