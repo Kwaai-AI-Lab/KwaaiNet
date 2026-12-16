@@ -9,7 +9,8 @@ pub struct TtsConfig {
     /// Holds `config.json`, the weights and `voices/`.
     pub model_dir: PathBuf,
     pub voice: String,
-    pub language: String,
+    /// None lets Kokoro take the language from the voice name (`ff_` French).
+    pub language: Option<String>,
     pub speed: Option<f32>,
     pub use_gpu: bool,
 }
@@ -19,7 +20,7 @@ impl TtsConfig {
         Self {
             model_dir,
             voice: voice.into(),
-            language: "en".into(),
+            language: None,
             speed: None,
             use_gpu: true,
         }
@@ -53,7 +54,10 @@ impl TtsEngine {
         };
         let model = load_model(tc).map_err(|e| MediaError::Load(format!("kokoro: {e}")))?;
         let engine = Self { model, cfg };
-        engine.synthesize("Ready.", &mut |_| {})?;
+        // Only another voice may be downloaded; requests name theirs.
+        if engine.voice_available(&engine.cfg.voice) {
+            engine.synthesize("Ready.", &mut |_| {})?;
+        }
         Ok(engine)
     }
 
@@ -79,9 +83,10 @@ impl TtsEngine {
         speed: Option<f32>,
         on_chunk: &mut dyn FnMut(Vec<i16>),
     ) -> Result<()> {
-        let mut req = SynthesisRequest::new(text)
-            .with_language(self.cfg.language.as_str())
-            .with_voice(voice);
+        let mut req = SynthesisRequest::new(text).with_voice(voice);
+        if let Some(lang) = &self.cfg.language {
+            req = req.with_language(lang.as_str());
+        }
         if let Some(s) = speed.filter(|s| s.is_finite()) {
             req = req.with_speed(f64::from(s.clamp(0.5, 2.0)));
         }
