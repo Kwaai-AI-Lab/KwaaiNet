@@ -2931,7 +2931,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-compression"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "bincode",
  "candle-core",
@@ -2944,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-core"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "async-trait",
  "bincode",
@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-distributed"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2994,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-hivemind-dht"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-inference"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3044,7 +3044,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-network-tests"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3069,7 +3069,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-p2p"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3119,7 +3119,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-provenance"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "hex",
  "serde",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-rpc"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "getrandom 0.2.17",
  "prost 0.13.5",
@@ -3186,7 +3186,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-trust"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3203,7 +3203,7 @@ dependencies = [
 
 [[package]]
 name = "kwaai-wasm"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "kwaainet"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "async-stream",
