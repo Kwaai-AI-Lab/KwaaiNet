@@ -1703,8 +1703,13 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
 
     // Pin the peer path for this session — same peers handle the same blocks
     // on every token so their KV-caches stay coherent.
-    let mut pinned_path =
-        build_pinned_path_ranked(&chain, total_blocks, &failed_peers, &unreached)?;
+    let mut pinned_path = build_pinned_path_ranked(
+        &chain,
+        total_blocks,
+        &failed_peers,
+        &unreached,
+        Some(&our_peer_id),
+    )?;
 
     println!("  Pinned path:");
     for (i, entry) in pinned_path.iter().enumerate() {
@@ -1802,8 +1807,13 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
                     token_ids.len() + generated_ids.len()
                 ));
                 unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
-                pinned_path =
-                    build_pinned_path_ranked(&chain, total_blocks, &failed_peers, &unreached)?;
+                pinned_path = build_pinned_path_ranked(
+                    &chain,
+                    total_blocks,
+                    &failed_peers,
+                    &unreached,
+                    Some(&our_peer_id),
+                )?;
                 // Discard the partial hops from the attempt that failed, so the
                 // stats table reports only the path that actually produced the
                 // token — matching the pre-sink `token_hops.clear()`.
@@ -2699,7 +2709,13 @@ async fn run_streaming_inner(
         None => {
             let c = route.chain(&mut client, sink).await?;
             unreached = unreached_peers(&mut client, &c, &our_peer_id).await;
-            let path = build_pinned_path_ranked(&c, total_blocks, &failed_peers, &unreached)?;
+            let path = build_pinned_path_ranked(
+                &c,
+                total_blocks,
+                &failed_peers,
+                &unreached,
+                Some(&our_peer_id),
+            )?;
             chain = Some(c);
             let cur = PrefillCursor::new(token_ids.clone(), rand_session_id(), chunk);
             let ledger = TurnLedger::fresh(cur.session_id, &path);
@@ -2828,7 +2844,13 @@ async fn run_streaming_inner(
                 }
                 let c = chain.as_deref().unwrap_or_default();
                 unreached = unreached_peers(&mut client, c, &our_peer_id).await;
-                pinned_path = build_pinned_path_ranked(c, total_blocks, &failed_peers, &unreached)?;
+                pinned_path = build_pinned_path_ranked(
+                    c,
+                    total_blocks,
+                    &failed_peers,
+                    &unreached,
+                    Some(&our_peer_id),
+                )?;
                 path_attempt += 1;
                 emit_progress(sink, || {
                     InferenceProgress::new(run_started, ProgressPhase::ChainPinned)
@@ -4066,10 +4088,9 @@ fn unreached_in(
 
 /// Pin a deterministic, non-overlapping path covering `[0, total_blocks)`.
 ///
-/// Depth-first from block 0: at each position the entries starting exactly
-/// there are tried reached-first, then by span, backing out of a choice that
-/// leads to a gap; `failed_peers` are skipped. An unreached peer is a hint,
-/// not proof (its routed dial may yet succeed), so it stays a last resort.
+/// The cheapest path wins, compared in order: fewest unreached hops (a hint,
+/// not proof, so a last resort), fewest blocks served by anyone but us, fewest
+/// hops. `failed_peers` are skipped.
 ///
 /// Each hop starts where the previous ended: a request carries no block
 /// range, so a hop starting earlier would re-apply layers and silently
@@ -4079,72 +4100,63 @@ pub fn build_pinned_path_ranked(
     total_blocks: usize,
     failed_peers: &std::collections::HashSet<PeerId>,
     unreached: &std::collections::HashSet<PeerId>,
+    our_peer_id: Option<&PeerId>,
 ) -> Result<Vec<BlockServerEntry>> {
-    fn walk<'a>(
-        chain: &'a [BlockServerEntry],
-        pos: usize,
-        total_blocks: usize,
-        failed_peers: &std::collections::HashSet<PeerId>,
-        unreached: &std::collections::HashSet<PeerId>,
-        dead_ends: &mut std::collections::HashSet<usize>,
-        path: &mut Vec<&'a BlockServerEntry>,
-    ) -> bool {
-        if pos >= total_blocks {
-            return true;
+    let mut edges: Vec<&BlockServerEntry> = chain
+        .iter()
+        .filter(|e| e.start_block < total_blocks && e.end_block > e.start_block)
+        .filter(|e| !failed_peers.contains(&e.peer_id))
+        .collect();
+    // Positions ascend, so every hop into a position is relaxed before any
+    // hop out of it; ties keep the first, which this order makes stable.
+    edges.sort_by(|a, b| {
+        a.start_block
+            .cmp(&b.start_block)
+            .then_with(|| b.end_block.cmp(&a.end_block))
+            .then_with(|| a.peer_id.to_bytes().cmp(&b.peer_id.to_bytes()))
+    });
+
+    // (unreached hops, remote blocks, hops); tuples compare in that order.
+    type Cost = (usize, usize, usize);
+    // best[pos] = (cost to reach pos, index into `edges` of the hop that did).
+    let mut best: Vec<Option<(Cost, Option<usize>)>> = vec![None; total_blocks + 1];
+    best[0] = Some(((0, 0, 0), None));
+    for (i, e) in edges.iter().enumerate() {
+        let Some(((unr, remote, hops), _)) = best[e.start_block] else {
+            continue;
+        };
+        let end = e.end_block.min(total_blocks);
+        let ours = our_peer_id == Some(&e.peer_id);
+        let cost = (
+            unr + usize::from(unreached.contains(&e.peer_id)),
+            remote + if ours { 0 } else { end - e.start_block },
+            hops + 1,
+        );
+        if best[end].is_none_or(|(held, _)| cost < held) {
+            best[end] = Some((cost, Some(i)));
         }
-        if dead_ends.contains(&pos) {
-            return false;
-        }
-        let mut candidates: Vec<&BlockServerEntry> = chain
-            .iter()
-            .filter(|e| e.start_block == pos && e.end_block > pos)
-            .filter(|e| !failed_peers.contains(&e.peer_id))
-            .collect();
-        candidates.sort_by_key(|e| {
-            (
-                unreached.contains(&e.peer_id),
-                std::cmp::Reverse(e.end_block),
-            )
-        });
-        for entry in candidates {
-            path.push(entry);
-            if walk(
-                chain,
-                entry.end_block,
-                total_blocks,
-                failed_peers,
-                unreached,
-                dead_ends,
-                path,
-            ) {
-                return true;
-            }
-            path.pop();
-        }
-        dead_ends.insert(pos);
-        false
     }
 
-    let mut dead_ends = std::collections::HashSet::new();
-    let mut path = Vec::new();
-    if walk(
-        chain,
-        0,
-        total_blocks,
-        failed_peers,
-        unreached,
-        &mut dead_ends,
-        &mut path,
-    ) {
-        return Ok(path.into_iter().cloned().collect());
+    if best[total_blocks].is_none() {
+        // The furthest position reached with no way on is where the gap is.
+        let gap = (0..total_blocks)
+            .rev()
+            .find(|&p| best[p].is_some())
+            .unwrap_or(0);
+        anyhow::bail!(
+            "No server covers block {} — chain has a gap \
+             (or all candidates blacklisted)",
+            gap
+        );
     }
-    // The furthest position no candidate starts at is where the gap is.
-    let gap = dead_ends.into_iter().max().unwrap_or(0);
-    anyhow::bail!(
-        "No server covers block {} — chain has a gap \
-         (or all candidates blacklisted)",
-        gap
-    );
+    let mut path = Vec::new();
+    let mut pos = total_blocks;
+    while let Some((_, Some(i))) = best[pos] {
+        path.push(edges[i].clone());
+        pos = edges[i].start_block;
+    }
+    path.reverse();
+    Ok(path)
 }
 
 // ── Circuits ─────────────────────────────────────────────────────────────────
@@ -4366,7 +4378,13 @@ async fn cmd_circuit_create(args: CircuitCreateArgs) -> Result<()> {
     }
     let unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
     let failed_peers = std::collections::HashSet::new();
-    let pinned_path = build_pinned_path_ranked(&chain, total_blocks, &failed_peers, &unreached)?;
+    let pinned_path = build_pinned_path_ranked(
+        &chain,
+        total_blocks,
+        &failed_peers,
+        &unreached,
+        Some(&our_peer_id),
+    )?;
 
     // Generate circuit ID
     let seed = format!("{}{}", now_epoch(), our_peer_id.to_base58());
@@ -5612,7 +5630,7 @@ mod tests {
         // Equal spans: the connected peer wins, whatever order the chain is in.
         let chain = vec![server(unreached, 0, 32), server(reached, 0, 32)];
         assert_eq!(
-            ids(build_pinned_path_ranked(&chain, 32, &none, &skip).unwrap()),
+            ids(build_pinned_path_ranked(&chain, 32, &none, &skip, None).unwrap()),
             [reached]
         );
 
@@ -5623,14 +5641,14 @@ mod tests {
             server(reached, 16, 32),
         ];
         assert_eq!(
-            ids(build_pinned_path_ranked(&chain, 32, &none, &skip).unwrap()),
+            ids(build_pinned_path_ranked(&chain, 32, &none, &skip, None).unwrap()),
             [reached, reached]
         );
 
         // …but an unreached peer is still used where nothing else covers.
         let chain = vec![server(reached, 0, 16), server(unreached, 16, 32)];
         assert_eq!(
-            ids(build_pinned_path_ranked(&chain, 32, &none, &skip).unwrap()),
+            ids(build_pinned_path_ranked(&chain, 32, &none, &skip, None).unwrap()),
             [reached, unreached]
         );
 
@@ -5644,7 +5662,7 @@ mod tests {
         ];
         let failed_set: std::collections::HashSet<PeerId> = [failed].into_iter().collect();
         assert_eq!(
-            ids(build_pinned_path_ranked(&chain, 32, &failed_set, &skip).unwrap()),
+            ids(build_pinned_path_ranked(&chain, 32, &failed_set, &skip, None).unwrap()),
             [reached]
         );
     }
@@ -5673,14 +5691,14 @@ mod tests {
         // A reached 0–15 beside an unreached 0–31: A alone leaves a gap at 16
         // and U starting at 0 must not follow it, so the walk backs out to U.
         let chain = vec![server(a, 0, 16), server(u, 0, 32)];
-        let path = build_pinned_path_ranked(&chain, 32, &none, &skip).unwrap();
+        let path = build_pinned_path_ranked(&chain, 32, &none, &skip, None).unwrap();
         assert_contiguous(&path, 32);
         assert_eq!(ids(&path), [u]);
 
         // Give A a reached successor and the reached pair wins over the span.
         let b = PeerId::random();
         let chain = vec![server(a, 0, 16), server(u, 0, 32), server(b, 16, 32)];
-        let path = build_pinned_path_ranked(&chain, 32, &none, &skip).unwrap();
+        let path = build_pinned_path_ranked(&chain, 32, &none, &skip, None).unwrap();
         assert_contiguous(&path, 32);
         assert_eq!(ids(&path), [a, b]);
 
@@ -5688,8 +5706,82 @@ mod tests {
         // the position nothing starts at, rather than silently re-applying
         // blocks 8–15.
         let chain = vec![server(a, 0, 16), server(b, 8, 32)];
-        let err = build_pinned_path_ranked(&chain, 32, &none, &none).unwrap_err();
+        let err = build_pinned_path_ranked(&chain, 32, &none, &none, None).unwrap_err();
         assert!(err.to_string().contains("block 16"), "{err}");
+    }
+
+    #[test]
+    fn pinning_prefers_our_own_shard() {
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let u = PeerId::random();
+        let none = std::collections::HashSet::new();
+        let skip: std::collections::HashSet<PeerId> = [u].into_iter().collect();
+        let pin = |chain: &[BlockServerEntry], unreached, failed| {
+            let path = build_pinned_path_ranked(chain, 32, failed, unreached, Some(&us)).unwrap();
+            assert_contiguous(&path, 32);
+            path.iter()
+                .map(|e| (e.peer_id, e.start_block))
+                .collect::<Vec<_>>()
+        };
+
+        // Same span: ours wins whatever order the chain is in.
+        let chain = vec![server(r, 0, 32), server(us, 0, 32)];
+        assert_eq!(pin(&chain, &none, &none), [(us, 0)]);
+        let chain = vec![server(us, 0, 32), server(r, 0, 32)];
+        assert_eq!(pin(&chain, &none, &none), [(us, 0)]);
+
+        // A shorter local hop beats one longer remote hop.
+        let chain = vec![server(r, 0, 32), server(us, 0, 16), server(r, 16, 32)];
+        assert_eq!(pin(&chain, &none, &none), [(us, 0), (r, 16)]);
+
+        // A local range mid-model is reached even off the longest-span walk.
+        let chain = vec![
+            server(r, 0, 8),
+            server(r, 0, 16),
+            server(us, 8, 24),
+            server(r, 16, 32),
+            server(r, 24, 32),
+        ];
+        assert_eq!(pin(&chain, &none, &none), [(r, 0), (us, 8), (r, 24)]);
+
+        // Reachability still comes first: no local hop is worth an unreached one.
+        let chain = vec![server(us, 0, 16), server(u, 16, 32), server(r, 0, 32)];
+        assert_eq!(pin(&chain, &skip, &none), [(r, 0)]);
+
+        // A failed local shard is excluded like any other peer.
+        let chain = vec![server(us, 0, 32), server(r, 0, 32)];
+        let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
+        assert_eq!(pin(&chain, &none, &failed), [(r, 0)]);
+    }
+
+    #[test]
+    fn pinning_is_independent_of_chain_order() {
+        let peers: Vec<PeerId> = (0..4).map(|_| PeerId::random()).collect();
+        let mut chain = vec![
+            server(peers[0], 0, 16),
+            server(peers[1], 0, 16),
+            server(peers[2], 16, 32),
+            server(peers[3], 16, 32),
+            server(peers[1], 0, 32),
+            server(peers[0], 0, 32),
+        ];
+        let none = std::collections::HashSet::new();
+        let ids = |c: &[BlockServerEntry]| {
+            build_pinned_path_ranked(c, 32, &none, &none, None)
+                .unwrap()
+                .iter()
+                .map(|e| e.peer_id)
+                .collect::<Vec<_>>()
+        };
+        let first = ids(&chain);
+        assert_eq!(first.len(), 1, "fewest hops: {first:?}");
+        for _ in 0..chain.len() {
+            chain.rotate_left(1);
+            assert_eq!(ids(&chain), first);
+        }
+        chain.reverse();
+        assert_eq!(ids(&chain), first);
     }
 
     #[test]

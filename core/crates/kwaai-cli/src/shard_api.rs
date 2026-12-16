@@ -252,6 +252,7 @@ async fn run_inference(
         state.total_blocks,
         &failed_peers,
         &unreached,
+        Some(&state.our_peer_id),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -320,6 +321,7 @@ async fn run_inference(
                     state.total_blocks,
                     &failed_peers,
                     &unreached,
+                    Some(&state.our_peer_id),
                 ) {
                     Ok(new_path) => {
                         pinned_path = new_path;
@@ -718,8 +720,14 @@ fn detect_gguf_path(
         .cloned()
         .collect();
     let none = std::collections::HashSet::new();
-    let covers_all =
-        crate::shard_cmd::build_pinned_path_ranked(&ours, total_blocks, &none, &none).is_ok();
+    let covers_all = crate::shard_cmd::build_pinned_path_ranked(
+        &ours,
+        total_blocks,
+        &none,
+        &none,
+        Some(our_peer_id),
+    )
+    .is_ok();
 
     if !covers_all {
         return None;
