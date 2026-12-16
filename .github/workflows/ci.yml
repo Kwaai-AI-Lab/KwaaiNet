@@ -7,8 +7,8 @@ name: CI
 #   - protoc installed via apt instead of downloaded at runtime by build.rs
 #   - one cargo cache per job (cargo-<job>-<os>-<rustc>-…), saved from main
 #     only; see the note above Clippy's cache step
-#   - clippy uses default features only (was --all-features; CUDA/Metal are
-#     only needed for the release build, not the lint gate)
+#   - clippy uses default features plus `voice` (was --all-features; CUDA/Metal
+#     are only needed for the release build, not the lint gate)
 #   - test matrix: ubuntu only on PRs; ubuntu + macOS + Windows on pushes to
 #     main, with a Windows `cargo check` gate on every PR (see job 3b)
 #   - wasm-pack binary cached so `cargo install wasm-pack` only runs once
@@ -26,6 +26,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Every build includes `voice` (whisper.cpp via cmake). Portable CPU code,
+  # as in releases: ggml's native detection ties objects to the runner's CPU.
+  GGML_NATIVE: "OFF"
 
 jobs:
   # ── 1. Formatting (instant fail-fast, no cargo cache needed) ───────────────
@@ -120,10 +123,12 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=true"
             echo "SCCACHE_GHA_RW_MODE=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}"
             echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
           } >> "$GITHUB_ENV"
 
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler libclang-dev
 
       # Each job's cargo cache is keyed cargo-<job>-<os>-<rustc>-<hash>, job
       # first, so no restore prefix reaches another job's, and with the rustc
@@ -152,7 +157,7 @@ jobs:
 
       - name: Clippy
         working-directory: core
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features kwaainet/voice -- -D warnings
 
       - name: Save cargo + target (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -199,11 +204,13 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=true"
             echo "SCCACHE_GHA_RW_MODE=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}"
             echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
           } >> "$GITHUB_ENV"
 
       - name: Install protoc (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler libclang-dev
 
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
@@ -241,7 +248,7 @@ jobs:
 
       - name: Run tests
         working-directory: core
-        run: cargo test --all
+        run: cargo test --all --features kwaainet/voice
 
       - name: Save cargo registry (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -364,7 +371,7 @@ jobs:
       # otherwise be built nowhere at all.
       - name: Check
         working-directory: core
-        run: cargo check --workspace --all-targets
+        run: cargo check --workspace --all-targets --features kwaainet/voice
 
       - name: Save cargo + target (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -404,6 +411,8 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=true"
             echo "SCCACHE_GHA_RW_MODE=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}"
             echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
           } >> "$GITHUB_ENV"
 
       - name: Cache wasm-pack binary
@@ -479,11 +488,13 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=true"
             echo "SCCACHE_GHA_RW_MODE=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}"
             echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
           } >> "$GITHUB_ENV"
 
       - name: Install protoc (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler libclang-dev
 
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
@@ -504,7 +515,7 @@ jobs:
 
       - name: Build
         working-directory: core
-        run: cargo build --release -p kwaainet
+        run: cargo build --release -p kwaainet --features voice
 
       - name: Save cargo + target (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'

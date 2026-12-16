@@ -495,7 +495,7 @@ impl MediaManager {
         }
     }
 
-    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    #[cfg_attr(not(voice), allow(dead_code))]
     pub fn write_pid(&self, pid: u32) {
         let _ = std::fs::write(&self.pid_file, pid.to_string());
     }
