@@ -76,6 +76,12 @@ impl SttEngine {
         cp.use_gpu(cfg.use_gpu);
         let ctx = WhisperContext::new_with_params(&path_str(&cfg.model_path)?, cp)
             .map_err(|e| MediaError::Load(format!("whisper: {e}")))?;
+        let mut cfg = cfg;
+        // Left to auto-detect, an English-only model guesses a language from
+        // noisy mic audio (seen: "zh" at p = 0.01) and decodes garbage.
+        if cfg.language.is_none() && !ctx.is_multilingual() {
+            cfg.language = Some("en".into());
+        }
         Ok(Self { ctx, cfg })
     }
 
