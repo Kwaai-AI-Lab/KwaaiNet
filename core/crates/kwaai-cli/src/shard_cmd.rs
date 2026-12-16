@@ -1000,8 +1000,10 @@ impl Turn {
 /// Parse `(role, content)` pairs into a conversation [`format_chat`] can
 /// render: an optional system turn, then user and assistant turns
 /// alternating from user to user — the strictest template's rule (Mistral).
+/// With `continue_final` it must end on the assistant reply to continue.
 pub fn parse_conversation<'a>(
     turns: impl IntoIterator<Item = (&'a str, &'a str)>,
+    continue_final: bool,
 ) -> Result<Vec<Turn>, String> {
     let turns = turns
         .into_iter()
@@ -1031,15 +1033,24 @@ pub fn parse_conversation<'a>(
             ));
         }
     }
+    let last = if continue_final {
+        Role::Assistant
+    } else {
+        Role::User
+    };
     match turns.last() {
         None => Err("the conversation has no turns".into()),
-        Some(t) if t.role != Role::User => Err("the last turn must be the user's".into()),
+        Some(t) if t.role != last => Err(format!("the last turn must be the {}'s", last.as_str())),
+        Some(t) if continue_final && t.content.trim().is_empty() => {
+            Err("there is no assistant reply to continue".into())
+        }
         Some(_) => Ok(turns),
     }
 }
 
 /// Render a conversation in the model's chat template, detected from the
 /// special tokens its tokenizer defines, ending where the assistant answers.
+/// A trailing assistant turn is left open, so generation continues it.
 ///
 /// `has_token` reports whether the tokenizer has a given special token. The
 /// BOS token is not added here; callers prepend it after encoding.
@@ -1053,11 +1064,15 @@ pub fn parse_conversation<'a>(
 ///   already starts with `[INST]` is sent unchanged, so callers that wrap it
 ///   by hand are not wrapped twice.
 /// - Anything else: the contents, separated by blank lines — best effort, as
-///   a base model has no turns to mark.
+///   a base model has no turns to mark. An open reply follows with no separator.
 pub(crate) fn format_chat(has_token: impl Fn(&str) -> bool, turns: &[Turn]) -> String {
+    let (closed, open) = match turns.split_last() {
+        Some((t, rest)) if t.role == Role::Assistant => (rest, t.content.as_str()),
+        _ => (turns, ""),
+    };
     let mut s = String::new();
     if has_token("<|start_header_id|>") {
-        for t in turns {
+        for t in closed {
             let role = t.role.as_str();
             s += &format!(
                 "<|start_header_id|>{role}<|end_header_id|>\n\n{}<|eot_id|>",
@@ -1065,11 +1080,13 @@ pub(crate) fn format_chat(has_token: impl Fn(&str) -> bool, turns: &[Turn]) -> S
             );
         }
         s += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        s += open;
     } else if has_token("<|im_start|>") {
-        for t in turns {
+        for t in closed {
             s += &format!("<|im_start|>{}\n{}<|im_end|>\n", t.role.as_str(), t.content);
         }
         s += "<|im_start|>assistant\n";
+        s += open;
     } else if has_token("[INST]") && has_token("[/INST]") {
         if let [t] = turns {
             if t.role == Role::User && t.content.trim_start().starts_with("[INST]") {
@@ -1091,12 +1108,13 @@ pub(crate) fn format_chat(has_token: impl Fn(&str) -> bool, turns: &[Turn]) -> S
                     }
                     _ => s += &format!("[INST]{}[/INST]", t.content),
                 },
+                Role::Assistant if i + 1 == turns.len() => s += &t.content,
                 Role::Assistant => s += &format!("{}</s>", t.content),
             }
         }
     } else {
-        let contents: Vec<&str> = turns.iter().map(|t| t.content.as_str()).collect();
-        s = contents.join("\n\n");
+        let contents: Vec<&str> = closed.iter().map(|t| t.content.as_str()).collect();
+        s = contents.join("\n\n") + open;
     }
     s
 }
@@ -2060,8 +2078,8 @@ fn encode_prompt(
 
 /// Options for [`run_streaming`].
 pub struct ShardRunOptions {
-    /// Conversation to render and answer, ending on a user turn — see
-    /// [`parse_conversation`].
+    /// Conversation to render and answer, ending on a user turn — or on the
+    /// assistant reply to continue — see [`parse_conversation`].
     pub turns: Vec<Turn>,
     /// HF model id override. `None` means use `config.model`.
     pub model: Option<String>,
@@ -2095,10 +2113,28 @@ pub enum ShardRunEvent {
     /// What the turn did with the conversation cache; only with a
     /// `conversation_id`, once at the decision and once before `Done`.
     Cache(CacheReport),
-    /// Generation finished cleanly (EOS hit or `max_tokens` reached).
-    Done,
+    /// Generation finished cleanly; says whether EOS or `max_tokens` ended it.
+    Done(FinishReason),
     /// Unrecoverable error mid-generation. No further events follow.
     Error(anyhow::Error),
+}
+
+/// Why a generation ended, in OpenAI's `finish_reason` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    /// The model emitted its end token.
+    Stop,
+    /// `max_tokens` cut the reply off; the client may continue it.
+    Length,
+}
+
+impl FinishReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FinishReason::Stop => "stop",
+            FinishReason::Length => "length",
+        }
+    }
 }
 
 // ── Progress telemetry ────────────────────────────────────────────────────────
@@ -2528,8 +2564,8 @@ pub fn run_streaming(opts: ShardRunOptions) -> impl futures::Stream<Item = Shard
     tokio::spawn(async move {
         let result = run_streaming_inner(opts, tx.clone()).await;
         match result {
-            Ok(()) => {
-                let _ = tx.send(ShardRunEvent::Done).await;
+            Ok(reason) => {
+                let _ = tx.send(ShardRunEvent::Done(reason)).await;
             }
             Err(e) => {
                 let _ = tx.send(ShardRunEvent::Error(e)).await;
@@ -2552,7 +2588,7 @@ pub fn run_streaming(opts: ShardRunOptions) -> impl futures::Stream<Item = Shard
 async fn run_streaming_inner(
     opts: ShardRunOptions,
     tx: tokio::sync::mpsc::Sender<ShardRunEvent>,
-) -> Result<()> {
+) -> Result<FinishReason> {
     let cfg = KwaaiNetConfig::load_or_create()?;
     let model_ref = opts.model.as_deref().unwrap_or(&cfg.model).to_string();
     let dht_prefix = if opts.model.is_some() && opts.model.as_deref() != Some(&cfg.model) {
@@ -2693,12 +2729,12 @@ async fn run_streaming_inner(
     // Whether a step has landed on the current session this turn.
     let mut confirmed = false;
 
-    loop {
+    let finish = loop {
         // A cancelled run stores what it confirmed now, not at its next token,
         // so a regenerate sent straight after finds it.
         if tx.is_closed() {
             let _ = turn.finish(ledger);
-            return Ok(());
+            return Ok(FinishReason::Stop);
         }
         // While prefilling, a step is one chunk of the prompt (#301); a token
         // is sampled only once the whole prompt is in every hop's KV.
@@ -2821,7 +2857,7 @@ async fn run_streaming_inner(
             // If the consumer has dropped, stop generating — they're gone.
             if tx.send(ShardRunEvent::Token(piece)).await.is_err() {
                 let _ = turn.finish(ledger);
-                return Ok(());
+                return Ok(FinishReason::Stop);
             }
         }
 
@@ -2834,10 +2870,10 @@ async fn run_streaming_inner(
         generated_ids.push(next_id);
 
         if next_id == eos_id || generated_ids.len() >= max_tokens {
-            let stop_reason = if next_id == eos_id {
-                "eos"
+            let (finish, stop_reason) = if next_id == eos_id {
+                (FinishReason::Stop, "eos")
             } else {
-                "max_tokens"
+                (FinishReason::Length, "max_tokens")
             };
             // Emitted here because only this scope knows why generation
             // stopped; FIFO on the shared channel keeps it ahead of Done.
@@ -2850,16 +2886,16 @@ async fn run_streaming_inner(
                 ev.dropped_events = Some(s.dropped());
                 s.send_awaited(ev).await;
             }
-            break;
+            break finish;
         }
         cur.push(next_id);
         token_started = std::time::Instant::now();
-    }
+    };
 
     if let Some(r) = turn.finish(ledger) {
         let _ = tx.send(ShardRunEvent::Cache(r)).await;
     }
-    Ok(())
+    Ok(finish)
 }
 
 /// Where a run's chain comes from when it has to look: a saved circuit or
@@ -5224,7 +5260,7 @@ mod tests {
     }
 
     fn convo(turns: &[(&'static str, &'static str)]) -> Vec<Turn> {
-        parse_conversation(turns.iter().copied()).expect("valid conversation")
+        parse_conversation(turns.iter().copied(), false).expect("valid conversation")
     }
 
     const MULTI: &[(&str, &str)] = &[
@@ -5274,6 +5310,27 @@ mod tests {
         );
     }
 
+    /// Continuing renders exactly the original prompt plus the partial reply,
+    /// so the model resumes mid-answer from the text it was given.
+    #[test]
+    fn format_chat_leaves_a_continued_reply_open() {
+        let mut cont = MULTI.to_vec();
+        cont.push(("assistant", "Good"));
+        let cont = parse_conversation(cont.iter().copied(), true).expect("valid continuation");
+        for v in [
+            vocab(&["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"]),
+            vocab(&["<|im_start|>", "<|im_end|>"]),
+            vocab(&["[INST]", "[/INST]"]),
+            vocab(&["[INST]", "[/INST]", "[SYSTEM_PROMPT]"]),
+            vocab(&["<s>"]),
+        ] {
+            assert_eq!(
+                format_chat(&v, &cont),
+                format_chat(&v, &convo(MULTI)) + "Good"
+            );
+        }
+    }
+
     #[test]
     fn format_chat_joins_turns_for_base_models() {
         assert_eq!(
@@ -5284,8 +5341,9 @@ mod tests {
 
     #[test]
     fn parse_conversation_rejects_what_no_template_can_render() {
-        let err =
-            |t: &[(&'static str, &'static str)]| parse_conversation(t.iter().copied()).unwrap_err();
+        let err = |t: &[(&'static str, &'static str)]| {
+            parse_conversation(t.iter().copied(), false).unwrap_err()
+        };
         assert!(err(&[]).contains("no turns"));
         assert!(err(&[("tool", "x")]).contains("unknown role"));
         assert!(err(&[("user", "a"), ("system", "b"), ("user", "c")]).contains("only come first"));
@@ -5294,6 +5352,19 @@ mod tests {
         assert!(err(&[("assistant", "a"), ("user", "b")]).contains("alternate"));
         assert!(err(&[("system", "s"), ("assistant", "a"), ("user", "b")]).contains("alternate"));
         assert!(err(&[("system", "s")]).contains("last turn"));
+    }
+
+    #[test]
+    fn parse_conversation_continues_only_an_assistant_reply() {
+        let cont = |t: &[(&'static str, &'static str)]| parse_conversation(t.iter().copied(), true);
+        assert!(cont(&[("user", "a"), ("assistant", "b")]).is_ok());
+        assert!(cont(&[("user", "a")]).unwrap_err().contains("last turn"));
+        assert!(cont(&[("user", "a"), ("assistant", " \n")])
+            .unwrap_err()
+            .contains("no assistant reply"));
+        assert!(cont(&[("assistant", "b")])
+            .unwrap_err()
+            .contains("alternate"));
     }
 
     #[test]
