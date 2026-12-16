@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -486,6 +486,30 @@ pub struct InferenceMuxClient {
     /// `send()` reuses it until it needs a keepalive-equivalent refresh;
     /// see `ensure_lease()`.
     lease: RwLock<Option<Arc<LeaseHolder>>>,
+    /// `send()` calls between their start and their reply. A retiring client
+    /// closes its stream only once this reaches zero, so nothing is cut.
+    in_flight: AtomicUsize,
+    /// Set by [`Self::retire`]: take no new requests, close once drained.
+    retiring: AtomicBool,
+    /// When the stream was opened, for [`MuxStreamPolicy::rotate_after`].
+    opened_at: tokio::time::Instant,
+    /// When a request last started or finished, for
+    /// [`MuxStreamPolicy::idle_close`].
+    last_active: std::sync::Mutex<tokio::time::Instant>,
+    /// The reader and writer tasks. Aborting both drops both halves of the
+    /// stream, which closes the socket and with it the node's raw stream —
+    /// releasing the connection it was holding.
+    io_tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Counts one `send()` in [`InferenceMuxClient::in_flight`] for its lifetime.
+struct InFlightGuard<'a>(&'a InferenceMuxClient);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl InferenceMuxClient {
@@ -493,21 +517,68 @@ impl InferenceMuxClient {
         self.dead.load(Ordering::Acquire)
     }
 
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_active.lock() {
+            *t = tokio::time::Instant::now();
+        }
+    }
+
+    /// How long the client has had no request in flight; zero while it has one.
+    fn idle_for(&self) -> Duration {
+        if self.in_flight.load(Ordering::SeqCst) > 0 {
+            return Duration::ZERO;
+        }
+        self.last_active
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO)
+    }
+
+    /// Stop taking requests, and close the stream once the ones already on it
+    /// have their replies.
+    ///
+    /// The node holds a connection while a raw stream on it is alive, because
+    /// it sees bytes, not requests, and cannot tell an idle stream from one
+    /// waiting on a slow reply. So the stream's owner is the one that lets go:
+    /// closing a stream that rode a relay lets the node release the circuit.
+    fn retire(self: &Arc<Self>) {
+        self.retiring.store(true, Ordering::SeqCst);
+        let me = self.clone();
+        tokio::spawn(async move {
+            // `send()` gives up after 120 s, so this is bounded; the margin
+            // covers a reply racing the timeout.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(130);
+            while me.in_flight.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            me.close();
+        });
+    }
+
+    /// Close the stream now.
+    fn close(&self) {
+        self.dead.store(true, Ordering::Release);
+        if let Ok(mut tasks) = self.io_tasks.lock() {
+            for t in tasks.drain(..) {
+                t.abort();
+            }
+        }
+    }
+
     /// Open a stream to `peer_id` and start background I/O tasks. `breaker`
     /// is the SAME per-session `CircuitBreaker` `resolve_inference_urls()`
     /// already shares across every proxy for this peer — lease negotiation
     /// outcomes feed it via the taxonomy in `capacity_lease.rs`'s doc
     /// comment (only a transport-level failure trips it; a healthy
-    /// `Denied*` answer does not).
-    pub async fn connect(peer_id: PeerId, breaker: Arc<CircuitBreaker>) -> Result<Arc<Self>> {
-        let sock =
-            std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-        #[cfg(unix)]
-        let addr = format!("/unix/{sock}");
-        #[cfg(not(unix))]
-        let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
-
-        let p2p = P2PClient::connect(&addr)
+    /// `Denied*` answer does not). `addr` is the node's control socket
+    /// (see `default_control_socket`).
+    async fn connect_at(
+        addr: &str,
+        peer_id: PeerId,
+        breaker: Arc<CircuitBreaker>,
+    ) -> Result<Arc<Self>> {
+        let p2p = P2PClient::connect(addr)
             .await
             .context("connect to p2pd for inference-mux stream")?;
 
@@ -544,7 +615,7 @@ impl InferenceMuxClient {
         let pending_w = pending.clone();
         let pending_lease_w = pending_lease.clone();
         let dead_w = dead.clone();
-        tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
             let mut writer = writer;
             while let Some(payload) = rx.recv().await {
                 if let Err(e) = write_frame(&mut writer, &payload).await {
@@ -563,7 +634,7 @@ impl InferenceMuxClient {
         let pending_rx = pending.clone();
         let pending_lease_rx = pending_lease.clone();
         let dead_r = dead.clone();
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             loop {
                 let frame = match read_frame(&mut reader).await {
                     Ok(f) => f,
@@ -615,6 +686,11 @@ impl InferenceMuxClient {
             tx,
             dead,
             lease: RwLock::new(None),
+            in_flight: AtomicUsize::new(0),
+            retiring: AtomicBool::new(false),
+            opened_at: tokio::time::Instant::now(),
+            last_active: std::sync::Mutex::new(tokio::time::Instant::now()),
+            io_tasks: std::sync::Mutex::new(vec![writer_task, reader_task]),
         }))
     }
 
@@ -707,6 +783,15 @@ impl InferenceMuxClient {
     /// Send one inference request and await the response.
     /// Multiple concurrent callers share the same underlying stream.
     pub async fn send(&self, method: &str, path: &str, body: Vec<u8>) -> Result<MuxResponse> {
+        // Count this call before checking `retiring`, and `retire` sets
+        // `retiring` before reading the count: one of the two sees the other,
+        // so a retiring stream is never closed under a request it accepted.
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let _in_flight = InFlightGuard(self);
+        self.touch();
+        if self.retiring.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("inference-mux client: stream retired"));
+        }
         if self.dead.load(Ordering::Acquire) {
             return Err(anyhow::anyhow!("inference-mux client: stream disconnected"));
         }
@@ -754,19 +839,86 @@ impl InferenceMuxClient {
 // None = not yet connected; lazily opened on first request.
 type SharedMuxClient = Arc<RwLock<Option<Arc<InferenceMuxClient>>>>;
 
+/// The node's control socket: `$KWAAINET_SOCKET`, else the default name.
+fn default_control_socket() -> String {
+    let sock = std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
+    #[cfg(unix)]
+    let addr = format!("/unix/{sock}");
+    #[cfg(not(unix))]
+    let addr = {
+        let _ = sock;
+        "/ip4/127.0.0.1/tcp/5005".to_string()
+    };
+    addr
+}
+
+/// When the local proxy replaces or closes its stream to the remote node.
+///
+/// The stream is the proxy's to manage because only the proxy knows when it is
+/// between requests (see [`InferenceMuxClient::retire`]). Both moves wait for
+/// the requests on the old stream to finish, so neither cuts or repeats work.
+#[derive(Debug, Clone, Copy)]
+struct MuxStreamPolicy {
+    /// Open a fresh stream once the current one is this old, and drain the old
+    /// one. A new stream goes on the peer's preferred connection — the direct
+    /// one once a punch has made it — so a stream that started on a relay
+    /// leaves it within this long of the punch, and the relay is released.
+    /// The node's `StreamInfo` does not say which connection a stream is on,
+    /// so the proxy rotates on age alone; opening a stream on an existing
+    /// connection is cheap.
+    rotate_after: Duration,
+    /// Close the stream after this long with no request in flight. The next
+    /// request reopens it. This frees a relayed connection the stream would
+    /// otherwise hold, so the node's short hold on quiet circuits applies.
+    idle_close: Duration,
+    /// How often to check the two above.
+    check_every: Duration,
+}
+
+impl Default for MuxStreamPolicy {
+    fn default() -> Self {
+        Self {
+            rotate_after: Duration::from_secs(60),
+            idle_close: Duration::from_secs(45),
+            check_every: Duration::from_secs(5),
+        }
+    }
+}
+
 /// Start a local HTTP proxy that routes all requests through a shared
 /// `InferenceMuxClient` to the remote GPU node.
 ///
 /// The stream to the remote peer is opened lazily on the first request,
 /// avoiding an idle connection that the relay would drop before inference starts.
-/// The proxy reconnects automatically whenever the stream dies.
+/// The proxy reconnects automatically whenever the stream dies, replaces the
+/// stream once a minute and closes it after 45 s idle, so a stream that opened
+/// over a relay does not keep the relayed connection open (see
+/// `MuxStreamPolicy`).
 ///
 /// Returns `(local_port, join_handle)`. Drop the handle to stop the proxy.
 pub async fn start_local_mux_proxy(
     peer_id: PeerId,
     breaker: Arc<CircuitBreaker>,
 ) -> Result<(u16, JoinHandle<()>)> {
+    start_local_mux_proxy_with(
+        default_control_socket(),
+        peer_id,
+        breaker,
+        MuxStreamPolicy::default(),
+    )
+    .await
+}
+
+/// [`start_local_mux_proxy`] through the control socket at `socket`, with
+/// `policy` for the stream's lifetime.
+async fn start_local_mux_proxy_with(
+    socket: String,
+    peer_id: PeerId,
+    breaker: Arc<CircuitBreaker>,
+    policy: MuxStreamPolicy,
+) -> Result<(u16, JoinHandle<()>)> {
     let shared: SharedMuxClient = Arc::new(RwLock::new(None));
+    let socket: Arc<str> = socket.into();
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -777,6 +929,15 @@ pub async fn start_local_mux_proxy(
         "inference-mux: local proxy on 127.0.0.1:{port} → mux://{peer_id} (lazy connect)",
         peer_id = peer_id.to_base58()
     );
+
+    // Holds the shared slot weakly, so it ends with the proxy.
+    tokio::spawn(maintain_mux_stream(
+        Arc::downgrade(&shared),
+        socket.clone(),
+        peer_id,
+        breaker.clone(),
+        policy,
+    ));
 
     let handle = tokio::spawn(async move {
         loop {
@@ -790,7 +951,11 @@ pub async fn start_local_mux_proxy(
             let shared = shared.clone();
             let breaker = breaker.clone();
             tokio::spawn(handle_mux_proxy_connection(
-                stream, shared, peer_id, breaker,
+                stream,
+                shared,
+                socket.clone(),
+                peer_id,
+                breaker,
             ));
         }
     });
@@ -798,10 +963,75 @@ pub async fn start_local_mux_proxy(
     Ok((port, handle))
 }
 
+/// Apply `policy` to the proxy's stream until the proxy is gone.
+async fn maintain_mux_stream(
+    shared: Weak<RwLock<Option<Arc<InferenceMuxClient>>>>,
+    socket: Arc<str>,
+    peer_id: PeerId,
+    breaker: Arc<CircuitBreaker>,
+    policy: MuxStreamPolicy,
+) {
+    loop {
+        tokio::time::sleep(policy.check_every).await;
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let Some(current) = shared.read().await.clone() else {
+            continue;
+        };
+        if current.is_dead() {
+            continue;
+        }
+
+        if current.idle_for() >= policy.idle_close {
+            let mut g = shared.write().await;
+            if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &current)) {
+                *g = None;
+            }
+            drop(g);
+            debug!(
+                "inference-mux: closing the stream to {} after {:?} idle",
+                peer_id.to_base58(),
+                policy.idle_close
+            );
+            current.retire();
+            continue;
+        }
+
+        if current.opened_at.elapsed() >= policy.rotate_after {
+            // Open the replacement first, so a failure leaves the working
+            // stream in place.
+            let fresh =
+                match InferenceMuxClient::connect_at(&socket, peer_id, breaker.clone()).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        debug!("inference-mux: stream rotation skipped, open failed: {e:#}");
+                        continue;
+                    }
+                };
+            let mut g = shared.write().await;
+            if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &current)) {
+                *g = Some(fresh);
+                drop(g);
+                debug!(
+                    "inference-mux: rotated the stream to {}; draining the old one",
+                    peer_id.to_base58()
+                );
+                current.retire();
+            } else {
+                // A request reconnected meanwhile; keep its stream.
+                drop(g);
+                fresh.close();
+            }
+        }
+    }
+}
+
 /// Return the current live client, connecting or reconnecting as needed.
 /// Double-checked locking: fast read-lock path, slow write-lock path only when needed.
 async fn ensure_mux_client(
     shared: &SharedMuxClient,
+    socket: &str,
     peer_id: PeerId,
     breaker: Arc<CircuitBreaker>,
 ) -> Result<Arc<InferenceMuxClient>> {
@@ -820,7 +1050,7 @@ async fn ensure_mux_client(
         }
     }
     info!("inference-mux: (re)connecting to {}", peer_id.to_base58());
-    let new_client = InferenceMuxClient::connect(peer_id, breaker).await?;
+    let new_client = InferenceMuxClient::connect_at(socket, peer_id, breaker).await?;
     *g = Some(new_client.clone());
     Ok(new_client)
 }
@@ -830,6 +1060,7 @@ async fn ensure_mux_client(
 async fn handle_mux_proxy_connection(
     mut stream: TcpStream,
     shared: SharedMuxClient,
+    socket: Arc<str>,
     peer_id: PeerId,
     breaker: Arc<CircuitBreaker>,
 ) {
@@ -896,7 +1127,7 @@ async fn handle_mux_proxy_connection(
 
     let resp = 'send: {
         for attempt in 0u32..2 {
-            let client = match ensure_mux_client(&shared, peer_id, breaker.clone()).await {
+            let client = match ensure_mux_client(&shared, &socket, peer_id, breaker.clone()).await {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("inference-mux: connect failed (attempt {attempt}): {e:#}");
@@ -1076,5 +1307,274 @@ mod f012_mux_tests {
             }
         }
         serve.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The proxy's stream policy against real nodes: a relay, a serving node
+    //! reachable only through it, and a calling node whose control socket the
+    //! proxy uses — the path a `mux://` worker takes.
+
+    use super::*;
+    use kwaai_p2p::{is_circuit, NetworkConfig, NetworkHandle, NetworkService, PeerInfo};
+    use kwaai_p2p_daemon::ControlServer;
+    use libp2p::{identity::Keypair, multiaddr::Protocol, Multiaddr};
+
+    const SETTLE: Duration = Duration::from_secs(30);
+
+    async fn eventually<T, F, Fut>(what: &str, mut f: F) -> T
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        loop {
+            if let Some(v) = f().await {
+                return v;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out after {SETTLE:?} waiting for: {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn spawn(config: NetworkConfig) -> (NetworkHandle, JoinHandle<()>, PeerId) {
+        let keypair = Keypair::generate_ed25519();
+        let peer_id = keypair.public().to_peer_id();
+        let (handle, task) = NetworkService::spawn(config, keypair).expect("node starts");
+        (handle, task, peer_id)
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("ephemeral port")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    }
+
+    /// No TCP listener, so no punch dial can reach the node.
+    fn unpunchable() -> NetworkConfig {
+        NetworkConfig {
+            listen_addrs: vec!["/ip4/127.0.0.1/udp/0/quic-v1".to_string()],
+            enable_quic: false,
+            idle_connection_timeout: Duration::from_secs(60),
+            active_peer_keep_alive: Duration::from_secs(60),
+            relayed_peer_keep_alive: Duration::from_secs(2),
+            ..NetworkConfig::for_tests()
+        }
+    }
+
+    struct Rig {
+        _relay: NetworkHandle,
+        _tasks: Vec<JoinHandle<()>>,
+        _tmp: tempfile::TempDir,
+        server: NetworkHandle,
+        server_id: PeerId,
+        caller: NetworkHandle,
+        proxy_port: u16,
+    }
+
+    async fn rig(peer_config: fn() -> NetworkConfig, policy: MuxStreamPolicy) -> Rig {
+        let listen = format!("/ip4/127.0.0.1/tcp/{}", free_port());
+        let (relay, relay_task, relay_id) = spawn(NetworkConfig {
+            listen_addrs: vec![listen.clone()],
+            relay_server: true,
+            external_addr: Some(listen.clone()),
+            ..NetworkConfig::for_tests()
+        });
+        let relay_addr: Multiaddr = listen
+            .parse::<Multiaddr>()
+            .unwrap()
+            .with(Protocol::P2p(relay_id));
+
+        let (server, server_task, server_id) = spawn(NetworkConfig {
+            force_private: true,
+            trusted_relays: vec![relay_addr.to_string()],
+            ..peer_config()
+        });
+        start_native_inference_mux_server(&server, LeaseTable::new("m".into(), 4))
+            .await
+            .expect("mux server");
+        let circuit = eventually("a circuit address", || async {
+            server
+                .listen_addrs()
+                .await
+                .ok()?
+                .into_iter()
+                .find(is_circuit)
+        })
+        .await;
+
+        let (caller, caller_task, _) = spawn(peer_config());
+        caller
+            .connect_peer(&relay_addr.to_string())
+            .await
+            .expect("caller → relay");
+        // The caller knows only the circuit, so the stream's connection is
+        // the relayed one.
+        caller
+            .add_kad_address(server_id, circuit)
+            .await
+            .expect("seed the circuit");
+
+        let tmp = tempfile::TempDir::new().expect("tmpdir");
+        #[cfg(unix)]
+        let bind = format!("/unix/{}", tmp.path().join("kwaai.sock").display());
+        #[cfg(not(unix))]
+        let bind = "/ip4/127.0.0.1/tcp/0".to_string();
+        let control = ControlServer::bind(&bind, caller.clone())
+            .await
+            .expect("control socket");
+        let socket = control.local_addr().expect("control addr");
+        let control_task = tokio::spawn(control.run());
+
+        let (proxy_port, proxy_task) =
+            start_local_mux_proxy_with(socket, server_id, CircuitBreaker::new(), policy)
+                .await
+                .expect("proxy");
+        Rig {
+            _relay: relay,
+            _tasks: vec![
+                relay_task,
+                server_task,
+                caller_task,
+                control_task,
+                proxy_task,
+            ],
+            _tmp: tmp,
+            server,
+            server_id,
+            caller,
+            proxy_port,
+        }
+    }
+
+    /// One request through the proxy. The serving node forwards it to a local
+    /// Ollama that may not be there; any HTTP reply other than the proxy's own
+    /// 502 shows the request crossed the mux stream and came back.
+    async fn request(port: u16) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to proxy");
+        s.write_all(b"GET /api/version HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut out = Vec::new();
+        tokio::time::timeout(SETTLE, s.read_to_end(&mut out))
+            .await
+            .expect("proxy reply timed out")
+            .expect("read reply");
+        let head = String::from_utf8_lossy(&out)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            head.starts_with("HTTP/1.1 ") && !head.starts_with("HTTP/1.1 502"),
+            "the request should cross the mux stream: {head:?}"
+        );
+        head
+    }
+
+    async fn conns(handle: &NetworkHandle, peer: PeerId) -> Vec<PeerInfo> {
+        handle
+            .list_peers()
+            .await
+            .expect("list_peers")
+            .into_iter()
+            .filter(|p| p.peer_id == peer)
+            .collect()
+    }
+
+    fn relayed(p: &PeerInfo) -> bool {
+        is_circuit(&p.addr) || p.via.is_some()
+    }
+
+    #[tokio::test]
+    async fn a_busy_mux_stream_moves_off_the_relay_after_a_punch() {
+        let r = rig(
+            NetworkConfig::for_tests,
+            MuxStreamPolicy {
+                rotate_after: Duration::from_secs(2),
+                idle_close: Duration::from_secs(600),
+                check_every: Duration::from_millis(250),
+            },
+        )
+        .await;
+        request(r.proxy_port).await;
+        assert!(
+            conns(&r.caller, r.server_id).await.iter().any(relayed),
+            "the stream should have opened over the circuit"
+        );
+
+        // Keep the client busy, so only rotation can move it; every request
+        // must still succeed while the stream moves.
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        loop {
+            request(r.proxy_port).await;
+            let c = conns(&r.caller, r.server_id).await;
+            if !c.is_empty() && !c.iter().any(relayed) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the relayed connection should close once the stream rotates: {c:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let a = r
+            .caller
+            .network_snapshot()
+            .await
+            .expect("snapshot")
+            .hole_punch;
+        let b = r
+            .server
+            .network_snapshot()
+            .await
+            .expect("snapshot")
+            .hole_punch;
+        assert!(a.relayed_released + b.relayed_released >= 1, "{a:?} {b:?}");
+        request(r.proxy_port).await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_mux_stream_lets_the_hold_close_the_circuit() {
+        let r = rig(
+            unpunchable,
+            MuxStreamPolicy {
+                rotate_after: Duration::from_secs(600),
+                idle_close: Duration::from_secs(2),
+                check_every: Duration::from_millis(250),
+            },
+        )
+        .await;
+        request(r.proxy_port).await;
+        assert_eq!(conns(&r.caller, r.server_id).await.len(), 1);
+
+        eventually("the idle circuit to close", || async {
+            conns(&r.caller, r.server_id).await.is_empty().then_some(())
+        })
+        .await;
+        let a = r
+            .caller
+            .network_snapshot()
+            .await
+            .expect("snapshot")
+            .hole_punch;
+        let b = r
+            .server
+            .network_snapshot()
+            .await
+            .expect("snapshot")
+            .hole_punch;
+        assert!(a.relayed_idled + b.relayed_idled >= 1, "{a:?} {b:?}");
+
+        // The next request reopens the stream.
+        request(r.proxy_port).await;
     }
 }
