@@ -255,10 +255,18 @@ let
   # members, and crane's dummy source keeps all of them, so every release
   # bump rebuilt all dependencies. Pin it to 0.0.0 here; the real build still
   # uses `src` and the real version. External requirements are left alone:
-  # only `version = "<ours>"` lines and lines with a `path =` are rewritten.
-  # A table-form external dependency (`[dependencies.foo]` / `version = ...`)
-  # at exactly our version would be rewritten too; the deps build then fails
-  # to resolve it, loudly.
+  # only `version = "<ours>"` lines and the `version` key of in-workspace
+  # path dependencies are rewritten. A table-form external dependency
+  # (`[dependencies.foo]` / `version = ...`) at exactly our version would be
+  # rewritten too; the deps build then fails to resolve it, loudly.
+  #
+  # Path dependencies lose their `version` requirement outright rather than
+  # having it rewritten: [workspace.dependencies] pins members at a version
+  # that lags the release (`version = "0.7.4"` while the workspace is 0.7.7),
+  # and some members carry their own older version, so no single rewrite
+  # target satisfies every requirement. A path dependency does not need the
+  # key to build; it only matters for publishing. The [patch.crates-io]
+  # entries (`path = "patches/..."`) are left untouched.
   #
   # Same name as `src` on purpose: the name becomes the unpack directory, and
   # keeping that identical in both phases keeps path-based fingerprints equal.
@@ -267,7 +275,7 @@ let
     chmod -R u+w $out
     find $out -name Cargo.toml -not -path "$out/patches/*" -exec sed -i \
       -e 's/^version = "${versionBre}"$/version = "0.0.0"/' \
-      -e '/path = /s/version = "${versionBre}"/version = "0.0.0"/' {} +
+      -e '/path = "patches\//!{/path = /s/,[[:space:]]*version = "[^"]*"//}' {} +
     # Lock entries without a `source` line are workspace members (and the
     # path-patched crates, whose versions differ from ours). Matched with
     # index(), not a regex, so the version is compared literally.
