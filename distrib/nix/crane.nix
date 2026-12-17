@@ -102,10 +102,11 @@ let
       '';
 
   # Source filter: keep .rs, .toml, .lock, .proto, and non-code assets
-  # that are embedded at compile time via include_str!() (.html, .sql, .yaml).
+  # that are embedded at compile time via include_str!() (.html, .sql, .yaml),
+  # plus .json test fixtures read at run time (kwaai-cli tests/fixtures/).
   filteredSrc =
     let
-      extraFilter = path: _type: builtins.match ".*\\.(proto|html|sql|yaml)$" path != null;
+      extraFilter = path: _type: builtins.match ".*\\.(proto|html|sql|yaml|json)$" path != null;
       sourceFilter = path: type: (extraFilter path type) || (craneLib.filterCargoSources path type);
     in
     lib.cleanSourceWith {
@@ -248,6 +249,52 @@ let
       chmod -R u+w "$cutlass_cache"
     '';
   };
+
+  # Repo-relative files and directories outside core/ that tests read, at
+  # compile time (`include_str!`) or at run time (via CARGO_MANIFEST_DIR);
+  # see cargoTest below. Found with:
+  #   grep -rnoE '(\.\./)+tests/[A-Za-z0-9_./{}-]+' core/crates --include=*.rs
+  #   grep -rnoE 'repo_root\(\)[^;]*join\("[^"]+"\)' core/crates --include=*.rs
+  # (tests/kwaai-network/results/ also shows up there; it is an output the
+  # network tests write, not an input, so it is not staged.)
+  testFixtures = [
+    "tests/kwaai-knowledge/eval2/fixtures/hash_vectors.json" # kwaai-cli eval_dump.rs
+    "tests/kwaai-knowledge/ontologies" # kwaai-rag ontology, graph, ner, scorer, ...
+    "docs/bridge/hivv.json" # kwaai-cli hive.rs, tests/bridge_manifest.rs
+  ];
+
+  # Cargo runs each test binary through this (CARGO_TARGET_<triple>_RUNNER,
+  # set on cargoTest below; compilation is unaffected). Every test that
+  # spawns a NetworkService builds libp2p's DNS transport, which reads
+  # /etc/resolv.conf at construction, and the Linux build sandbox has none:
+  # the swarm fails with "configuring DNS resolution" before any test logic
+  # runs. That is two dozen test files, too many to skip by name.
+  #
+  # So run the binary in a private mount namespace whose /etc is the
+  # sandbox's own plus a resolv.conf (KWAAINET_TEST_ETC, prepared in
+  # cargoTest's preBuild). util-linux `mount` insists on uid 0, so the bind
+  # mount happens as root of an outer user namespace, which then execs into
+  # a nested one mapping back to the build user: the test runs as that
+  # user, with no capabilities, exactly as it would without the wrapper.
+  # Where user namespaces are unavailable it says so and runs the binary
+  # directly, so those tests fail loudly rather than being hidden.
+  testRunner =
+    let
+      unshare = "${pkgs.buildPackages.util-linux}/bin/unshare";
+      mount = "${pkgs.buildPackages.util-linux}/bin/mount";
+    in
+    pkgs.buildPackages.writeShellScript "kwaainet-test-runner" ''
+      if [ -n "''${KWAAINET_TEST_ETC:-}" ] && ${unshare} --user --map-root-user true 2>/dev/null; then
+        exec ${unshare} --user --map-root-user --mount ${pkgs.buildPackages.runtimeShell} -c '
+          u=$1; g=$2; etc=$3; shift 3
+          ${mount} --bind "$etc" /etc &&
+            exec ${unshare} --user --map-user="$u" --map-group="$g" -- "$@"
+        ' kwaainet-test-runner "$(id -u)" "$(id -g)" "$KWAAINET_TEST_ETC" "$@"
+      fi
+      echo "kwaainet-test-runner: no user namespace or KWAAINET_TEST_ETC;" \
+        "running without /etc/resolv.conf, so swarm tests will fail" >&2
+      exec "$@"
+    '';
 
   # The deps phase sees the workspace's own version only as noise, but it is
   # in the manifests (package versions, and the `path =` requirements in
@@ -401,7 +448,32 @@ in
     commonArgs
     // {
       inherit cargoArtifacts;
-      cargoTestExtraArgs = "--workspace";
+      # --no-fail-fast: report every failing test binary, not just the first.
+      cargoTestExtraArgs = "--workspace --no-fail-fast";
+      preBuild = (commonArgs.preBuild or "") + ''
+        # Some tests `include_str!` fixtures that live in the repository's
+        # top-level tests/ tree, outside core/ and so outside `src`. They are
+        # reached by climbing out of the crate (`../../../../tests/...`),
+        # which in the sandbox lands in $NIX_BUILD_TOP, beside the unpacked
+        # source. Stage just those files there; each is its own store path,
+        # so editing anything else under tests/ does not invalidate this.
+        ${lib.concatMapStrings (rel: ''
+          mkdir -p "$NIX_BUILD_TOP/$(dirname ${rel})"
+          cp -r --no-preserve=mode ${./../.. + "/${rel}"} "$NIX_BUILD_TOP/${rel}"
+        '') testFixtures}
+
+        # The /etc that testRunner mounts: the sandbox's own, plus a
+        # loopback-only resolv.conf (nothing answers there, and the sandbox
+        # has no network anyway, but the resolver can now be constructed).
+        export KWAAINET_TEST_ETC="$NIX_BUILD_TOP/test-etc"
+        mkdir -p "$KWAAINET_TEST_ETC"
+        cp /etc/* "$KWAAINET_TEST_ETC/"
+        chmod -R u+w "$KWAAINET_TEST_ETC"
+        echo "nameserver 127.0.0.1" > "$KWAAINET_TEST_ETC/resolv.conf"
+      '';
+    }
+    // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUNNER" = testRunner;
     }
   );
 }
