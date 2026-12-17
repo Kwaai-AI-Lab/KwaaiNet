@@ -172,7 +172,11 @@ pub async fn run_node(
 }
 
 /// Search PATH for `name`, returning the full path if found.
-fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
+///
+/// `pub(crate)` because `kwaainet update` (main.rs) must resolve the binary to
+/// relaunch the same way the auto-update path does — see the comment at
+/// [`respawn_after_update`] for why PATH and not `current_exe()`.
+pub(crate) fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
         let candidate = dir.join(name);
@@ -992,5 +996,26 @@ mod update_backoff_tests {
         b.succeeded();
         assert!(b.ready(std::time::Instant::now()));
         assert_eq!(b.failed(), Duration::from_secs(15 * 60));
+    }
+}
+
+#[cfg(test)]
+mod find_in_path_tests {
+    use super::find_in_path;
+
+    /// PATH lookup must find a binary that is really there — this is what
+    /// `kwaainet update` and the auto-update respawn both rely on to launch
+    /// the binary the installer just wrote, instead of `current_exe()`.
+    #[test]
+    fn finds_a_binary_that_exists() {
+        let probe = if cfg!(windows) { "cmd.exe" } else { "sh" };
+        assert!(find_in_path(probe).is_some(), "{probe} should be on PATH");
+    }
+
+    /// And `None` — never a made-up path — when the name is absent, so the
+    /// caller's `current_exe()` fallback is what actually runs.
+    #[test]
+    fn returns_none_for_a_name_that_is_not_there() {
+        assert!(find_in_path("kwaainet-no-such-binary-9f3a").is_none());
     }
 }
