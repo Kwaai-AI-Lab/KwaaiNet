@@ -284,14 +284,16 @@ let
       mount = "${pkgs.buildPackages.util-linux}/bin/mount";
     in
     pkgs.buildPackages.writeShellScript "kwaainet-test-runner" ''
-      if [ -n "''${KWAAINET_TEST_ETC:-}" ] && ${unshare} --user --map-root-user true 2>/dev/null; then
+      # Unset: /etc/resolv.conf already exists (unsandboxed build).
+      if [ -z "''${KWAAINET_TEST_ETC:-}" ]; then exec "$@"; fi
+      if ${unshare} --user --map-root-user true 2>/dev/null; then
         exec ${unshare} --user --map-root-user --mount ${pkgs.buildPackages.runtimeShell} -c '
           u=$1; g=$2; etc=$3; shift 3
           ${mount} --bind "$etc" /etc &&
             exec ${unshare} --user --map-user="$u" --map-group="$g" -- "$@"
         ' kwaainet-test-runner "$(id -u)" "$(id -g)" "$KWAAINET_TEST_ETC" "$@"
       fi
-      echo "kwaainet-test-runner: no user namespace or KWAAINET_TEST_ETC;" \
+      echo "kwaainet-test-runner: no user namespace;" \
         "running without /etc/resolv.conf, so swarm tests will fail" >&2
       exec "$@"
     '';
@@ -450,27 +452,37 @@ in
       inherit cargoArtifacts;
       # --no-fail-fast: report every failing test binary, not just the first.
       cargoTestExtraArgs = "--workspace --no-fail-fast";
-      preBuild = (commonArgs.preBuild or "") + ''
-        # Some tests `include_str!` fixtures that live in the repository's
-        # top-level tests/ tree, outside core/ and so outside `src`. They are
-        # reached by climbing out of the crate (`../../../../tests/...`),
-        # which in the sandbox lands in $NIX_BUILD_TOP, beside the unpacked
-        # source. Stage just those files there; each is its own store path,
-        # so editing anything else under tests/ does not invalidate this.
-        ${lib.concatMapStrings (rel: ''
-          mkdir -p "$NIX_BUILD_TOP/$(dirname ${rel})"
-          cp -r --no-preserve=mode ${./../.. + "/${rel}"} "$NIX_BUILD_TOP/${rel}"
-        '') testFixtures}
-
-        # The /etc that testRunner mounts: the sandbox's own, plus a
-        # loopback-only resolv.conf (nothing answers there, and the sandbox
-        # has no network anyway, but the resolver can now be constructed).
-        export KWAAINET_TEST_ETC="$NIX_BUILD_TOP/test-etc"
-        mkdir -p "$KWAAINET_TEST_ETC"
-        cp /etc/* "$KWAAINET_TEST_ETC/"
-        chmod -R u+w "$KWAAINET_TEST_ETC"
-        echo "nameserver 127.0.0.1" > "$KWAAINET_TEST_ETC/resolv.conf"
-      '';
+      preBuild =
+        (commonArgs.preBuild or "")
+        + ''
+          # Some tests `include_str!` fixtures that live in the repository's
+          # top-level tests/ tree, outside core/ and so outside `src`. They are
+          # reached by climbing out of the crate (`../../../../tests/...`),
+          # which in the sandbox lands in $NIX_BUILD_TOP, beside the unpacked
+          # source. Stage just those files there; each is its own store path,
+          # so editing anything else under tests/ does not invalidate this.
+          ${lib.concatMapStrings (rel: ''
+            mkdir -p "$NIX_BUILD_TOP/$(dirname ${rel})"
+            cp -r --no-preserve=mode ${./../.. + "/${rel}"} "$NIX_BUILD_TOP/${rel}"
+          '') testFixtures}
+        ''
+        + lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+          # The /etc that testRunner mounts: the sandbox's own regular files,
+          # plus a loopback-only resolv.conf (nothing answers there, and the
+          # sandbox has no network anyway, but the resolver can now be
+          # constructed). Only when /etc/resolv.conf is missing: an unsandboxed
+          # build already has the host's, and its /etc holds directories and
+          # unreadable files that must not be copied.
+          if [ ! -e /etc/resolv.conf ]; then
+            export KWAAINET_TEST_ETC="$NIX_BUILD_TOP/test-etc"
+            mkdir -p "$KWAAINET_TEST_ETC"
+            for f in /etc/*; do
+              if [ -f "$f" ] && [ -r "$f" ]; then cp "$f" "$KWAAINET_TEST_ETC/"; fi
+            done
+            chmod -R u+w "$KWAAINET_TEST_ETC"
+            echo "nameserver 127.0.0.1" > "$KWAAINET_TEST_ETC/resolv.conf"
+          fi
+        '';
     }
     // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUNNER" = testRunner;
