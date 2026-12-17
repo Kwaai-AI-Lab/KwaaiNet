@@ -1703,10 +1703,14 @@ message SttTask {
 
 // Text-to-speech. Send media_text as the text arrives; speech is returned
 // a sentence at a time as media_chunks, each sentence announced by a
-// SEGMENT_START event. A media_text with `end` set finishes the op.
+// SEGMENT_START event. A media_text with `end` set finishes the op. The voice
+// model starts loading when the op opens, so open it before the text is ready.
 message TtsTask {
     optional string voice = 1;
     optional float speed = 2;
+    // Speak the opening words before the first sentence is complete; config
+    // default when unset.
+    optional bool quick_start = 3;
 }
 
 message MediaText {
