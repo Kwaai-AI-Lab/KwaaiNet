@@ -1626,6 +1626,96 @@ fn render_query_results(query: &str, results: &[serde_json::Value], json_out: bo
 
 // ── chat ──────────────────────────────────────────────────────────────────────
 
+/// Typed outcome of a single chat completion call so transport/HTTP/sentinel
+/// failures cannot be confused with valid model text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompletionOutcome {
+    Answer(String),
+    Error(String),
+}
+
+impl CompletionOutcome {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Answer(s) | Self::Error(s) => s,
+        }
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Answer(s) | Self::Error(s) => s,
+        }
+    }
+
+    fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+}
+
+/// True when `text` is a known whole-message failure sentinel (including the
+/// legacy bracketed `[inference error: ...]` form emitted before #299).
+///
+/// KwaaiNet's own `(inference error:` and `(no response` prefixes are always
+/// rejected (matching prior `starts_with` behavior even if truncated). Legacy
+/// `[inference error: ...]` requires a closing `]` so prose beginning with an
+/// error example followed by explanation is preserved; this is a best-effort
+/// heuristic because text-only legacy protocols are inherently ambiguous.
+fn is_error_sentinel(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with("(inference error:")
+        || t.starts_with("(no response")
+        || (t.starts_with("[inference error:") && t.ends_with(']'))
+}
+
+/// Look up a cached answer for a chat turn, pruning any persisted error
+/// sentinels before recording a hit.
+fn lookup_cache_for_turn(
+    query_cache: Option<&mut QueryCache>,
+    embedding: Option<&[f32]>,
+    no_cache: bool,
+) -> Option<String> {
+    if no_cache {
+        return None;
+    }
+    let (Some(cache), Some(emb)) = (query_cache, embedding) else {
+        return None;
+    };
+    cache
+        .get_valid_or_prune(emb, |entry| !is_error_sentinel(&entry.answer))
+        .map(|hit| hit.answer)
+}
+
+/// Persist a fresh valid completion to the semantic query cache when caching is
+/// enabled and the turn did not come from cache or fail.
+fn persist_turn_if_valid(
+    query_cache: Option<&mut QueryCache>,
+    query: &str,
+    embedding: Option<&[f32]>,
+    outcome: &CompletionOutcome,
+    from_cache: bool,
+    no_cache: bool,
+    chunk_ids: Vec<i64>,
+) {
+    if outcome.is_error() || from_cache || no_cache {
+        return;
+    }
+    if let (Some(cache), Some(emb), CompletionOutcome::Answer(answer)) =
+        (query_cache, embedding, outcome)
+    {
+        let _ = cache.put(query.to_string(), emb.to_vec(), answer.clone(), chunk_ids);
+    }
+}
+
+fn format_http_error_body(status: reqwest::StatusCode, body: &serde_json::Value) -> String {
+    if let Some(err) = body["error"]["message"].as_str() {
+        format!("(inference error: {err})")
+    } else if !body["error"].is_null() {
+        format!("(inference error: {})", body["error"])
+    } else {
+        format!("(inference error: HTTP {status})")
+    }
+}
+
 /// One chat completion, with the original two-attempt retry.
 ///
 /// Split out so it can be `tokio::spawn`ed: it captures only a cheap-clone client and
@@ -1638,7 +1728,7 @@ async fn run_completion(
     // This task must not write to stderr itself: the caller owns a redrawing status
     // line there, and a second writer lands mid-repaint and garbles it.
     retrying: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> String {
+) -> CompletionOutcome {
     for attempt in 0u8..2 {
         if attempt > 0 {
             // Relay reservations drop briefly during renewal.
@@ -1653,14 +1743,24 @@ async fn run_completion(
         else {
             continue;
         };
+        let status = resp.status();
         match resp.json::<serde_json::Value>().await {
             Ok(body) => {
-                if let Some(s) = body["choices"][0]["message"]["content"].as_str() {
-                    return s.to_string();
-                } else if let Some(err) = body["error"]["message"].as_str() {
-                    return format!("(inference error: {err})");
+                if !status.is_success() {
+                    return CompletionOutcome::Error(format_http_error_body(status, &body));
+                }
+                if let Some(err) = body["error"]["message"].as_str() {
+                    return CompletionOutcome::Error(format!("(inference error: {err})"));
                 } else if !body["error"].is_null() {
-                    return format!("(inference error: {})", body["error"]);
+                    return CompletionOutcome::Error(format!(
+                        "(inference error: {})",
+                        body["error"]
+                    ));
+                } else if let Some(s) = body["choices"][0]["message"]["content"].as_str() {
+                    if is_error_sentinel(s) {
+                        return CompletionOutcome::Error(s.to_string());
+                    }
+                    return CompletionOutcome::Answer(s.to_string());
                 } else {
                     // Cut on a character, not a byte: a localized or HTML error body
                     // whose 200th byte falls mid-character would otherwise panic this
@@ -1673,13 +1773,18 @@ async fn run_completion(
                         .take_while(|&i| i <= 200)
                         .last()
                         .unwrap_or(0);
-                    return format!("(no response — body: {})", &t[..cut]);
+                    return CompletionOutcome::Error(format!(
+                        "(no response — body: {})",
+                        &t[..cut]
+                    ));
                 }
             }
             Err(_) => continue,
         }
     }
-    "(inference error: peer unreachable — check daemon on remote machine)".to_string()
+    CompletionOutcome::Error(
+        "(inference error: peer unreachable — check daemon on remote machine)".to_string(),
+    )
 }
 
 /// Options for `rag chat`, gathered into a struct so the handler does not carry a
@@ -2106,14 +2211,9 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
             } else {
                 None
             };
-            let mut cached: Option<String> = None;
-            if !no_cache {
-                if let (Some(cache), Some(e)) = (query_cache.as_mut(), query_emb.as_ref()) {
-                    if let Some(hit) = cache.get(e) {
-                        cached = Some(hit.answer);
-                    }
-                }
-            }
+            let cached_initial =
+                lookup_cache_for_turn(query_cache.as_mut(), query_emb.as_deref(), no_cache);
+            let mut cached: Option<String> = cached_initial;
 
             // Refresh the eviction timer alongside retrieval — and reload the model
             // if it already lapsed, so the cost overlaps retrieval and narration
@@ -2316,7 +2416,7 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                 let from_cache = cached.is_some() && attempt == 0;
                 let retrying = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let gen_started = std::time::Instant::now();
-                let gen: Option<tokio::task::JoinHandle<String>> = if from_cache {
+                let gen: Option<tokio::task::JoinHandle<CompletionOutcome>> = if from_cache {
                     None
                 } else {
                     // Spawning is clean here: the task captures a cheap-clone Client
@@ -2363,7 +2463,7 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                     crate::chat_ui::play(script, &mut st, per_char, &done, fill_until).await;
                 }
 
-                let answer = match gen {
+                let outcome = match gen {
                     Some(h) => {
                         let mut st = crate::progress::StatusLine::stderr();
                         while !h.is_finished() {
@@ -2381,11 +2481,14 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                         // outlier. Cached turns are excluded: they measure nothing.
                         let actual = gen_started.elapsed();
                         gen_estimate = (gen_estimate + actual) / 2;
-                        h.await
-                            .unwrap_or_else(|_| "(inference error: task panicked)".to_string())
+                        h.await.unwrap_or_else(|_| {
+                            CompletionOutcome::Error("(inference error: task panicked)".to_string())
+                        })
                     }
-                    None => cached.clone().unwrap_or_default(),
+                    None => CompletionOutcome::Answer(cached.clone().unwrap_or_default()),
                 };
+                let is_error = outcome.is_error();
+                let answer = outcome.as_str();
 
                 if from_cache {
                     // Only decorate on a terminal; piped stdout is a protocol.
@@ -2411,18 +2514,15 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                     });
                 }
 
-                let is_error =
-                    answer.starts_with("(inference error:") || answer.starts_with("(no response");
-
                 // Free, deterministic check for the exact hallucination mode the RAG
                 // system prompt warns against — no LLM call involved.
                 // Not on a cache hit: the answer was produced against a *different*
                 // turn's retrieval, so its [n] refer to that plan, not this one.
                 // Checking it here reports fabrication that never happened.
-                let bad = if from_cache {
+                let bad = if from_cache || is_error {
                     Vec::new()
                 } else {
-                    crate::chat_ui::check_citations(&answer, plan.len())
+                    crate::chat_ui::check_citations(answer, plan.len())
                 };
                 if !bad.is_empty() {
                     eprintln!(
@@ -2436,19 +2536,20 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                     );
                 }
 
-                // Cache and score only real answers — and honour --no-cache on the way
-                // in *and* out. Gating only the lookup meant a session told to skip the
-                // cache still mutated it, which defeats using the flag to reproduce a
-                // turn without disturbing cache state.
-                if !is_error && !from_cache && !no_cache {
-                    if let (Some(cache), Some(e)) = (query_cache.as_mut(), query_emb.as_ref()) {
-                        // Real ids now that retrieval carries them; this column used
-                        // to be filled with zeros because there was nothing to put in it.
-                        let chunk_ids: Vec<i64> =
-                            chunks.iter().filter_map(|c| c.chunk_id).collect();
-                        let _ = cache.put(query.clone(), e.clone(), answer.clone(), chunk_ids);
-                    }
-                }
+                let chunk_ids: Vec<i64> = if !is_error && !from_cache && !no_cache {
+                    chunks.iter().filter_map(|c| c.chunk_id).collect()
+                } else {
+                    Vec::new()
+                };
+                persist_turn_if_valid(
+                    query_cache.as_mut(),
+                    &query,
+                    query_emb.as_deref(),
+                    &outcome,
+                    from_cache,
+                    no_cache,
+                    chunk_ids,
+                );
 
                 let mut judged: Option<kwaai_rag::judge::AnswerScore> = None;
                 if interactive && !no_judge && !is_error {
@@ -2456,7 +2557,7 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                     st.tick_label("scoring");
                     match kwaai_rag::judge::judge_answer(
                         &query,
-                        &answer,
+                        answer,
                         &chunks,
                         &plan,
                         &inference_url,
@@ -2484,7 +2585,7 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                                 let _ = f.record_score(
                                     &kb,
                                     &query,
-                                    &answer,
+                                    answer,
                                     Some(s.score),
                                     None,
                                     Some(s.grounded),
@@ -2497,6 +2598,7 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                     }
                 }
                 let _ = &judged;
+                let answer = outcome.into_text();
 
                 if !interactive {
                     pending = Some((query.clone(), answer));
@@ -11455,5 +11557,397 @@ mod vocabulary_report_tests {
             !warn.1.contains("Publication"),
             "a kept type is not reported: {warn:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod run_completion_tests {
+    use super::{
+        is_error_sentinel, lookup_cache_for_turn, persist_turn_if_valid, run_completion,
+        CompletionOutcome,
+    };
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{header, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Router,
+    };
+    use kwaai_rag::cache::QueryCache;
+    use std::collections::VecDeque;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    #[derive(Clone)]
+    struct MockState {
+        queue: Arc<Mutex<VecDeque<(u16, String)>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    async fn mock_completions(State(state): State<MockState>, _body: Bytes) -> impl IntoResponse {
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        let next = state.queue.lock().unwrap().pop_front();
+        match next {
+            Some((code, body)) => {
+                let status =
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+            }
+            None => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"error":"unexpected extra request"}"#.to_string(),
+            )
+                .into_response(),
+        }
+    }
+
+    async fn spawn_mock_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = MockState {
+            queue: Arc::new(Mutex::new(VecDeque::from(responses))),
+            calls: calls.clone(),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(mock_completions))
+            .with_state(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}"), calls, handle)
+    }
+
+    async fn run_completion_bounded(
+        http: reqwest::Client,
+        url: String,
+        retrying: Arc<AtomicBool>,
+    ) -> CompletionOutcome {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_completion(http, url, serde_json::json!({}), retrying),
+        )
+        .await
+        .expect("run_completion timed out")
+    }
+
+    #[tokio::test]
+    async fn valid_http_200_completion_returns_answer() {
+        let body = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "District Six was vibrant."}}]
+        })
+        .to_string();
+        let (url, calls, srv) = spawn_mock_server(vec![(200, body)]).await;
+        let retrying = Arc::new(AtomicBool::new(false));
+        let out = run_completion_bounded(reqwest::Client::new(), url, retrying).await;
+        assert_eq!(
+            out,
+            CompletionOutcome::Answer("District Six was vibrant.".to_string())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn http_503_with_completion_shaped_json_is_error_not_answer() {
+        let body = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "Partial output before failure"}}]
+        })
+        .to_string();
+        let (url, calls, srv) = spawn_mock_server(vec![(503, body)]).await;
+        let retrying = Arc::new(AtomicBool::new(false));
+        let out = run_completion_bounded(reqwest::Client::new(), url, retrying).await;
+        assert!(out.is_error(), "503 must not be treated as Answer: {out:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn http_503_and_429_structured_errors_do_not_retry() {
+        for (status, body) in [
+            (
+                503u16,
+                serde_json::json!({"error": {"message": "backend down"}}).to_string(),
+            ),
+            (
+                429u16,
+                serde_json::json!({"error": "rate limit exceeded"}).to_string(),
+            ),
+        ] {
+            let (url, calls, srv) = spawn_mock_server(vec![(status, body)]).await;
+            let retrying = Arc::new(AtomicBool::new(false));
+            let out = run_completion_bounded(reqwest::Client::new(), url, retrying).await;
+            assert!(out.is_error(), "status {status} must be Error: {out:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn http_503_html_and_malformed_json_retry_once_and_recover() {
+        for bad_body in ["<html>503 Service Unavailable</html>", "{malformed json"] {
+            let ok_body = serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Recovered after 503"}}]
+            })
+            .to_string();
+            let (url, calls, srv) =
+                spawn_mock_server(vec![(503, bad_body.to_string()), (200, ok_body)]).await;
+            let retrying = Arc::new(AtomicBool::new(false));
+            let out = run_completion_bounded(reqwest::Client::new(), url, retrying.clone()).await;
+            assert_eq!(
+                out,
+                CompletionOutcome::Answer("Recovered after 503".to_string())
+            );
+            assert!(retrying.load(Ordering::Relaxed));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_http_200_bracketed_inference_error_is_error() {
+        let body = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "[inference error: All 1 candidate(s) for block 0 failed]"}}]
+        })
+        .to_string();
+        let (url, calls, srv) = spawn_mock_server(vec![(200, body)]).await;
+        let retrying = Arc::new(AtomicBool::new(false));
+        let out = run_completion_bounded(reqwest::Client::new(), url, retrying).await;
+        assert!(
+            out.is_error(),
+            "legacy bracketed error must be Error: {out:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn http_200_with_both_error_and_choices_prefers_error() {
+        let body = serde_json::json!({
+            "error": {"message": "upstream failed"},
+            "choices": [{"message": {"role": "assistant", "content": "ignored"}}]
+        })
+        .to_string();
+        let (url, calls, srv) = spawn_mock_server(vec![(200, body)]).await;
+        let retrying = Arc::new(AtomicBool::new(false));
+        let out = run_completion_bounded(reqwest::Client::new(), url, retrying).await;
+        assert_eq!(
+            out,
+            CompletionOutcome::Error("(inference error: upstream failed)".to_string())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn http_200_missing_fields_and_unicode_body_are_errors() {
+        let unicode_body = serde_json::json!({
+            "detail": "节点不可用 — 推理超时 ".repeat(20)
+        })
+        .to_string();
+        let (url, _calls, srv) = spawn_mock_server(vec![(200, unicode_body)]).await;
+        let retrying = Arc::new(AtomicBool::new(false));
+        let out = run_completion_bounded(reqwest::Client::new(), url, retrying).await;
+        assert!(out.is_error());
+        assert!(out.into_text().starts_with("(no response — body: "));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_json_retries_once_and_recovers_or_exhausts() {
+        let ok_body = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "Recovered"}}]
+        })
+        .to_string();
+        let (url, calls, srv) =
+            spawn_mock_server(vec![(200, "not-json".into()), (200, ok_body)]).await;
+        let retrying = Arc::new(AtomicBool::new(false));
+        let out = run_completion_bounded(reqwest::Client::new(), url, retrying.clone()).await;
+        assert_eq!(out, CompletionOutcome::Answer("Recovered".to_string()));
+        assert!(retrying.load(Ordering::Relaxed));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        srv.abort();
+
+        let (url2, calls2, srv2) =
+            spawn_mock_server(vec![(200, "bad1".into()), (200, "bad2".into())]).await;
+        let retrying2 = Arc::new(AtomicBool::new(false));
+        let out2 = run_completion_bounded(reqwest::Client::new(), url2, retrying2).await;
+        assert!(out2.is_error());
+        assert!(out2.into_text().contains("peer unreachable"));
+        assert_eq!(calls2.load(Ordering::SeqCst), 2);
+        srv2.abort();
+    }
+
+    #[test]
+    fn sentinel_classification_preserves_legitimate_prose() {
+        assert!(is_error_sentinel(
+            "[inference error: All 1 candidate(s) for block 0 failed]"
+        ));
+        assert!(is_error_sentinel("  [inference error: 节点超时] \n"));
+        assert!(is_error_sentinel("[inference error: line1\nline2]"));
+        assert!(is_error_sentinel("[inference error: failed on [block 0]]"));
+        assert!(is_error_sentinel("(inference error: timeout)"));
+        assert!(is_error_sentinel("(inference error: failed (code 503))"));
+        assert!(is_error_sentinel("(inference error: truncated"));
+        assert!(is_error_sentinel("(no response — body: {})"));
+        assert!(is_error_sentinel("(no response"));
+
+        // Legitimate prose mentioning or quoting error formats must NOT be rejected.
+        assert!(!is_error_sentinel(
+            "Older nodes returned [inference error: ...] in HTTP 200."
+        ));
+        assert!(!is_error_sentinel(
+            "[inference error: timeout] is an example of a legacy error string."
+        ));
+        assert!(!is_error_sentinel("[inference error: incomplete"));
+    }
+
+    #[tokio::test]
+    async fn durable_chat_cache_decision_path_blocks_failures_and_respects_no_cache() {
+        let dir = TempDir::new().unwrap();
+        let tid = Uuid::new_v4();
+        let emb = vec![1.0f32, 0.0, 0.0];
+        let http = reqwest::Client::new();
+
+        let (url, calls, srv) = spawn_mock_server(vec![
+            (
+                200,
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "[inference error: All 1 candidate(s) for block 0 failed]"}}]
+                })
+                .to_string(),
+            ),
+            (
+                503,
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Partial 503 output"}}]
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Fresh valid answer."}}]
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Uncached answer."}}]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+
+        {
+            let mut cache = QueryCache::open(dir.path(), tid).unwrap();
+            // Seed a pre-existing historical invalid entry.
+            cache
+                .put(
+                    "historical".to_string(),
+                    emb.clone(),
+                    "[inference error: old failure]".to_string(),
+                    vec![],
+                )
+                .unwrap();
+
+            // 1. Historical invalid entry is pruned and does not suppress inference;
+            //    new legacy HTTP 200 failure is not cached.
+            let hit1 = lookup_cache_for_turn(Some(&mut cache), Some(&emb), false);
+            assert_eq!(hit1, None);
+            let out1 =
+                run_completion_bounded(http.clone(), url.clone(), Arc::new(AtomicBool::new(false)))
+                    .await;
+            persist_turn_if_valid(
+                Some(&mut cache),
+                "q1",
+                Some(&emb),
+                &out1,
+                false,
+                false,
+                vec![1],
+            );
+            assert_eq!(cache.entry_count(), 0);
+
+            // 2. HTTP 503 completion-shaped response is not cached.
+            assert_eq!(
+                lookup_cache_for_turn(Some(&mut cache), Some(&emb), false),
+                None
+            );
+            let out2 =
+                run_completion_bounded(http.clone(), url.clone(), Arc::new(AtomicBool::new(false)))
+                    .await;
+            persist_turn_if_valid(
+                Some(&mut cache),
+                "q1",
+                Some(&emb),
+                &out2,
+                false,
+                false,
+                vec![1],
+            );
+            assert_eq!(cache.entry_count(), 0);
+
+            // 3. Valid HTTP 200 response is cached; repeat lookup hits without calling server.
+            let out3 =
+                run_completion_bounded(http.clone(), url.clone(), Arc::new(AtomicBool::new(false)))
+                    .await;
+            persist_turn_if_valid(
+                Some(&mut cache),
+                "q1",
+                Some(&emb),
+                &out3,
+                false,
+                false,
+                vec![1],
+            );
+            assert_eq!(cache.entry_count(), 1);
+            assert_eq!(
+                lookup_cache_for_turn(Some(&mut cache), Some(&emb), false),
+                Some("Fresh valid answer.".to_string())
+            );
+            assert_eq!(cache.total_hits(), 1);
+
+            // 4. --no-cache against a pre-populated DB neither reads nor overwrites the DB.
+            assert_eq!(
+                lookup_cache_for_turn(Some(&mut cache), Some(&emb), true),
+                None
+            );
+            let out4 =
+                run_completion_bounded(http.clone(), url.clone(), Arc::new(AtomicBool::new(false)))
+                    .await;
+            persist_turn_if_valid(
+                Some(&mut cache),
+                "q1",
+                Some(&emb),
+                &out4,
+                false,
+                true,
+                vec![2],
+            );
+            assert_eq!(cache.entry_count(), 1);
+            assert_eq!(cache.total_hits(), 1);
+        }
+
+        // Reopen and confirm only the valid answer persisted.
+        let mut reopened = QueryCache::open(dir.path(), tid).unwrap();
+        assert_eq!(reopened.entry_count(), 1);
+        assert_eq!(
+            lookup_cache_for_turn(Some(&mut reopened), Some(&emb), false),
+            Some("Fresh valid answer.".to_string())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        srv.abort();
     }
 }
