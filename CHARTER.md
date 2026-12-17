@@ -64,9 +64,13 @@ something?
 **3. Calibrate every negative.** "Not found", "0" and "gone" were wrong far more
 often than positive claims, because the probe didn't work. Before trusting a
 negative, run the same probe on a case known to be positive. Probes must fail
-loudly: no `|| true` or `2>/dev/null` on anything that becomes a claim.
+loudly: no `|| true` or `2>/dev/null` on anything that becomes a claim. Output
+you cut short (`head`, a character limit) is not a result. Blame an outside
+service only on its status page or a reproduction, never on a probe alone.
 - *Earned:* 2026-09 retrospective (most of its twelve incidents); the zsh `:c`
-  and `:l` traps; a stale `FETCH_HEAD`.
+  and `:l` traps; a stale `FETCH_HEAD`. A CI failure was called a Docker Hub
+  outage from a token response truncated to 2000 characters; done properly,
+  pulls worked, and the cause was a GitHub incident (12-16).
 
 **4. Code is ground truth; docs are not.** Check claims against the code, never
 against a neighbouring document. Docs drift both ways, and understating what
@@ -83,30 +87,38 @@ the current branch, a node's readiness, a peer's link: any of them can move
 between reading and acting.
 - Record the head SHA in every review.
 - Re-check it before posting or merging.
-- Filter "ready" signals by the time of the restart.
+- Filter "ready" signals by the time of the restart: match only log lines
+  stamped after the action began, never the newest match in the file.
 - *Earned:* a whole review pass went stale (2026-09). A node was declared ready
-  from yesterday's log line.
+  from yesterday's log line. It recurred after a build switch, matching a line
+  from minutes earlier (12-16).
 
 **7. Read identifiers and machine state fresh; never copy them from old notes.**
 Peer IDs, SHAs, ports and which build a node runs change with rebuilds, pushes
 and restarts. Take them from the live source (DHT, `gh`, `git rev-parse`, the
 running process) at the time. To tell builds apart, use a string unique to the
-new code, checked against both the old and the new binary first.
+new code, checked against both the old and the new binary first. Before
+switching a node's build, know which features the new one lacks: the binary
+decides what the node offers.
 - *Earned:* build instructions carried a stale peer ID from an older brief (12-12).
   A hand-off said all nodes ran a test build; one had been restarted on the
-  release within the hour (12-13).
+  release within the hour (12-13). Updating the Mac to the release silently
+  removed the GUI's microphone, because the release has no `voice` feature (12-16).
 
 **8. Before timing anything, control the environment.**
 - Links are direct, not relayed.
 - Nothing else is using the same nodes.
 - The route is recorded each turn.
 - The machine isn't swapping.
+- Asynchronous work has drained before measuring (GPU memory is freed from
+  completion handlers).
 
 Ask the Principal to keep hands off during a timed run, then check that it
 happened.
 - *Earned:* relayed links skewed chain/star timings (#338). A concurrent GUI chat
-  invalidated a run. A third party's node could enter the route. The 24 GB Mac
-  swapped (#341).
+  invalidated a run. A third party's node entered the route and a "Mac" test ran
+  without the Mac (B4, 12-16). The 24 GB Mac swapped (#341). An MLX memory test
+  flaked 2/3 until it synchronized first (#361).
 
 ### III. One thing at a time, finished
 
