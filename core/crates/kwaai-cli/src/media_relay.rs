@@ -11,8 +11,8 @@ use kwaai_rpc::tonic::{self, service::interceptor::InterceptedService, transport
 use kwaai_rpc::v1::error::Code as ErrorCode;
 use kwaai_rpc::v1::media_worker_client::MediaWorkerClient;
 use kwaai_rpc::v1::{
-    server_frame, worker_in, worker_out, MediaOpen, MediaStatus, MediaStatusRequest, ServerFrame,
-    WorkerIn, WorkerOut,
+    media_open, server_frame, worker_in, worker_out, MediaOpen, MediaStatus, MediaStatusRequest,
+    ServerFrame, WorkerIn, WorkerOut,
 };
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tonic::Status;
@@ -21,6 +21,8 @@ use crate::grpc_server::{done_frame, error_frame};
 
 /// Frames queued for the worker per op: ~6 s of 100 ms microphone chunks.
 const INPUT_QUEUE: usize = 64;
+/// Text is not live: a whole reply may arrive while the voice still loads.
+const TEXT_QUEUE: usize = 4096;
 /// TTS sends a sentence per message; allow long ones through.
 const MAX_WORKER_MESSAGE: usize = 16 * 1024 * 1024;
 
@@ -89,9 +91,16 @@ fn reply(id: u64, out: WorkerOut) -> Option<ServerFrame> {
     })
 }
 
+fn queue_len(open: &MediaOpen) -> usize {
+    match open.task {
+        Some(media_open::Task::Tts(_)) => TEXT_QUEUE,
+        _ => INPUT_QUEUE,
+    }
+}
+
 /// `media_open`: starts the op; replies flow until Done or Error.
 pub async fn open(id: u64, open: MediaOpen, ops: MediaOps, out_tx: OutTx, cancels: Cancels) {
-    let (input, rx) = mpsc::channel(INPUT_QUEUE);
+    let (input, rx) = mpsc::channel(queue_len(&open));
     let (abort, mut abort_rx) = oneshot::channel();
     {
         let mut map = ops.0.lock().await;
@@ -188,7 +197,10 @@ pub async fn route(id: u64, body: worker_in::Body, ops: &MediaOps) {
         if let Some(abort) = op.abort.take() {
             let _ = abort.send((
                 ErrorCode::InvalidArgument,
-                format!("media input overran the {INPUT_QUEUE}-chunk queue: the engine is slower than real time"),
+                format!(
+                    "media input overran the {}-message queue: the engine is slower than real time",
+                    op.input.max_capacity()
+                ),
             ));
         }
     }
@@ -253,7 +265,16 @@ pub async fn end_session(ops: &MediaOps) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kwaai_rpc::v1::MediaChunk;
+    use kwaai_rpc::v1::{MediaChunk, SttTask, TtsTask};
+
+    #[test]
+    fn only_live_audio_is_held_to_real_time() {
+        let open = |task| MediaOpen { task: Some(task) };
+        let stt = open(media_open::Task::Stt(SttTask::default()));
+        let tts = open(media_open::Task::Tts(TtsTask::default()));
+        assert_eq!(queue_len(&stt), INPUT_QUEUE);
+        assert_eq!(queue_len(&tts), TEXT_QUEUE);
+    }
 
     #[tokio::test]
     async fn input_past_the_queue_aborts_the_op() {

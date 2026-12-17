@@ -565,6 +565,9 @@ pub struct MediaTtsConfig {
     pub voice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f32>,
+    /// Speak the opening words before the first sentence is complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_start: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<bool>,
 }
@@ -612,6 +615,9 @@ impl MediaConfig {
             .voice
             .as_deref()
             .unwrap_or(kwaai_media::models::DEFAULT_TTS_VOICE)
+    }
+    pub fn tts_quick_start(&self) -> bool {
+        self.tts.quick_start.unwrap_or(false)
     }
     pub fn tts_gpu(&self) -> bool {
         self.tts.gpu.unwrap_or(true)
@@ -1610,6 +1616,7 @@ impl KwaaiNetConfig {
                     .context("media.tts.speed must be 0.5 to 2.0")?;
                 self.media.tts.speed = Some(x)
             }
+            "media.tts.quick_start" => self.media.tts.quick_start = Some(parse_bool(value)?),
             "media.tts.gpu" => self.media.tts.gpu = Some(parse_bool(value)?),
             "use_gpu" => self.use_gpu = parse_bool(value)?,
             "log_level" => {
