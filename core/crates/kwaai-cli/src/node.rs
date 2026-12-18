@@ -6,7 +6,6 @@
 use anyhow::{Context, Result};
 use kwaai_p2p::NetworkConfig;
 use std::time::Duration;
-use tokio::signal;
 use tracing::{info, warn};
 
 use crate::announce::{DHTServerInfo, VpkInfo};
@@ -26,6 +25,9 @@ pub async fn run_node(
     // Register the SIGHUP handler BEFORE writing the PID file — see
     // [`SigHup::register`] for why the ordering is load-bearing.
     let mut sighup = SigHup::register();
+    // And SIGTERM/Ctrl-C before the supervisor's tasks install theirs — see
+    // [`Shutdown`].
+    let mut shutdown = Shutdown::register();
 
     // PID tracking, behind the lock so a refused second node leaves the PID alone.
     let daemon_mgr = DaemonManager::new();
@@ -156,6 +158,7 @@ pub async fn run_node(
         &public_name,
         trust_attestations,
         &mut sighup,
+        &mut shutdown,
         &grpc_handle,
     )
     .await;
@@ -494,20 +497,59 @@ pub(crate) async fn maybe_auto_update() -> Option<String> {
 // Signal handling
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn shutdown_signal() {
+/// SIGTERM or Ctrl-C (SIGINT), from one listener that lives as long as the
+/// node.
+///
+/// Register it **before** [`crate::supervisor::Supervisor::start`]. The
+/// supervisor's tasks install their own SIGTERM/SIGINT handlers, which replace
+/// the OS default (terminate) for the whole process. Listeners made later
+/// only see signals delivered after they exist. A stop that arrived during
+/// startup (the initial announce alone can take a minute when no bootstrap
+/// peer answers) was therefore consumed by the supervisor alone, and the node
+/// ran on until SIGKILL. A listener made once here keeps that signal until
+/// [`Shutdown::recv`] is next polled, both during startup and between two
+/// iterations of the event loop.
+pub(crate) struct Shutdown {
     #[cfg(unix)]
-    {
-        let mut sigterm =
-            signal::unix::signal(signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
-        tokio::select! {
-            _ = signal::ctrl_c() => { info!("Received Ctrl-C"); }
-            _ = sigterm.recv()   => { info!("Received SIGTERM"); }
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    int: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
+}
+
+impl Shutdown {
+    pub(crate) fn register() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                term: signal(SignalKind::terminate()).expect("SIGTERM handler"),
+                int: signal(SignalKind::interrupt()).expect("SIGINT handler"),
+            }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                ctrl_c: tokio::signal::windows::ctrl_c().expect("Ctrl-C handler"),
+            }
         }
     }
-    #[cfg(not(unix))]
-    {
-        signal::ctrl_c().await.expect("Ctrl-C handler");
-        info!("Received Ctrl-C");
+
+    /// Resolve on the next SIGTERM or Ctrl-C, including one delivered since
+    /// [`Shutdown::register`] that nothing has consumed yet. Cancel-safe, so it
+    /// can sit in a `select!` that loops.
+    pub(crate) async fn recv(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.int.recv()  => { info!("Received Ctrl-C"); }
+            _ = self.term.recv() => { info!("Received SIGTERM"); }
+        }
+        #[cfg(windows)]
+        {
+            self.ctrl_c.recv().await;
+            info!("Received Ctrl-C");
+        }
     }
 }
 
@@ -992,5 +1034,47 @@ mod update_backoff_tests {
         b.succeeded();
         assert!(b.ready(std::time::Instant::now()));
         assert_eq!(b.failed(), Duration::from_secs(15 * 60));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shutdown_tests {
+    use super::Shutdown;
+    use nix::sys::signal::{raise, Signal};
+    use std::time::Duration;
+
+    /// A stop request that arrives while nothing polls the listener (during
+    /// startup, or between two event-loop iterations) is still seen by the next
+    /// `recv`. Before `Shutdown`, the loop made a fresh listener per iteration,
+    /// so a signal delivered before it existed was lost and the node ran on.
+    #[tokio::test]
+    async fn a_signal_before_recv_is_kept() {
+        struct Case {
+            description: &'static str,
+            signal: Signal,
+            expected_stop: bool,
+        }
+        let cases = [
+            Case {
+                description: "SIGTERM: systemctl stop, kwaainet stop",
+                signal: Signal::SIGTERM,
+                expected_stop: true,
+            },
+            Case {
+                description: "SIGINT: Ctrl-C to a foreground node's process group",
+                signal: Signal::SIGINT,
+                expected_stop: true,
+            },
+        ];
+        for case in cases {
+            let mut shutdown = Shutdown::register();
+            raise(case.signal).unwrap();
+            // Startup work: nothing polls the listener for a while.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let stopped = tokio::time::timeout(Duration::from_secs(1), shutdown.recv())
+                .await
+                .is_ok();
+            assert_eq!(stopped, case.expected_stop, "{}", case.description);
+        }
     }
 }
