@@ -121,21 +121,30 @@ impl Worker {
         }
     }
 
-    fn status(&self) -> MediaStatus {
+    fn status(&self, media: &MediaConfig) -> MediaStatus {
         let present = |files: kwaai_media::Result<Vec<_>>| {
             files.is_ok_and(|f| self.models.missing(f).is_empty())
         };
         MediaStatus {
             available: true,
             worker_running: true,
-            stt_models_present: present(self.models.stt_files(self.media.stt_model())),
-            tts_models_present: present(self.models.tts_files(self.media.tts_voice())),
+            stt_models_present: present(self.models.stt_files(media.stt_model())),
+            tts_models_present: present(self.models.tts_files(media.tts_voice())),
             stt_loaded: lock(&self.stt).is_some(),
             tts_loaded: lock(&self.tts).is_some(),
-            stt_model: self.media.stt_model().into(),
-            tts_voice: self.media.tts_voice().into(),
+            stt_model: media.stt_model().into(),
+            tts_voice: media.tts_voice().into(),
         }
     }
+}
+
+/// `media` with a client's per-request voice in place of the configured one.
+fn with_voice(media: &MediaConfig, voice: Option<String>) -> MediaConfig {
+    let mut m = media.clone();
+    if let Some(v) = voice.filter(|v| !v.is_empty()) {
+        m.tts.voice = Some(v);
+    }
+    m
 }
 
 fn take_if_unused<T>(slot: &Mutex<Option<Arc<T>>>) -> bool {
@@ -212,13 +221,15 @@ impl MediaWorker for Svc {
     ) -> Result<Response<Self::StatusStream>, Status> {
         let (out, rx) = mpsc::channel(OUTPUT_QUEUE);
         let worker = self.0.clone();
-        let fetch = request.into_inner().fetch_models;
+        let req = request.into_inner();
+        let fetch = req.fetch_models;
+        let media = with_voice(&worker.media, req.tts_voice);
         tokio::spawn(async move {
             if fetch {
                 let _one_at_a_time = worker.fetching.lock().await;
                 let progress_out = out.clone();
                 let mut last_pct = u64::MAX;
-                let r = crate::media_cmd::fetch_missing(&worker.media, &mut |file, done, total| {
+                let r = crate::media_cmd::fetch_missing(&media, &mut |file, done, total| {
                     let pct = total.and_then(|t| (done * 100).checked_div(t)).unwrap_or(0);
                     if pct != last_pct {
                         last_pct = pct;
@@ -244,7 +255,7 @@ impl MediaWorker for Svc {
             }
             let _ = out
                 .send(Ok(WorkerOut {
-                    body: Some(worker_out::Body::Status(worker.status())),
+                    body: Some(worker_out::Body::Status(worker.status(&media))),
                 }))
                 .await;
         });
@@ -567,4 +578,51 @@ pub fn say_to_file(
     w.finalize()?;
     println!("wrote {}", out.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn worker(models: &std::path::Path, media: MediaConfig) -> Worker {
+        Worker {
+            media,
+            models: ModelSet::new(models.to_path_buf()),
+            stt: Mutex::new(None),
+            tts: Mutex::new(None),
+            loading: Mutex::new(()),
+            last_used: Mutex::new(Instant::now()),
+            fetching: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[test]
+    fn a_requested_voice_replaces_the_configured_one() {
+        let media = MediaConfig::default();
+        assert_eq!(
+            with_voice(&media, Some("bm_george".into())).tts_voice(),
+            "bm_george"
+        );
+        assert_eq!(with_voice(&media, Some(String::new())), media);
+        assert_eq!(with_voice(&media, None), media);
+    }
+
+    #[test]
+    fn status_describes_the_requested_voice() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path(), MediaConfig::default());
+        for f in w.models.tts_files(w.media.tts_voice()).unwrap() {
+            let p = dir.path().join(&f.dest);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+        }
+
+        assert!(w.status(&w.media).tts_models_present);
+        let other = w.status(&with_voice(&w.media, Some("bm_george".into())));
+        assert!(!other.tts_models_present);
+        assert_eq!(other.tts_voice, "bm_george");
+        // A name that is not a single path component is never "present".
+        let bad = w.status(&with_voice(&w.media, Some("../x".into())));
+        assert!(!bad.tts_models_present);
+    }
 }
