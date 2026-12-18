@@ -302,6 +302,17 @@ pub fn is_circuit(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
 }
 
+/// Whether a connection runs over a relay circuit — the one test for
+/// "relayed" that every behaviour and the service share.
+///
+/// `local_addr` is our end of an inbound connection and `None` for an
+/// outbound one. An outbound circuit names the relay in the address we
+/// dialled; an inbound one names it only in our local (circuit listener)
+/// address, because its send-back address is a bare `/p2p/<peer>`.
+pub fn is_relayed(local_addr: Option<&Multiaddr>, remote_addr: &Multiaddr) -> bool {
+    local_addr.is_some_and(is_circuit) || is_circuit(remote_addr)
+}
+
 /// Whether `addr` names its first hop by DNS name rather than IP.
 pub fn is_dns_hosted(addr: &Multiaddr) -> bool {
     matches!(
@@ -514,6 +525,22 @@ mod tests {
 
     fn ma(s: &str) -> Multiaddr {
         s.parse().expect("test multiaddr should parse")
+    }
+
+    #[test]
+    fn is_relayed_sees_a_circuit_at_either_end() {
+        let relay =
+            "/ip4/1.2.3.4/tcp/4001/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        let peer = "/p2p/12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRcw3UERE";
+        let circuit = ma(&format!("{relay}/p2p-circuit{peer}"));
+        let listener = ma(&format!("{relay}/p2p-circuit"));
+        let direct = ma(&format!("/ip4/5.6.7.8/tcp/4001{peer}"));
+        // Outbound: the dialled address names the relay.
+        assert!(is_relayed(None, &circuit));
+        assert!(!is_relayed(None, &direct));
+        // Inbound: only our circuit listener does; the send-back address is bare.
+        assert!(is_relayed(Some(&listener), &ma(peer)));
+        assert!(!is_relayed(Some(&ma("/ip4/0.0.0.0/tcp/4001")), &direct));
     }
 
     fn v4(s: &str) -> Ipv4Addr {
