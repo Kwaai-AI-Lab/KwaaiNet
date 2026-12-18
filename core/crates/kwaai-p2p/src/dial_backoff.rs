@@ -59,10 +59,19 @@ pub enum Cause {
 /// nothing: the peer's working path was never tested, and the direct addresses
 /// beside a circuit are usually a NATed peer's LAN address or stale NAT port,
 /// whose failure is no news. Wrong-peer answers are about the address.
+///
+/// An attempt our own host had no route for (`NetworkUnreachable`) was never
+/// sent, so it is left out rather than silencing the dial: a node without IPv6
+/// would otherwise never back off a peer that also advertises an IPv6 address.
+/// A dial whose every attempt had no route (a local outage) says nothing.
 pub fn classify(error: &DialError) -> Verdict {
-    let verdicts: Vec<Verdict> = attempt_verdicts(error)
-        .into_iter()
-        .map(|(_, v)| v)
+    let DialError::Transport(attempts) = error else {
+        return Verdict::Ignore;
+    };
+    let verdicts: Vec<Verdict> = attempts
+        .iter()
+        .filter(|(_, e)| !no_local_route(e))
+        .map(|(_, e)| classify_attempt(e))
         .collect();
     if verdicts.is_empty() || verdicts.contains(&Verdict::Ignore) {
         Verdict::Ignore
@@ -86,7 +95,35 @@ pub fn attempt_verdicts(error: &DialError) -> Vec<(Multiaddr, Verdict)> {
 }
 
 fn classify_attempt(error: &TransportError<std::io::Error>) -> Verdict {
+    if no_local_route(error) {
+        return Verdict::Ignore;
+    }
     classify_text(&chain_text(error))
+}
+
+/// Whether the attempt failed because this host has no route to the address's
+/// network (`ENETUNREACH`). That is about us, not the target. `HostUnreachable`
+/// is not included: routers send it for real remote hosts that are down.
+/// `io::Error::source` skips a custom error's own frame, so `get_ref` is
+/// followed as well.
+fn no_local_route(error: &TransportError<std::io::Error>) -> bool {
+    let TransportError::Other(io) = error else {
+        return false;
+    };
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(io);
+    while let Some(err) = cur {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::NetworkUnreachable {
+                return true;
+            }
+            if let Some(inner) = io.get_ref() {
+                cur = Some(inner);
+                continue;
+            }
+        }
+        cur = err.source();
+    }
+    false
 }
 
 /// One address's error, with its whole source chain.
@@ -324,6 +361,11 @@ mod tests {
         Box::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
     }
 
+    fn io_kind(kind: std::io::ErrorKind) -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(std::io::Error::from(kind))
+    }
+
+    const IPV6: &str = "/ip6/2001:db8::1/tcp/8000";
     const CIRCUIT_A: &str = "/ip4/198.51.100.1/tcp/8000/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN/p2p-circuit";
     const CIRCUIT_B: &str = "/ip4/198.51.100.2/tcp/8000/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN/p2p-circuit";
     const DIRECT: &str = "/ip4/198.51.100.3/tcp/8000";
@@ -576,6 +618,58 @@ mod tests {
             attempt(CIRCUIT_A, relay(ConnectError::NoReservation)),
         ]);
         assert_eq!(classify(&gone_and_refused), Verdict::Failed);
+    }
+
+    #[test]
+    fn no_local_route_says_nothing_about_the_peer() {
+        use std::io::ErrorKind::NetworkUnreachable;
+        // A local outage: every attempt had no route.
+        let outage = DialError::Transport(vec![
+            attempt(DIRECT, io_kind(NetworkUnreachable)),
+            attempt(IPV6, io_kind(NetworkUnreachable)),
+        ]);
+        assert_eq!(classify(&outage), Verdict::Ignore);
+        assert_eq!(attempt_verdicts(&outage)[0].1, Verdict::Ignore);
+        // As the OS reports it, a raw errno, not a constructed kind.
+        #[cfg(target_os = "linux")]
+        const ENETUNREACH: i32 = 101;
+        #[cfg(not(target_os = "linux"))]
+        const ENETUNREACH: i32 = 51;
+        let os = std::io::Error::from_raw_os_error(ENETUNREACH);
+        assert_eq!(os.kind(), NetworkUnreachable, "{os}");
+        let raw = DialError::Transport(vec![attempt(DIRECT, Box::new(os))]);
+        assert_eq!(classify(&raw), Verdict::Ignore);
+        let mut b = DialBackoff::default();
+        let p = peer();
+        let t0 = Instant::now();
+        b.record_failure(p, classify(&outage), Cause::Dial, t0);
+        assert_eq!(b.remaining(&p, t0), None, "an outage opens no window");
+    }
+
+    #[test]
+    fn an_unroutable_address_does_not_silence_the_rest_of_the_dial() {
+        use std::io::ErrorKind::NetworkUnreachable;
+        // A node without IPv6 dialing a dual-stack peer that is down.
+        let v6_and_refused = DialError::Transport(vec![
+            attempt(IPV6, io_kind(NetworkUnreachable)),
+            attempt(DIRECT, refused()),
+        ]);
+        assert_eq!(classify(&v6_and_refused), Verdict::Failed);
+        let v6_and_gone = DialError::Transport(vec![
+            attempt(IPV6, io_kind(NetworkUnreachable)),
+            attempt(CIRCUIT_A, relay(ConnectError::NoReservation)),
+        ]);
+        assert_eq!(classify(&v6_and_gone), Verdict::Gone);
+    }
+
+    #[test]
+    fn host_unreachable_still_counts_against_the_peer() {
+        // Routers send this for real remote hosts that are down.
+        let dial = DialError::Transport(vec![attempt(
+            DIRECT,
+            io_kind(std::io::ErrorKind::HostUnreachable),
+        )]);
+        assert_eq!(classify(&dial), Verdict::Failed);
     }
 
     #[test]
