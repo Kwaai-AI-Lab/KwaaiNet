@@ -419,7 +419,14 @@ fn run_tts(worker: Arc<Worker>, task: TtsTask, inbound: Streaming<WorkerIn>, out
             let speed = task.speed.or(worker.media.tts.speed);
             let rate = engine.sample_rate();
             let mut spoken: u64 = 0;
-            let mut text = Speakable::new();
+            let quick = task
+                .quick_start
+                .unwrap_or_else(|| worker.media.tts_quick_start());
+            let mut text = if quick {
+                Speakable::quick_start()
+            } else {
+                Speakable::new()
+            };
             while let Some((piece, end)) = input.blocking_recv() {
                 let mut sentences = text.push(&piece);
                 if end {
