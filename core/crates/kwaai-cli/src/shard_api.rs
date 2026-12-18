@@ -28,7 +28,7 @@ use tokio::sync::Mutex;
 
 use crate::block_rpc::{token_ids_to_bytes, InferenceRequest, PayloadType, SamplingParams};
 use crate::cli::ShardApiArgs;
-use crate::config::KwaaiNetConfig;
+use crate::config::{KwaaiNetConfig, LocalRoute};
 use crate::display::*;
 use crate::hf;
 use crate::shard_cmd::{
@@ -66,6 +66,8 @@ struct AppState {
     prefill_chunk: usize,
     our_peer_id: PeerId,
     route: crate::routing::RouteMode,
+    /// `shard.local_route`, read when the API starts.
+    local_route: LocalRoute,
     /// When set, use llama.cpp GPU inference instead of P2P chain.
     /// Only populated when: llama-cpp feature + all blocks local + GGUF available.
     #[cfg(feature = "llama-cpp")]
@@ -252,7 +254,7 @@ async fn run_inference(
         state.total_blocks,
         &failed_peers,
         &unreached,
-        Some(&state.our_peer_id),
+        Some((&state.our_peer_id, state.local_route)),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -321,7 +323,7 @@ async fn run_inference(
                     state.total_blocks,
                     &failed_peers,
                     &unreached,
-                    Some(&state.our_peer_id),
+                    Some((&state.our_peer_id, state.local_route)),
                 ) {
                     Ok(new_path) => {
                         pinned_path = new_path;
@@ -725,7 +727,7 @@ fn detect_gguf_path(
         total_blocks,
         &none,
         &none,
-        Some(our_peer_id),
+        Some((our_peer_id, LocalRoute::Neutral)),
     )
     .is_ok();
 
@@ -938,7 +940,11 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     // Detect llama.cpp fast path (full model on this node + GGUF available)
     #[cfg(feature = "llama-cpp")]
     let llama_model: Option<Arc<LlamaModelHolder>> = {
-        match detect_gguf_path(&chain, total_blocks, &our_peer_id, &args, &model_ref) {
+        // `shard.local_route: never` rules out running the model here too.
+        let gguf = (cfg.shard.local_route() != LocalRoute::Never)
+            .then(|| detect_gguf_path(&chain, total_blocks, &our_peer_id, &args, &model_ref))
+            .flatten();
+        match gguf {
             Some(gguf_path) => {
                 print_info(&format!("Loading llama.cpp model: {}", gguf_path.display()));
                 match crate::llama_local::load_model(&gguf_path) {
@@ -973,6 +979,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         prefill_chunk: crate::shard_cmd::prefill_chunk_tokens_for_model(&model_dir),
         our_peer_id,
         route: crate::routing::RouteMode::resolve(None, &cfg),
+        local_route: cfg.shard.local_route(),
         #[cfg(feature = "llama-cpp")]
         llama_model,
     });
