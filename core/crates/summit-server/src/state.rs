@@ -14,10 +14,22 @@ pub struct AppState {
     pub signing_key: SigningKey,
     /// DID of the summit server's own issuer identity
     pub issuer_did: String,
+    /// Per-IP budget for `POST /api/register/begin` (finding F-017: each
+    /// begin inserts a Postgres row, so an anonymous flood grows the table
+    /// one row per request).
+    pub register_limiter: std::sync::Mutex<BeginRateLimiter>,
+    /// Per-IP budget for `POST /api/auth/begin` (same finding).
+    pub auth_limiter: std::sync::Mutex<BeginRateLimiter>,
 }
 
 impl AppState {
-    pub fn new(webauthn: Arc<Webauthn>, db: Pool, signing_key: SigningKey) -> Self {
+    pub fn new(
+        webauthn: Arc<Webauthn>,
+        db: Pool,
+        signing_key: SigningKey,
+        begin_window: std::time::Duration,
+        begin_max: u32,
+    ) -> Self {
         // The issuer DID is a did:web pointing to the RP origin, or a fixed identifier.
         // For simplicity we encode the public key as a did:key.
         let verifying_key = signing_key.verifying_key();
@@ -33,6 +45,8 @@ impl AppState {
             db,
             signing_key,
             issuer_did,
+            register_limiter: std::sync::Mutex::new(BeginRateLimiter::new(begin_window, begin_max)),
+            auth_limiter: std::sync::Mutex::new(BeginRateLimiter::new(begin_window, begin_max)),
         }
     }
 }
@@ -54,6 +68,11 @@ pub struct BeginRateLimiter {
     hits: std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>,
 }
 
+/// Bounded: once the map holds more IPs than this, windows that have
+/// already rolled are dropped, so a rotating source of addresses cannot
+/// grow the map without limit.
+const PRUNE_THRESHOLD: usize = 1024;
+
 impl BeginRateLimiter {
     /// A limiter allowing `max` begins per IP per `window`.
     pub fn new(window: std::time::Duration, max: u32) -> Self {
@@ -64,13 +83,27 @@ impl BeginRateLimiter {
         }
     }
 
-    /// Would a begin from `ip` at `now` be allowed? Counts it either way.
+    /// Would a begin from `ip` at `now` be allowed? Counts it either way —
+    /// a refused request frees no slot, but spends none either.
     ///
-    /// Placeholder so the table-driven tests land red first (today there is
-    /// no limiting — every begin inserts its row); the window logic arrives
-    /// in the next commit.
-    pub fn check(&mut self, _ip: std::net::IpAddr, _now: std::time::Instant) -> bool {
-        true
+    /// Fixed window: the first request from an IP opens a window, at most
+    /// `max` requests fit inside it, and the window closes `window` after
+    /// it opened (a request at exactly the edge opens the next one).
+    pub fn check(&mut self, ip: std::net::IpAddr, now: std::time::Instant) -> bool {
+        if self.hits.len() > PRUNE_THRESHOLD {
+            self.hits
+                .retain(|_, (start, _)| now.duration_since(*start) < self.window);
+        }
+        match self.hits.get_mut(&ip) {
+            Some((start, count)) if now.duration_since(*start) < self.window => {
+                *count += 1;
+                *count <= self.max
+            }
+            _ => {
+                self.hits.insert(ip, (now, 1));
+                true
+            }
+        }
     }
 }
 
@@ -125,8 +158,7 @@ mod f017_tests {
             },
             LimiterCase {
                 description: "a different IP is not affected",
-                checks: std::iter::repeat((a, std::time::Duration::ZERO))
-                    .take(11)
+                checks: std::iter::repeat_n((a, std::time::Duration::ZERO), 11)
                     .chain(std::iter::once((b, std::time::Duration::ZERO)))
                     .collect(),
                 expect: {
@@ -139,9 +171,7 @@ mod f017_tests {
             // Negative: the flood is what the limiter exists to refuse.
             LimiterCase {
                 description: "max+1 refused in the same window",
-                checks: std::iter::repeat((a, std::time::Duration::ZERO))
-                    .take(11)
-                    .collect(),
+                checks: std::iter::repeat_n((a, std::time::Duration::ZERO), 11).collect(),
                 expect: {
                     let mut v = vec![true; 11];
                     v[10] = false;
@@ -152,8 +182,7 @@ mod f017_tests {
             // edge and a new window admits again.
             LimiterCase {
                 description: "exactly max allowed, next window resets",
-                checks: std::iter::repeat((a, std::time::Duration::ZERO))
-                    .take(10)
+                checks: std::iter::repeat_n((a, std::time::Duration::ZERO), 10)
                     .chain([(a, w), (a, w + std::time::Duration::from_secs(1))])
                     .collect(),
                 expect: {
@@ -167,9 +196,7 @@ mod f017_tests {
             // map counts attempts within the window, not successes.
             LimiterCase {
                 description: "refusals keep coming until the window rolls",
-                checks: std::iter::repeat((a, std::time::Duration::ZERO))
-                    .take(13)
-                    .collect(),
+                checks: std::iter::repeat_n((a, std::time::Duration::ZERO), 13).collect(),
                 expect: {
                     let mut v = vec![true; 10];
                     v.extend(vec![false; 3]);
