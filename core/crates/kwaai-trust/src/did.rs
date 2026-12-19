@@ -56,11 +56,36 @@ pub fn ed25519_key_to_did_key(key: &[u8; 32]) -> String {
 /// Extract the raw 32-byte Ed25519 public key from a `did:key:z…` DID whose
 /// multicodec is `ed25519-pub` (finding F-016).
 ///
-/// Placeholder replicating today's behaviour — no did:key verification
-/// method can be resolved at all — so the table below lands red first; the
-/// parser arrives in the next commit.
-pub fn did_key_ed25519_bytes(_did: &str) -> Option<[u8; 32]> {
-    None
+/// This is the issuer shape the summit server uses; without it, genuine
+/// summit VCs cannot be verified while self-minted `did:peer` ones can —
+/// the exact inversion of the trust the VC system is meant to carry.
+///
+/// Returns `None` for any other multicodec (e.g. X25519's `0xec 0x01`),
+/// non-base58btc input, or a payload that is not exactly
+/// `0xed 0x01` + 32 bytes.
+pub fn did_key_ed25519_bytes(did: &str) -> Option<[u8; 32]> {
+    let encoded = did.strip_prefix("did:key:z")?;
+    let decoded = bs58::decode(encoded).into_vec().ok()?;
+    if decoded.len() != 2 + 32 || decoded[0] != 0xed || decoded[1] != 0x01 {
+        return None;
+    }
+    decoded[2..34].try_into().ok()
+}
+
+/// Resolve a DID of either supported form to its raw Ed25519 public key
+/// (finding F-016).
+///
+/// Both spellings of the *same* key — `did:key:z…` (issuer-issued, the
+/// summit shape) and `did:peer:…` (node-issued, a PeerId embedding the key)
+/// — resolve to the same 32 bytes. Signature verification, issuer pinning
+/// and issuer-field agreement all compare keys, so a DID's spelling cannot
+/// change what it is trusted for.
+pub fn ed25519_key_of_did(did: &str) -> Option<[u8; 32]> {
+    if let Some(key) = did_key_ed25519_bytes(did) {
+        return Some(key);
+    }
+    let peer_id = did_to_peer_id(did)?;
+    extract_ed25519_bytes(&peer_id)
 }
 
 /// Returns `true` if the given DID string corresponds to the given `PeerId`
@@ -209,8 +234,14 @@ mod tests {
                 "wrong multicodec (X25519)",
                 format!(
                     "did:key:z{}",
-                    bs58::encode([0xec_u8, 0x01].iter().chain(key.iter()).copied().collect::<Vec<u8>>())
-                        .into_string()
+                    bs58::encode(
+                        [0xec_u8, 0x01]
+                            .iter()
+                            .chain(key.iter())
+                            .copied()
+                            .collect::<Vec<u8>>()
+                    )
+                    .into_string()
                 ),
                 None,
             ),
@@ -220,12 +251,25 @@ mod tests {
             ("no z multibase prefix", "did:key:ed01".to_string(), None),
             (
                 "payload shorter than a key",
-                format!("did:key:z{}", bs58::encode([0xed_u8, 0x01, 0x02]).into_string()),
+                format!(
+                    "did:key:z{}",
+                    bs58::encode([0xed_u8, 0x01, 0x02]).into_string()
+                ),
                 None,
             ),
             (
                 "did:peer form is not a did:key",
-                format!("did:peer:{}", bs58::encode([0xed_u8, 0x01].iter().chain(key.iter()).copied().collect::<Vec<u8>>()).into_string()),
+                format!(
+                    "did:peer:{}",
+                    bs58::encode(
+                        [0xed_u8, 0x01]
+                            .iter()
+                            .chain(key.iter())
+                            .copied()
+                            .collect::<Vec<u8>>()
+                    )
+                    .into_string()
+                ),
                 None,
             ),
             ("empty string", String::new(), None),
