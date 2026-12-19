@@ -36,7 +36,21 @@ was not, and should be read that way.
 
 ### 2.1 No record validators — any peer can write any key, on every native node
 
-**Status: open. Highest-priority item in this document.**
+**Status: closed for peer-keyed records (F-009 fix, `fix/f-009-dht-record-validators`).**
+`StoreRequest` carries a parallel `signatures` array (protobuf field 8, unknown
+to hivemind's Python reader, which skips it); `server.rs → handle_store`
+validates every element whose subkey msgpack-decodes to a base58 PeerId — the
+signing key is recovered from the subkey's identity multihash, never from the
+client — and rejects unsigned or wrongly-signed elements (`store_ok = false`,
+nothing stored). `announce.rs → sign_records` signs every element with the
+node's identity key, tombstones included; the kill-switch
+`KWAAI_DHT_REQUIRE_SIGNED_RECORDS=0` restores the old behavior for a
+mixed-version fleet during an upgrade window. **Still open:** catalog subkeys
+(`_petals.models` names a model prefix, not a peer) carry no identity to bind
+to and pass unvalidated — their value format is a published wire format that
+cannot change unilaterally.
+
+**Status before the fix: highest-priority item in this document.**
 
 Hivemind gates DHT writes behind a `RecordValidator`. This port does not
 implement one, and says so honestly (`kwaai-hivemind-dht/src/server.rs:8`):

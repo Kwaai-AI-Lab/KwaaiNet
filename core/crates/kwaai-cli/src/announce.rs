@@ -884,13 +884,19 @@ fn tombstone_blocks(
 /// the receiving node's validator checks against the key recoverable from
 /// `subkeys[i]`.
 ///
-/// Placeholder so the table-driven tests land red first (today records go
-/// out unsigned — no validator exists on the receiving side either); the
-/// signing arrives in the next commit.
+/// Every element is signed, catalog subkeys included — uniform on the wire,
+/// and a future policy can tighten the catalog without a format change.
 pub fn sign_records(
-    _records: &mut [StoreRequest],
-    _keypair: &libp2p::identity::Keypair,
+    records: &mut [StoreRequest],
+    keypair: &libp2p::identity::Keypair,
 ) -> Result<()> {
+    let signer = keypair
+        .clone()
+        .try_into_ed25519()
+        .map_err(|_| anyhow::anyhow!("node identity key is not Ed25519"))?;
+    for record in records {
+        record.signatures = record.values.iter().map(|v| signer.sign(v)).collect();
+    }
     Ok(())
 }
 
@@ -1852,11 +1858,16 @@ mod tests {
     fn tombstone_replaces_the_live_record_in_a_real_store() {
         use kwaai_hivemind_dht::DHTStorage;
 
-        let p = peer();
+        // F-009: records under a peer subkey must be signed by that peer —
+        // the store validates them, so this test walks the production path
+        // (keypair-owned peer id, records signed) rather than a fixed one.
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        let p = keypair.public().to_peer_id();
         let info = server_info(None);
         let storage = DHTStorage::new(PeerId::random());
 
-        let announced = build_announce_records(&ctx(p), &info).unwrap();
+        let mut announced = build_announce_records(&ctx(p), &info).unwrap();
+        sign_records(&mut announced, &keypair).unwrap();
         assert!(
             storage.handle_store(announced[0].clone()).store_ok[0],
             "the announce must be accepted"
@@ -1866,6 +1877,7 @@ mod tests {
         // rejected; the real re-announce loop is 300 s apart. Nudge past it the
         // way wall-clock time does.
         let mut withdrawn = build_unannounce_records(&ctx(p), &info).unwrap();
+        sign_records(&mut withdrawn, &keypair).unwrap();
         for exp in &mut withdrawn[0].expiration_time {
             *exp += 1.0;
         }

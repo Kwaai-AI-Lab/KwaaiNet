@@ -38,10 +38,7 @@
 /// Whether the env var opts this node out of record validation.
 /// Pure parse of the variable's value, so the table can test it directly.
 pub fn validation_required_from(var: Option<&str>) -> bool {
-    match var {
-        Some("0") | Some("false") | Some("no") => false,
-        _ => true,
-    }
+    !matches!(var, Some("0") | Some("false") | Some("no"))
 }
 
 /// Whether this node requires signed records. The kill-switch for a
@@ -64,15 +61,54 @@ pub fn validation_required() -> bool {
 ///   (see the module docs — the catalog keys' value formats are a published
 ///   wire format).
 ///
-/// Placeholder so the table-driven tests below land red first (today there is
-/// no validation at all — every element stores); the verification arrives in
-/// the next commit.
 pub fn validate_element(
-    _subkey: &[u8],
-    _value: &[u8],
-    _signature: Option<&[u8]>,
+    subkey: &[u8],
+    value: &[u8],
+    signature: Option<&[u8]>,
 ) -> Result<(), String> {
-    Ok(())
+    // Only a msgpack *string* can name a peer; announce subkeys are
+    // `msgpack(peer_id_base58)`. Anything else is a catalog or opaque
+    // subkey — no identity to bind to.
+    let Ok(subkey_str) = rmp_serde::from_slice::<String>(subkey) else {
+        return Ok(());
+    };
+    let Ok(peer_id) = subkey_str.parse::<libp2p::PeerId>() else {
+        return Ok(());
+    };
+    // The subkey names a peer: the record must be signed by that peer.
+    let node_key = extract_ed25519_bytes(&peer_id).ok_or_else(|| {
+        "record rejected: subkey names a peer whose Ed25519 key cannot be recovered".to_string()
+    })?;
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&node_key)
+        .map_err(|_| "record rejected: subkey names an unusable Ed25519 key".to_string())?;
+    let signature = match signature.filter(|s| !s.is_empty()) {
+        Some(sig) => sig,
+        None => return Err("record rejected: unsigned (peer subkey)".to_string()),
+    };
+    let signature = ed25519_dalek::Signature::from_slice(signature)
+        .map_err(|_| "record rejected: signature is malformed".to_string())?;
+    use ed25519_dalek::Verifier as _;
+    verifying_key
+        .verify(value, &signature)
+        .map_err(|_| "record rejected: signature does not verify".to_string())
+}
+
+/// Extract the raw 32-byte Ed25519 public key from a libp2p PeerId.
+///
+/// Twin of `kwaai_trust::extract_ed25519_bytes` — kept local so the DHT
+/// crate does not pull kwaai-trust's dependency tree; the two must not
+/// drift (both are covered by their crates' tables).
+pub fn extract_ed25519_bytes(peer_id: &libp2p::PeerId) -> Option<[u8; 32]> {
+    let bytes = peer_id.to_bytes();
+    // An Ed25519 PeerId is an identity multihash of
+    // protobuf{ key_type=Ed25519(0x08 0x01), data(0x12) len 32(0x20) }.
+    for i in 0..bytes.len().saturating_sub(35) {
+        if bytes[i] == 0x08 && bytes[i + 1] == 0x01 && bytes[i + 2] == 0x12 && bytes[i + 3] == 0x20
+        {
+            return bytes[i + 4..i + 36].try_into().ok();
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -371,6 +371,9 @@ impl NativeNode {
             None => vec![],
         };
         records.extend(build_announce_records(ctx, server_info)?);
+        // F-009: sign before the local store too — an upgraded node's own
+        // validator would reject its own unsigned records.
+        crate::announce::sign_records(&mut records, &self.identity)?;
         for record in &records {
             self.storage.handle_store(record.clone());
         }
@@ -395,13 +398,17 @@ impl NativeNode {
         server_info: &DHTServerInfo,
         bootstrap_peers: &[String],
     ) {
-        let records = match build_unannounce_records(ctx, server_info) {
+        let mut records = match build_unannounce_records(ctx, server_info) {
             Ok(r) => r,
             Err(e) => {
                 warn!("Unannounce: failed to build records: {e}");
                 return;
             }
         };
+        // F-009: tombstones are peer-keyed records like any other.
+        if let Err(e) = crate::announce::sign_records(&mut records, &self.identity) {
+            warn!("Unannounce: could not sign records: {e}");
+        }
         for record in &records {
             self.storage.handle_store(record.clone());
         }
