@@ -347,6 +347,29 @@ pub async fn bind_node(
 }
 
 // ---------------------------------------------------------------------------
+// Node binding (finding F-015)
+// ---------------------------------------------------------------------------
+
+/// Verify that the requester controls the node named by `node_did`, by
+/// checking an Ed25519 signature over the binding challenge with the node's
+/// own libp2p identity key.
+///
+/// Placeholder so the table-driven tests below land red first (today
+/// `bind_node` checks only that the DID *starts with* `did:peer:` and then
+/// mints the credential — no proof of control exists); the verification
+/// arrives in the next commit.
+pub(crate) fn verify_binding_signature(
+    _node_did: &str,
+    _challenge: &[u8],
+    _signature: &[u8],
+) -> Result<(), String> {
+    if !_node_did.starts_with("did:peer:") {
+        return Err("node_did must be a did:peer: identifier".to_string());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Health
 // ---------------------------------------------------------------------------
 
@@ -365,4 +388,163 @@ fn compute_tier(vc_strings: &[String]) -> String {
         .filter_map(|s| serde_json::from_str(s).ok())
         .collect();
     TrustScore::from_credentials(&vcs).tier_label().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Tests — F-015: binding signature verification
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod f015_tests {
+    use super::*;
+    use kwaai_trust::{peer_id_to_did, Keypair, PeerId};
+
+    /// One row of the binding-verification table.
+    struct BindCase {
+        description: &'static str,
+        node_did: String,
+        challenge: Vec<u8>,
+        signature: Vec<u8>,
+        /// Ok(()) — accepted; Err(fragment) — refused, reason containing it.
+        expect: Result<(), &'static str>,
+    }
+
+    fn did_of(keypair: &Keypair) -> String {
+        peer_id_to_did(&keypair.public().to_peer_id())
+    }
+
+    fn signed_with(keypair: &Keypair, challenge: &[u8]) -> Vec<u8> {
+        keypair.clone().try_into_ed25519().unwrap().sign(challenge)
+    }
+
+    fn challenge_32() -> Vec<u8> {
+        (0u8..32).collect()
+    }
+
+    fn bind_cases() -> Vec<BindCase> {
+        let node = Keypair::generate_ed25519();
+        let node_did = did_of(&node);
+        let challenge = challenge_32();
+
+        // Positive: the node's key over the challenge.
+        let ok = signed_with(&node, &challenge);
+        // A second node binding the same challenge.
+        let node2 = Keypair::generate_ed25519();
+        let ok2 = signed_with(&node2, &challenge);
+        // Negative: a different key, and the right key over the wrong bytes.
+        let impostor = signed_with(&Keypair::generate_ed25519(), &challenge);
+        let wrong_bytes = signed_with(&node, b"a different challenge");
+        // A PeerId that is not an identity-multihash of an Ed25519 key
+        // (SHA-256 style, as pre-Ed25519 RSA PeerIds are): valid PeerId,
+        // no extractable key.
+        let mut hashed = vec![0x12u8, 0x20];
+        hashed.extend_from_slice(&[0x33u8; 32]);
+        let hashed_did =
+            peer_id_to_did(&PeerId::from_bytes(&hashed).expect("valid multihash PeerId"));
+
+        vec![
+            // Positive.
+            BindCase {
+                description: "the node's key signs the challenge",
+                node_did: node_did.clone(),
+                challenge: challenge.clone(),
+                signature: ok,
+                expect: Ok(()),
+            },
+            BindCase {
+                description: "a second node signs the same challenge",
+                node_did: did_of(&node2),
+                challenge: challenge.clone(),
+                signature: ok2,
+                expect: Ok(()),
+            },
+            // Negative: control is exactly what these rows deny.
+            BindCase {
+                description: "a different key's signature",
+                node_did: node_did.clone(),
+                challenge: challenge.clone(),
+                signature: impostor,
+                expect: Err("signature"),
+            },
+            BindCase {
+                description: "signature over a different challenge",
+                node_did: node_did.clone(),
+                challenge: challenge.clone(),
+                signature: wrong_bytes,
+                expect: Err("signature"),
+            },
+            // Boundary: the pure function treats the challenge as opaque
+            // bytes (the server always issues 32).
+            BindCase {
+                description: "empty challenge, correctly signed",
+                node_did: node_did.clone(),
+                challenge: vec![],
+                signature: signed_with(&node, &[]),
+                expect: Ok(()),
+            },
+            BindCase {
+                description: "all-zero signature",
+                node_did: node_did.clone(),
+                challenge: challenge.clone(),
+                signature: vec![0u8; 64],
+                expect: Err("signature"),
+            },
+            // Corner: malformed inputs of every shape.
+            BindCase {
+                description: "63-byte signature",
+                node_did: node_did.clone(),
+                challenge: challenge.clone(),
+                signature: vec![0u8; 63],
+                expect: Err("malformed"),
+            },
+            BindCase {
+                description: "65-byte signature",
+                node_did: node_did.clone(),
+                challenge: challenge.clone(),
+                signature: vec![0u8; 65],
+                expect: Err("malformed"),
+            },
+            BindCase {
+                description: "not a did:peer identifier",
+                node_did: "did:key:z6MkhaXgBZDvotDkL5LZ".to_string(),
+                challenge: challenge.clone(),
+                signature: vec![0u8; 64],
+                expect: Err("did:peer"),
+            },
+            BindCase {
+                description: "did:peer with invalid base58",
+                node_did: "did:peer:0OIl".to_string(),
+                challenge: challenge.clone(),
+                signature: vec![0u8; 64],
+                expect: Err("valid PeerId"),
+            },
+            BindCase {
+                description: "PeerId that encodes no Ed25519 key",
+                node_did: hashed_did,
+                challenge: challenge.clone(),
+                signature: vec![0u8; 64],
+                expect: Err("Ed25519"),
+            },
+        ]
+    }
+
+    #[test]
+    fn verify_binding_signature_table() {
+        for case in bind_cases() {
+            let got = verify_binding_signature(&case.node_did, &case.challenge, &case.signature);
+            let label = case.description;
+            match case.expect {
+                Ok(()) => {
+                    assert!(got.is_ok(), "{label}: was refused: {got:?}");
+                }
+                Err(fragment) => {
+                    let err = got.err().unwrap_or_else(|| panic!("{label}: was allowed"));
+                    assert!(
+                        err.contains(fragment),
+                        "{label}: {err:?} lacks {fragment:?}"
+                    );
+                }
+            }
+        }
+    }
 }
