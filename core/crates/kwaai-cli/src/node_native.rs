@@ -70,8 +70,22 @@ use crate::node::SigHup;
 /// timeout of its own.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long shutdown waits for an update that is past its download.
+/// How long shutdown may take, from the end of the event loop, before it stops
+/// waiting for an update that is past its download. `kwaainet stop` kills the node 10 s after
+/// SIGTERM.
 const UPDATE_STOP_GRACE: Duration = Duration::from_secs(8);
+
+/// How long shutdown spends retracting this node's records.
+///
+/// The tombstone is a courtesy: the records expire on their own. Delivering it
+/// is sequential RPCs with a per-request timeout, so with the bootstrap peers
+/// unreachable it can take minutes, and the node would be killed by
+/// `kwaainet stop` (10 s) or systemd (`TimeoutStopSec`: 90 s by default, 30 s
+/// in the NixOS module) instead of exiting. The budget covers the whole round,
+/// spent in order: a slow first peer, or a node serving many blocks, leaves
+/// the later records to expire.
+const UNANNOUNCE_GRACE: Duration = Duration::from_secs(5);
+const _: () = assert!(UNANNOUNCE_GRACE.as_secs() < UPDATE_STOP_GRACE.as_secs());
 
 /// How long to let reachability settle before acting on a change.
 ///
@@ -754,6 +768,7 @@ pub async fn run_native_node(
             }
         }
     }
+    let stopping_since = tokio::time::Instant::now();
 
     // Stopping mid-update: a download gives up at its next chunk, an install
     // before it touches the installed binary.
@@ -770,15 +785,25 @@ pub async fn run_native_node(
     // nothing to retract.
     if config.announce_self {
         info!("Unannouncing from DHT...");
-        node.unannounce(&ctx, &server_info, bootstrap_peers).await;
+        let unannounce = node.unannounce(&ctx, &server_info, bootstrap_peers);
+        if tokio::time::timeout(UNANNOUNCE_GRACE, unannounce)
+            .await
+            .is_err()
+        {
+            warn!(
+                "Unannounce did not finish within {} s; the records will expire on their own",
+                UNANNOUNCE_GRACE.as_secs()
+            );
+        }
     }
     node.shutdown().await;
 
     // A swap already under way cannot be interrupted, and `kwaainet stop`
-    // kills us 10 s after SIGTERM: give it most of that, then leave.
+    // kills us 10 s after SIGTERM: give it most of that, counted from the end
+    // of the event loop so the unannounce above comes out of it, then leave.
     if let Some(thread) = update_thread.filter(|t| !t.is_finished()) {
         info!("Waiting for the in-progress update to stop...");
-        let deadline = tokio::time::Instant::now() + UPDATE_STOP_GRACE;
+        let deadline = stopping_since + UPDATE_STOP_GRACE;
         while !thread.is_finished() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
