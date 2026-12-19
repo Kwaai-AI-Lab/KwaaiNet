@@ -415,3 +415,177 @@ fn restart_with_a_corrupt_config_and_no_node_starts_none() {
     home.run(&["restart"]).code(1).stderr_has("parsing");
     assert!(!home.pid_file().exists());
 }
+
+#[test]
+fn status_and_node_health_report_a_running_node() {
+    let home = Home::sealed();
+    let mut reaper = Reaper {
+        home: &home,
+        child: Some(spawn_run_node(&home)),
+        pids: vec![],
+        detached: false,
+    };
+    let pid = reaper.child.as_ref().unwrap().id();
+    wait_until_running(&home, pid, 1);
+
+    let json = home.run(&["status", "--json"]).ok().json();
+    assert_eq!(json["running"], true);
+    assert!(json["uptime_secs"].is_u64(), "{json}");
+    assert!(json["memory_mb"].is_f64(), "{json}");
+    assert_eq!(json["shard_running"], false);
+    home.run(&["status"])
+        .ok()
+        .stdout_has("Status:  Running")
+        .stdout_has(&format!("PID:     {pid}"))
+        .stdout_has(" MB")
+        .stdout_has("Shard:   Not running");
+
+    home.run(&["node-health"])
+        .ok()
+        .stdout_has("kwaainet daemon : ✅ running")
+        .stdout_has("p2p node        : ✅ running")
+        .stdout_has("connected peers : 0")
+        .stdout_has("Ollama (:1)    : ❌ unreachable");
+
+    home.run(&["stop"]).ok();
+    let mut child = reaper.child.take().unwrap();
+    assert!(wait_for(SHUTDOWN, || child
+        .try_wait()
+        .ok()
+        .flatten()
+        .is_some()));
+}
+
+const MAP_REPO: &str = "https://huggingface.co/unsloth/Llama-3.1-8B-Instruct";
+
+/// Ollama has llama3.1:8b; the map serves Llama-3.1-8B-Instruct on two servers.
+fn ollama_and_map() -> support::FakeHttp {
+    let report = serde_json::json!({"model_reports": [{
+        "short_name": "Llama-3.1-8B-Instruct",
+        "dht_prefix": "Llama-3-1-8B-Instruct-hf",
+        "repository": MAP_REPO,
+        "num_blocks": 32,
+        "server_rows": [{}, {}],
+    }]});
+    support::FakeHttp::serve(vec![
+        ("/api/tags", r#"{"models":[{"name":"llama3.1:8b"}]}"#.into()),
+        ("/api/v1/state", report.to_string()),
+    ])
+}
+
+fn yaml(home: &Home) -> serde_yaml::Value {
+    serde_yaml::from_str(&home.read("config.yaml")).unwrap()
+}
+
+/// Without `--model`, start swaps an Ollama ref for the best map match and writes
+/// the model fields to config.yaml; nothing else in the file changes.
+#[test]
+fn start_switches_to_the_map_model_and_persists_only_the_model_fields() {
+    let http = ollama_and_map();
+    let home = Home::sealed_with(&http, "model: qwen2.5:7b\n");
+    let mut reaper = Reaper {
+        home: &home,
+        child: None,
+        pids: vec![],
+        detached: true,
+    };
+    let model_keys = ["model", "model_dht_prefix", "model_repository"];
+    let without_model = |v: serde_yaml::Value| {
+        let mut m = v.as_mapping().unwrap().clone();
+        for k in model_keys {
+            m.remove(k);
+        }
+        m
+    };
+    let before = home.run(&["config", "--json"]).ok().json();
+
+    let out = home
+        .run(&["start", "--daemon", "--no-contribute", "--grpc-port", "0"])
+        .ok()
+        .stdout_has("Switching model  qwen2.5:7b  →  llama3.1:8b")
+        .stdout_has("KwaaiNet daemon started");
+    assert!(http.hit("/api/tags") && http.hit("/api/v1/state"));
+    let pid = started_pid(&out.stdout);
+    reaper.pids.push(pid);
+    wait_until_running(&home, pid, 1);
+
+    let cfg = yaml(&home);
+    assert_eq!(cfg["model"], "llama3.1:8b");
+    assert_eq!(cfg["model_dht_prefix"], "Llama-3-1-8B-Instruct-hf");
+    assert_eq!(cfg["model_repository"], MAP_REPO);
+    let after = home.run(&["config", "--json"]).ok().json();
+    let before: serde_yaml::Value = serde_json::from_value(before).unwrap();
+    let after: serde_yaml::Value = serde_json::from_value(after).unwrap();
+    assert_eq!(without_model(after), without_model(before));
+
+    home.run(&["stop"]).ok();
+    assert!(
+        wait_for(SHUTDOWN, || !alive(pid)),
+        "the daemon outlived stop"
+    );
+    reaper.exited(pid);
+}
+
+/// Pinned, not endorsed: start reads the map and writes config.yaml before it
+/// checks for a running node, so a refused start still changes the model.
+#[test]
+fn a_refused_start_still_applies_the_map_model() {
+    let http = ollama_and_map();
+    let home = Home::sealed_with(&http, "model: qwen2.5:7b\n");
+    let mut reaper = Reaper {
+        home: &home,
+        child: Some(spawn_run_node(&home)),
+        pids: vec![],
+        detached: true,
+    };
+    let pid = reaper.child.as_ref().unwrap().id();
+    wait_until_running(&home, pid, 1);
+
+    home.run(&["start", "--daemon", "--no-contribute"])
+        .code(1)
+        .stdout_has("already running");
+    assert!(http.hit("/api/v1/state"));
+    assert_eq!(yaml(&home)["model"], "llama3.1:8b", "refused, yet written");
+    assert_eq!(home.recorded_pid(), Some(pid));
+
+    home.run(&["stop"]).ok();
+    let mut child = reaper.child.take().unwrap();
+    assert!(wait_for(SHUTDOWN, || child
+        .try_wait()
+        .ok()
+        .flatten()
+        .is_some()));
+}
+
+/// A map with no usable answer leaves the configured model alone and config.yaml unwritten.
+#[test]
+fn start_without_a_usable_map_keeps_the_configured_model() {
+    let ollama = support::FakeHttp::serve(vec![(
+        "/api/tags",
+        r#"{"models":[{"name":"llama3.1:8b"}]}"#.into(),
+    )]);
+    let home = Home::sealed_with(&ollama, "model: qwen2.5:7b\n");
+    let mut reaper = Reaper {
+        home: &home,
+        child: Some(spawn_run_node(&home)),
+        pids: vec![],
+        detached: true,
+    };
+    let pid = reaper.child.as_ref().unwrap().id();
+    wait_until_running(&home, pid, 1);
+    let before = home.read("config.yaml");
+
+    home.run(&["start", "--daemon", "--no-contribute"])
+        .code(1)
+        .stdout_has("Could not reach network map");
+    assert!(ollama.hit("/api/tags"), "start never asked Ollama");
+    assert_eq!(home.read("config.yaml"), before);
+
+    home.run(&["stop"]).ok();
+    let mut child = reaper.child.take().unwrap();
+    assert!(wait_for(SHUTDOWN, || child
+        .try_wait()
+        .ok()
+        .flatten()
+        .is_some()));
+}

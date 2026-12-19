@@ -142,3 +142,37 @@ fn a_writer_folds_every_default_into_the_file() {
         );
     }
 }
+
+#[test]
+fn calibrate_apply_changes_only_blocks() {
+    // `min` never exceeds 8 for a 32-block model, so 99 guarantees a change.
+    let home = Home::sealed();
+    let cfg = home.read("config.yaml") + "blocks: 99\n";
+    std::fs::write(home.file("config.yaml"), cfg).unwrap();
+    let before = effective(&home);
+    let out = home
+        .run(&["calibrate", "--apply", "min"])
+        .ok()
+        .stdout_has("Applied min profile: blocks = ");
+    let applied: u64 = out
+        .stdout
+        .split("blocks = ")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("calibrate prints the applied block count");
+    let after = effective(&home);
+    assert_eq!(changed(&before, &after), set(&["blocks"]));
+    assert_eq!(after["blocks"], applied);
+}
+
+/// Pinned, not endorsed: an unknown profile is reported but still exits 0.
+#[test]
+fn calibrate_with_an_unknown_profile_writes_nothing_and_succeeds() {
+    let home = Home::sealed();
+    let before = home.read("config.yaml");
+    home.run(&["calibrate", "--apply", "huge"])
+        .ok()
+        .stderr_has("Unknown profile 'huge'");
+    assert_eq!(home.read("config.yaml"), before);
+}
