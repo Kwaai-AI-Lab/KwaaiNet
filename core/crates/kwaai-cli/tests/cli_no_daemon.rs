@@ -134,3 +134,32 @@ fn identity_show_ignores_the_configured_identity_key() {
     assert_ne!(shown, configured, "show reports a different identity");
     assert!(home.file("identity.key").exists(), "minted a second key");
 }
+
+#[test]
+fn node_health_reports_a_running_ollama() {
+    let ollama = support::FakeHttp::serve(vec![(
+        "/api/tags",
+        r#"{"models":[{"name":"llama3.1:8b"},{"name":"qwen2.5:7b"}]}"#.into(),
+    )]);
+    let home = Home::sealed_with(&ollama, "");
+    home.run(&["node-health"]).ok().stdout_has(&format!(
+        "Ollama (:{})    : ✅ running (2 model(s) loaded)",
+        ollama.port
+    ));
+    assert!(ollama.hit("/api/tags"));
+}
+
+#[cfg(feature = "storage")]
+#[test]
+fn status_shows_configured_storage_as_not_running() {
+    let home = Home::sealed();
+    let bare = home.run(&["status"]).ok();
+    assert!(!bare.stdout.contains("Storage:"), "{}", bare.stdout);
+    let store = home.file("store");
+    let dir = store.to_str().unwrap();
+    home.run(&["storage", "init", "--data-dir", dir, "--capacity-gb", "1"])
+        .ok();
+    home.run(&["status"])
+        .ok()
+        .stdout_has("Storage: Not running");
+}
