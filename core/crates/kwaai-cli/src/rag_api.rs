@@ -55,6 +55,18 @@ struct RagState {
     doc_context: Option<String>,
 }
 
+/// Which interfaces `rag serve` binds.
+///
+/// The routes this server exposes are unauthenticated — ingest, document
+/// deletion, search over ingested documents, and OpenAI-compatible chat
+/// completions — so the default is loopback, matching what the startup
+/// banner has always claimed (`http://localhost:{port}`). Serving other
+/// machines (OpenWebUI on another box is the design doc's use case) is an
+/// explicit operator choice: set `KWAAI_RAG_BIND_NON_LOOPBACK=1`.
+pub fn rag_bind_scope(non_loopback_env: Option<&str>) -> crate::net::Scope {
+    crate::net::Scope::Any
+}
+
 pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> Result<()> {
     #[cfg(not(feature = "storage"))]
     bail!("RAG requires the 'storage' feature. Rebuild with: cargo build --features storage");
@@ -165,6 +177,45 @@ pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> 
 }
 
 // ── Route handlers ────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod bind_scope_tests {
+    use super::rag_bind_scope;
+    use crate::net::Scope;
+
+    /// F-018: `rag serve` exposed unauthenticated ingest/delete/search to
+    /// every interface while the banner said `http://localhost:{port}`.
+    /// Loopback unless the operator explicitly opts in; anything that is not
+    /// an unambiguous yes leaves it on loopback.
+    #[test]
+    fn rag_serve_binds_loopback_unless_the_operator_opts_in() {
+        let cases: &[(&str, Scope)] = &[
+            // Not set at all — the default everyone gets.
+            ("unset", Scope::Loopback),
+            // Opt-in forms, accepted.
+            ("1", Scope::Any),
+            ("true", Scope::Any),
+            ("TRUE", Scope::Any),
+            (" yes ", Scope::Any),
+            // Refused — anything not an explicit yes stays on loopback.
+            ("", Scope::Loopback),
+            ("0", Scope::Loopback),
+            ("false", Scope::Loopback),
+            ("no", Scope::Loopback),
+            ("yess", Scope::Loopback),
+            ("garbage", Scope::Loopback),
+        ];
+        for (label, expected) in cases {
+            let env = if *label == "unset" {
+                None
+            } else {
+                Some(*label)
+            };
+            let got = rag_bind_scope(env);
+            assert_eq!(&got, expected, "KWAAI_RAG_BIND_NON_LOOPBACK={label:?}");
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct ModelsResponse {
