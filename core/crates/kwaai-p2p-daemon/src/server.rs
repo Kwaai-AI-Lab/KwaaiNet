@@ -1622,7 +1622,11 @@ impl ConnState {
 ///
 /// Matches gogo-protobuf's `DelimitedReader`, which is what the Go daemon and
 /// therefore every existing client speaks.
-async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
+///
+/// Public for the fuzz harness (`kwaainet-fuzz`): this is the parser every
+/// inbound control byte goes through, so it is one of the harness's targets
+/// (P3 in the threat-model plan). Not part of the client-facing API surface.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
     let mut len_bytes = Vec::with_capacity(10);
     let mut byte = [0u8; 1];
 
