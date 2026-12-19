@@ -36,6 +36,21 @@ impl IntoResponse for AppError {
 type ApiResult<T> = Result<Json<T>, AppError>;
 
 // ---------------------------------------------------------------------------
+// DID derivation (finding F-014)
+// ---------------------------------------------------------------------------
+
+/// Derive the subject `did:key:` from the COSE key of the passkey that was
+/// just verified — never from client-asserted bytes.
+///
+/// Placeholder so the table-driven tests land red first (today the DID
+/// comes from `public_key_spki_b64`, unverified client input); the
+/// derivation arrives in the next commit.
+#[allow(dead_code)] // wired into register_complete in the next commit
+fn cose_key_did(_cose: &COSEKey) -> Result<String, anyhow::Error> {
+    Err(anyhow::anyhow!("COSE-based DID derivation is not implemented"))
+}
+
+// ---------------------------------------------------------------------------
 // Registration — begin
 // ---------------------------------------------------------------------------
 
@@ -365,4 +380,126 @@ fn compute_tier(vc_strings: &[String]) -> String {
         .filter_map(|s| serde_json::from_str(s).ok())
         .collect();
     TrustScore::from_credentials(&vcs).tier_label().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Tests — F-014: COSE-based DID derivation
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod f014_tests {
+    use super::*;
+    use base64urlsafedata::HumanBinaryData;
+    use webauthn_rs::prelude::*;
+
+    /// One row of the COSE-derivation table.
+    struct CoseCase {
+        description: &'static str,
+        /// Build the COSEKey.
+        cose: COSEKey,
+        /// Ok(()) — a DID is derived; Err(fragment) — refused with a reason
+        /// containing the fragment.
+        expect: Result<(), &'static str>,
+    }
+
+    fn ec2_key(x: Vec<u8>, y: Vec<u8>, curve: ECDSACurve) -> COSEKey {
+        COSEKey {
+            type_: COSEAlgorithm::ES256,
+            key: COSEKeyType::EC_EC2(COSEEC2Key {
+                curve,
+                x: HumanBinaryData::from(x),
+                y: HumanBinaryData::from(y),
+            }),
+        }
+    }
+
+    fn valid_key() -> COSEKey {
+        ec2_key(vec![0x11u8; 32], vec![0x36u8; 32], ECDSACurve::SECP256R1)
+    }
+
+    fn cose_cases() -> Vec<CoseCase> {
+        vec![
+            // Positive: the passkey shape a browser produces.
+            CoseCase {
+                description: "ES256 P-256 passkey key",
+                cose: valid_key(),
+                expect: Ok(()),
+            },
+            CoseCase {
+                description: "a second key derives its own DID",
+                cose: ec2_key(vec![0x22u8; 32], vec![0x37u8; 32], ECDSACurve::SECP256R1),
+                expect: Ok(()),
+            },
+            // Negative: key types a passkey flow can produce but the DID
+            // scheme cannot carry.
+            CoseCase {
+                description: "RS256 (RSA) key",
+                cose: COSEKey {
+                    type_: COSEAlgorithm::RS256,
+                    key: COSEKeyType::RSA(COSERSAKey {
+                        n: HumanBinaryData::from(vec![1u8; 256]),
+                        e: [1, 0, 1],
+                    }),
+                },
+                expect: Err("ES256"),
+            },
+            // Boundary: coordinate lengths.
+            CoseCase {
+                description: "x one byte short",
+                cose: ec2_key(vec![0x11u8; 31], vec![0x36u8; 32], ECDSACurve::SECP256R1),
+                expect: Err("32"),
+            },
+            CoseCase {
+                description: "y one byte long",
+                cose: ec2_key(vec![0x11u8; 32], vec![0x36u8; 33], ECDSACurve::SECP256R1),
+                expect: Err("32"),
+            },
+            // Corner.
+            CoseCase {
+                description: "empty coordinates",
+                cose: ec2_key(vec![], vec![], ECDSACurve::SECP256R1),
+                expect: Err("32"),
+            },
+            CoseCase {
+                description: "wrong curve (SECP384R1)",
+                cose: ec2_key(vec![0x11u8; 32], vec![0x36u8; 32], ECDSACurve::SECP384R1),
+                expect: Err("curve"),
+            },
+        ]
+    }
+
+    #[test]
+    fn cose_key_did_table() {
+        for case in cose_cases() {
+            let got = cose_key_did(&case.cose);
+            let label = case.description;
+            match case.expect {
+                Ok(()) => {
+                    let did = got.unwrap_or_else(|e| panic!("{label}: {e:#}"));
+                    assert!(did.starts_with("did:key:z"), "{label}: {did}");
+                }
+                Err(fragment) => {
+                    let err = got.err().unwrap_or_else(|| panic!("{label}: was allowed"));
+                    let msg = format!("{err:#}");
+                    assert!(msg.contains(fragment), "{label}: {msg:?} lacks {fragment:?}");
+                }
+            }
+        }
+    }
+
+    /// The derived DID must be exactly the one the point path produces —
+    /// this is what makes the client-asserted SPKI replaceable.
+    #[test]
+    fn cose_derivation_matches_the_point_path() {
+        let cose = valid_key();
+        let did = cose_key_did(&cose).expect("derives");
+        let point = {
+            let COSEKeyType::EC_EC2(ec2) = &cose.key else { unreachable!() };
+            let mut p = vec![0x04];
+            p.extend_from_slice(ec2.x.as_slice());
+            p.extend_from_slice(ec2.y.as_slice());
+            p
+        };
+        assert_eq!(did, kwaai_trust::p256_point_to_did(&point).expect("point path"));
+    }
 }
