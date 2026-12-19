@@ -37,6 +37,43 @@ impl AppState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Rate limiting (finding F-017)
+// ---------------------------------------------------------------------------
+
+/// Fixed-window per-IP rate limiter for the unauthenticated begin
+/// endpoints (`register_begin` / `auth_begin`), each of which inserts a
+/// Postgres row on every call — anonymous row-flooding otherwise costs an
+/// attacker one request per row.
+///
+/// The window and maximum are deliberately fixed and conservative: begins
+/// are rare per human, and a browser needs at most a handful.
+pub struct BeginRateLimiter {
+    window: std::time::Duration,
+    max: u32,
+    hits: std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>,
+}
+
+impl BeginRateLimiter {
+    /// A limiter allowing `max` begins per IP per `window`.
+    pub fn new(window: std::time::Duration, max: u32) -> Self {
+        Self {
+            window,
+            max,
+            hits: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Would a begin from `ip` at `now` be allowed? Counts it either way.
+    ///
+    /// Placeholder so the table-driven tests land red first (today there is
+    /// no limiting — every begin inserts its row); the window logic arrives
+    /// in the next commit.
+    pub fn check(&mut self, _ip: std::net::IpAddr, _now: std::time::Instant) -> bool {
+        true
+    }
+}
+
 pub type SharedState = Arc<AppState>;
 
 pub fn build_webauthn(config: &Config) -> Result<Webauthn> {
@@ -54,4 +91,110 @@ pub fn build_signing_key(hex: &str) -> Result<SigningKey> {
         anyhow::anyhow!("SUMMIT_SIGNING_KEY_HEX must be exactly 32 bytes (64 hex chars)")
     })?;
     Ok(SigningKey::from_bytes(&arr))
+}
+
+// ---------------------------------------------------------------------------
+// Tests — F-017: the begin rate limiter
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod f017_tests {
+    use super::*;
+
+    /// One row of the limiter table: a sequence of checks from (ip, offset)
+    /// pairs, and what each must return.
+    struct LimiterCase {
+        description: &'static str,
+        /// (ip, offset-from-t0) per check.
+        checks: Vec<(&'static str, std::time::Duration)>,
+        /// Expected result per check.
+        expect: Vec<bool>,
+    }
+
+    fn limiter_cases() -> Vec<LimiterCase> {
+        let a = "192.0.2.10";
+        let b = "198.51.100.7";
+        let w = std::time::Duration::from_secs(60);
+        vec![
+            // Positive: a lone begin and a different IP after this one
+            // saturates are both fine.
+            LimiterCase {
+                description: "first request allowed",
+                checks: vec![(a, std::time::Duration::ZERO)],
+                expect: vec![true],
+            },
+            LimiterCase {
+                description: "a different IP is not affected",
+                checks: std::iter::repeat((a, std::time::Duration::ZERO))
+                    .take(11)
+                    .chain(std::iter::once((b, std::time::Duration::ZERO)))
+                    .collect(),
+                expect: {
+                    let mut v = vec![true; 11];
+                    v[10] = false; // a is over its budget
+                    v.push(true); // b is fresh
+                    v
+                },
+            },
+            // Negative: the flood is what the limiter exists to refuse.
+            LimiterCase {
+                description: "max+1 refused in the same window",
+                checks: std::iter::repeat((a, std::time::Duration::ZERO))
+                    .take(11)
+                    .collect(),
+                expect: {
+                    let mut v = vec![true; 11];
+                    v[10] = false;
+                    v
+                },
+            },
+            // Boundary: exactly max is allowed; the window rolls at its
+            // edge and a new window admits again.
+            LimiterCase {
+                description: "exactly max allowed, next window resets",
+                checks: std::iter::repeat((a, std::time::Duration::ZERO))
+                    .take(10)
+                    .chain([(a, w), (a, w + std::time::Duration::from_secs(1))])
+                    .collect(),
+                expect: {
+                    let mut v = vec![true; 10];
+                    v.push(true); // new window, 1st
+                    v.push(true); // 2nd in the new window
+                    v
+                },
+            },
+            // Corner: a refused request does not spend another slot — the
+            // map counts attempts within the window, not successes.
+            LimiterCase {
+                description: "refusals keep coming until the window rolls",
+                checks: std::iter::repeat((a, std::time::Duration::ZERO))
+                    .take(13)
+                    .collect(),
+                expect: {
+                    let mut v = vec![true; 10];
+                    v.extend(vec![false; 3]);
+                    v
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn begin_rate_limiter_table() {
+        for case in limiter_cases() {
+            let mut limiter = BeginRateLimiter::new(std::time::Duration::from_secs(60), 10);
+            let t0 = std::time::Instant::now();
+            for (i, ((ip, offset), expect)) in
+                case.checks.iter().zip(case.expect.iter()).enumerate()
+            {
+                let ip: std::net::IpAddr = ip.parse().expect("a valid IP");
+                let got = limiter.check(ip, t0 + *offset);
+                assert_eq!(
+                    got, *expect,
+                    "{}: check {i} (ip {ip}, +{:?})",
+                    case.description, offset
+                );
+            }
+        }
+    }
 }
