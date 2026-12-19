@@ -180,7 +180,13 @@ impl Home {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_kwaainet"));
         // Nothing from the developer's environment beyond what a process needs to run.
         cmd.env_clear();
-        for key in ["PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR"] {
+        for key in [
+            "PATH",
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "WINDIR",
+            "LLVM_PROFILE_FILE",
+        ] {
             if let Some(v) = std::env::var_os(key) {
                 cmd.env(key, v);
             }
