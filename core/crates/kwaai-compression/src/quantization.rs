@@ -39,6 +39,12 @@ impl Compressor for BlockwiseQuantizer {
             tensor.dims(),
             self.block_size
         );
+        if self.block_size == 0 {
+            return Err(CompressionError::InvalidData(
+                "block_size must be non-zero".to_string(),
+            ));
+        }
+
         let data = tensor
             .flatten_all()?
             .to_vec1::<f32>()
@@ -81,6 +87,22 @@ impl Compressor for BlockwiseQuantizer {
 
     fn decompress(&self, compressed: &QuantizedTensor) -> CompressionResult<Tensor> {
         debug!("Dequantizing tensor shape={:?}", compressed.shape);
+        // F-010: the header is attacker-controlled once this type crosses a
+        // wire. chunks(0) panics; a missing scale silently dequantizes with
+        // 1.0 — wrong values instead of an error.
+        if compressed.block_size == 0 {
+            return Err(CompressionError::InvalidData(
+                "block_size must be non-zero".to_string(),
+            ));
+        }
+        let expected_scales = compressed.data.len().div_ceil(compressed.block_size);
+        if compressed.scales.len() != expected_scales {
+            return Err(CompressionError::InvalidData(format!(
+                "scales ({} entries) disagree with the {} blocks the data implies",
+                compressed.scales.len(),
+                expected_scales
+            )));
+        }
         let mut data = Vec::with_capacity(compressed.data.len());
 
         for (block_idx, block) in compressed.data.chunks(compressed.block_size).enumerate() {

@@ -78,6 +78,28 @@ impl Compressor for TopKCompressor {
             compressed.indices.len(),
             compressed.shape
         );
+        // F-010: the header is attacker-controlled once this type crosses a
+        // wire. Validate before allocating anything.
+        if compressed.original_size > MAX_TENSOR_ELEMENTS {
+            return Err(CompressionError::InvalidData(format!(
+                "original_size {} exceeds the {}-element cap",
+                compressed.original_size, MAX_TENSOR_ELEMENTS
+            )));
+        }
+        if compressed.indices.len() != compressed.values.len() {
+            return Err(CompressionError::InvalidData(format!(
+                "indices ({} entries) and values ({} entries) disagree",
+                compressed.indices.len(),
+                compressed.values.len()
+            )));
+        }
+        let shape_elements: usize = compressed.shape.iter().product();
+        if compressed.original_size != shape_elements {
+            return Err(CompressionError::InvalidData(format!(
+                "original_size {} disagrees with shape {:?} ({} elements)",
+                compressed.original_size, compressed.shape, shape_elements
+            )));
+        }
         let mut data = vec![0.0f32; compressed.original_size];
 
         for (&idx, &val) in compressed.indices.iter().zip(compressed.values.iter()) {
