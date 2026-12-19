@@ -178,6 +178,21 @@ impl ControlServer {
         })
     }
 
+    /// May a control socket bind this TCP address? (finding F-011)
+    ///
+    /// The control socket is **unauthenticated** — its threat model is "same
+    /// machine, same user", which a Unix socket's permissions enforce and a
+    /// loopback TCP bind approximates (every OS confines 127.0.0.1 traffic
+    /// to the local host). A non-loopback bind publishes it to the network
+    /// and needs an explicit opt-in (`KWAAI_CONTROL_TCP_NON_LOOPBACK=1`),
+    /// read by the caller.
+    ///
+    /// Placeholder so the table-driven tests below land red first (today
+    /// any address binds); the guard arrives in the next commit.
+    fn tcp_bind_allowed(_addr: &std::net::SocketAddr, _opt_in: bool) -> bool {
+        true
+    }
+
     async fn bind_listener(addr: &str) -> Result<Listener> {
         if let Some(path) = addr.strip_prefix("/unix/") {
             #[cfg(unix)]
@@ -1769,5 +1784,127 @@ pub fn default_socket_addr() -> String {
     #[cfg(not(unix))]
     {
         "/ip4/127.0.0.1/tcp/5005".to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — F-011: control-socket exposure
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod f011_tests {
+    use super::*;
+
+    /// One row of the TCP-bind guard table.
+    struct TcpCase {
+        description: &'static str,
+        addr: &'static str,
+        opt_in: bool,
+        expect_allowed: bool,
+    }
+
+    fn tcp_cases() -> Vec<TcpCase> {
+        vec![
+            // Positive: loopback is the documented same-machine threat model.
+            TcpCase {
+                description: "127.0.0.1 loopback",
+                addr: "127.0.0.1:5005",
+                opt_in: false,
+                expect_allowed: true,
+            },
+            TcpCase {
+                description: "::1 loopback",
+                addr: "[::1]:5005",
+                opt_in: false,
+                expect_allowed: true,
+            },
+            // Negative: publishing the unauthenticated socket to the network.
+            TcpCase {
+                description: "0.0.0.0 wildcard",
+                addr: "0.0.0.0:5005",
+                opt_in: false,
+                expect_allowed: false,
+            },
+            TcpCase {
+                description: "a LAN address",
+                addr: "192.168.1.5:5005",
+                opt_in: false,
+                expect_allowed: false,
+            },
+            TcpCase {
+                description: "[::] wildcard",
+                addr: "[::]:5005",
+                opt_in: false,
+                expect_allowed: false,
+            },
+            // Boundary: the explicit opt-in flips every non-loopback row.
+            TcpCase {
+                description: "0.0.0.0 with opt-in",
+                addr: "0.0.0.0:5005",
+                opt_in: true,
+                expect_allowed: true,
+            },
+            TcpCase {
+                description: "a LAN address with opt-in",
+                addr: "10.0.0.1:5005",
+                opt_in: true,
+                expect_allowed: true,
+            },
+            // Corner: opt-in never *forbids* loopback.
+            TcpCase {
+                description: "loopback with opt-in",
+                addr: "127.0.0.1:5005",
+                opt_in: true,
+                expect_allowed: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn tcp_bind_allowed_table() {
+        for case in tcp_cases() {
+            let addr: std::net::SocketAddr = case.addr.parse().expect("a valid SocketAddr");
+            assert_eq!(
+                ControlServer::tcp_bind_allowed(&addr, case.opt_in),
+                case.expect_allowed,
+                "{}",
+                case.description
+            );
+        }
+    }
+
+    /// The bound Unix socket must be 0600 no matter the ambient umask — the
+    /// pattern `auth.rs` set and the gRPC socket already follows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_control_socket_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctl.sock");
+        let addr = format!("/unix/{}", path.display());
+        let _listener = ControlServer::bind_listener(&addr)
+            .await
+            .expect("a Unix bind in a fresh tempdir");
+
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the control socket must be 0600, not {mode:o}");
+    }
+
+    /// A wildcard TCP bind must be refused — the socket carries no auth.
+    #[tokio::test]
+    async fn non_loopback_tcp_control_bind_is_refused() {
+        let got = ControlServer::bind_listener("/ip4/0.0.0.0/tcp/0").await;
+        assert!(
+            got.is_err(),
+            "an unauthenticated control socket must not bind 0.0.0.0"
+        );
+    }
+
+    /// Loopback TCP stays available (it is the Windows path).
+    #[tokio::test]
+    async fn loopback_tcp_control_bind_is_allowed() {
+        let _listener = ControlServer::bind_listener("/ip4/127.0.0.1/tcp/0")
+            .await
+            .expect("loopback TCP must stay bindable");
     }
 }
