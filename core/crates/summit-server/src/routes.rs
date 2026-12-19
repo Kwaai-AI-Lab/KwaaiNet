@@ -36,6 +36,32 @@ impl IntoResponse for AppError {
 type ApiResult<T> = Result<Json<T>, AppError>;
 
 // ---------------------------------------------------------------------------
+// Errors and auth extraction (finding F-017)
+// ---------------------------------------------------------------------------
+
+/// A deliberate, user-facing error: carries its own status and text to the
+/// client (never an anyhow chain).
+#[derive(Debug)]
+pub struct ClientError(pub StatusCode, pub String);
+
+impl IntoResponse for ClientError {
+    fn into_response(self) -> Response {
+        (self.0, self.1).into_response()
+    }
+}
+
+/// Extract the session token from an `Authorization: Bearer <uuid>` header
+/// (finding F-017 — the token used to travel as a query parameter, where
+/// URLs log and history it).
+///
+/// Placeholder so the table-driven tests below land red first (today there
+/// is no header extraction — the token came from the query string); the
+/// parsing arrives in the next commit.
+pub fn bearer_token(_headers: &axum::http::HeaderMap) -> Result<Uuid, ClientError> {
+    Ok(Uuid::nil())
+}
+
+// ---------------------------------------------------------------------------
 // Registration — begin
 // ---------------------------------------------------------------------------
 
@@ -365,4 +391,133 @@ fn compute_tier(vc_strings: &[String]) -> String {
         .filter_map(|s| serde_json::from_str(s).ok())
         .collect();
     TrustScore::from_credentials(&vcs).tier_label().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Tests — F-017: error bodies and bearer extraction
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod f017_tests {
+    use super::*;
+
+    /// `AppError`'s body must be generic — the anyhow chain (including DB
+    /// error text) is for the log, not the client.
+    #[tokio::test]
+    async fn app_error_bodies_do_not_leak_internal_chains() {
+        let err = AppError(
+            anyhow::anyhow!("db: password authentication failed")
+                .context("inserting the pending registration"),
+        );
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("password"),
+            "the body must not leak the chain: {text:?}"
+        );
+        assert!(
+            !text.contains("inserting"),
+            "the body must not leak the chain: {text:?}"
+        );
+    }
+
+    /// `ClientError` carries exactly its deliberate text and status.
+    #[tokio::test]
+    async fn client_errors_carry_their_text() {
+        let response = ClientError(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or expired session".into(),
+        )
+        .into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("Invalid or expired session"), "{text:?}");
+    }
+
+    /// One row of the bearer-token table.
+    struct BearerCase {
+        description: &'static str,
+        header: Option<(&'static str, String)>,
+        expect: Result<(), &'static str>,
+    }
+
+    fn bearer_cases() -> Vec<BearerCase> {
+        let valid = "5f0d3d1c-7b2c-4a3d-9e0f-1a2b3c4d5e6f";
+        vec![
+            // Positive.
+            BearerCase {
+                description: "a valid bearer token",
+                header: Some(("authorization", format!("Bearer {valid}"))),
+                expect: Ok(()),
+            },
+            // Negative.
+            BearerCase {
+                description: "missing header",
+                header: None,
+                expect: Err("Authorization"),
+            },
+            BearerCase {
+                description: "wrong scheme",
+                header: Some(("authorization", format!("Basic {valid}"))),
+                expect: Err("Bearer"),
+            },
+            BearerCase {
+                description: "not a UUID",
+                header: Some(("authorization", "Bearer not-a-uuid".to_string())),
+                expect: Err("token"),
+            },
+            // Boundary: the scheme is case-insensitive per RFC 7235.
+            BearerCase {
+                description: "lowercase scheme",
+                header: Some(("authorization", format!("bearer {valid}"))),
+                expect: Ok(()),
+            },
+            // Corner.
+            BearerCase {
+                description: "scheme with no token",
+                header: Some(("authorization", "Bearer".to_string())),
+                expect: Err("token"),
+            },
+            BearerCase {
+                description: "empty header value",
+                header: Some(("authorization", "".to_string())),
+                expect: Err("Bearer"),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn bearer_token_table() {
+        for case in bearer_cases() {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some((name, value)) = case.header {
+                headers.insert(
+                    axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            let got = bearer_token(&headers);
+            let label = case.description;
+            match case.expect {
+                Ok(()) => {
+                    assert!(got.is_ok(), "{label}: was refused: {got:?}");
+                }
+                Err(fragment) => {
+                    let err = got.err().unwrap_or_else(|| panic!("{label}: was allowed"));
+                    assert!(
+                        err.1.contains(fragment),
+                        "{label}: {:?} lacks {fragment:?}",
+                        err.1
+                    );
+                }
+            }
+        }
+    }
 }
