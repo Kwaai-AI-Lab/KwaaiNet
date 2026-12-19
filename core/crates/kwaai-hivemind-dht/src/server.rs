@@ -5,10 +5,14 @@
 //! sentinel handling, the two storage tiers, and XOR-sorted nearest peers.
 //!
 //! Deliberately network-free: an owner (the swarm service) feeds it requests and
-//! routing-table snapshots. Record validators/signatures are **not** implemented
-//! (`_validate_record` / `_validate_dictionary` are no-ops here); that is a
-//! tracked follow-up, and until it lands this node must not be treated as an
-//! authenticated store.
+//! routing-table snapshots. Record validators ARE implemented (F-009): an
+//! element stored under a peer subkey — every kwaai announce kind — must carry
+//! that peer's Ed25519 signature over its value, verified against the key
+//! recovered from the subkey itself ([`crate::validator`]). Catalog subkeys
+//! (non-peer) still pass unvalidated; this node must still not be treated as
+//! an authenticated store for those keys. Hivemind's
+//! `_validate_record` / `_validate_dictionary` hooks remain unported — the
+//! wire format here is signatures-on-elements instead.
 
 use crate::codec::{DHTRequest, DHTResponse};
 use crate::protocol::*;
