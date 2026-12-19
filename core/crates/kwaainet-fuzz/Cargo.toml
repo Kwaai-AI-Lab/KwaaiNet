@@ -1,0 +1,32 @@
+[package]
+name = "kwaainet-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# P3 of the redteam plan (docs/THREAT_MODEL.md): fuzz harnesses for the wire
+# protocols. Three targets, one per remote-facing parser chain:
+#
+#   hivemind_unary      — the inbound unary envelope: uvarint framing + the
+#                         PersistentConnectionRequest protobufs any peer sends
+#   p2pd_control        — the daemon control protocol: DelimitedReader frames,
+#                         stream-handler unwrap, the p2pd wire protobufs
+#   identify_admission  — identify records: signed PeerRecord envelopes from
+#                         the DHT + the address-class predicates + the
+#                         learned-address store they feed
+#
+# See README.md for how to run campaigns. The entry points are deliberately
+# `fn(&[u8])`-shaped so they can be moved under libFuzzer (`cargo fuzz`) with
+# a ten-line wrapper each, once a nightly + clang toolchain is wired in (P4).
+
+[dependencies]
+kwaai-hivemind-dht = { path = "../kwaai-hivemind-dht" }
+kwaai-p2p = { path = "../kwaai-p2p" }
+kwaai-p2p-daemon = { path = "../kwaai-p2p-daemon" }
+libp2p.workspace = true
+# The daemon's wire types are generated under prost 0.13 (its own pin, see
+# `stream.rs`), so the harness names that trait to call their encode/decode.
+prost = "0.13"
+futures.workspace = true
+tokio.workspace = true
+unsigned-varint.workspace = true
