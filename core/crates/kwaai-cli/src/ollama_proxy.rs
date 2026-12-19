@@ -71,18 +71,47 @@ pub(crate) enum ProxyTarget {
     Shard,
 }
 
+/// The exact `(METHOD, path)` pairs a remote peer may ask the Ollama
+/// handler to perform. Anything that installs, deletes, moves or inspects
+/// models is deliberately absent.
+const OLLAMA_ALLOWED: &[(&str, &str)] = &[
+    ("GET", "/api/tags"),
+    ("POST", "/api/generate"),
+    ("POST", "/api/chat"),
+    ("POST", "/api/embed"),
+];
+
+/// The exact `(METHOD, path)` pairs a remote peer may ask the shard-proxy
+/// handler to perform — the shard API's three routes and nothing else.
+const SHARD_ALLOWED: &[(&str, &str)] = &[
+    ("GET", "/v1/models"),
+    ("POST", "/v1/chat/completions"),
+    ("POST", "/v1/completions"),
+];
+
 /// Decide whether a peer's proxy request may reach the local upstream.
 ///
-/// Returns the parsed request method on success. The current
-/// implementation is a placeholder replicating today's behaviour (parse
-/// the method, allow any path) so the table-driven tests in `mod tests`
-/// land red first; the allowlist itself arrives in the next commit.
+/// F-012: the proxy handlers used to forward any peer-supplied method and
+/// path to the local upstream — including `/api/pull` (which the handler
+/// deliberately gave a two-hour body timeout) and `/api/delete`. Only the
+/// inference-serving endpoints the mesh actually uses are peer-callable.
+/// The match is exact: no prefix, no case folding, no query strings, no
+/// trailing slashes, no dot-segment normalisation — a peer that wants a
+/// variant can ask for the variant only if it is in the table.
 pub(crate) fn validate_proxy_request(
-    _target: ProxyTarget,
+    target: ProxyTarget,
     method: &str,
     path: &str,
 ) -> Result<reqwest::Method, String> {
-    let _ = path;
+    let table = match target {
+        ProxyTarget::Ollama => OLLAMA_ALLOWED,
+        ProxyTarget::Shard => SHARD_ALLOWED,
+    };
+    if !table.iter().any(|(m, p)| *m == method && *p == path) {
+        return Err(format!(
+            "{method} {path} is not a peer-callable endpoint on this node"
+        ));
+    }
     method
         .parse()
         .map_err(|e| format!("invalid method {method:?}: {e}"))
@@ -1009,7 +1038,7 @@ mod tests {
                 target: Ollama,
                 method: "",
                 path: "/api/chat",
-                expected: Err("invalid method"),
+                expected: Err("not a peer-callable endpoint"),
             },
             // ── Corner: path spellings that must not slip an exact match ───
             AllowlistCase {
@@ -1109,7 +1138,11 @@ mod tests {
             let label = format!("{} [{} {}]", case.description, case.method, case.path);
             match (&case.expected, &got) {
                 (Ok(method), Ok(parsed)) => {
-                    assert_eq!(parsed.as_str(), *method, "allowed with wrong method: {label}");
+                    assert_eq!(
+                        parsed.as_str(),
+                        *method,
+                        "allowed with wrong method: {label}"
+                    );
                 }
                 (Ok(_), Err(reason)) => {
                     panic!("should be allowed but was rejected ({reason}): {label}");
@@ -1150,12 +1183,17 @@ mod tests {
             body: br#"{"name":"attacker-model"}"#.to_vec(),
             lease_id: None,
         };
-        let reply = handler(rmp_serde::to_vec_named(&req).unwrap()).await.unwrap();
+        let reply = handler(rmp_serde::to_vec_named(&req).unwrap())
+            .await
+            .unwrap();
         let resp: ProxyResponse = rmp_serde::from_slice(&reply).unwrap();
 
         assert_eq!(resp.status, 403);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("not a peer-callable endpoint"), "got: {body:?}");
+        assert!(
+            body.contains("not a peer-callable endpoint"),
+            "got: {body:?}"
+        );
     }
 
     /// Same for the shard handler: the policy is checked before the port
@@ -1170,11 +1208,16 @@ mod tests {
             body: br#"{"model":"someone-elses-model"}"#.to_vec(),
             lease_id: None,
         };
-        let reply = handler(rmp_serde::to_vec_named(&req).unwrap()).await.unwrap();
+        let reply = handler(rmp_serde::to_vec_named(&req).unwrap())
+            .await
+            .unwrap();
         let resp: ProxyResponse = rmp_serde::from_slice(&reply).unwrap();
 
         assert_eq!(resp.status, 403);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("not a peer-callable endpoint"), "got: {body:?}");
+        assert!(
+            body.contains("not a peer-callable endpoint"),
+            "got: {body:?}"
+        );
     }
 }
