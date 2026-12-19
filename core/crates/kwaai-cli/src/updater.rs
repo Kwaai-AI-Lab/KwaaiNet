@@ -31,22 +31,28 @@ pub struct UpdateInfo {
     pub body: Option<String>,
 }
 
-/// Whether update downloads also trust the OS root store (finding F-004).
-///
-/// Today the OS store is trusted unconditionally, so a TLS-intercepting
-/// proxy — or anything that got a root installed locally — can intercept the
-/// updater: the update channel's trust base is the whole OS root store, not
-/// GitHub's certificate. The next commit makes that opt-in per node:
-/// `KWAAI_UPDATE_TRUST_OS_ROOTS=1`. This placeholder replicates today's
-/// behavior so the decision table lands red first.
-#[allow(dead_code)] // red: nothing calls the opt-in yet
-pub(crate) fn update_trust_os_roots(_value: Option<&str>) -> bool {
-    true
+/// Whether update downloads also trust the OS root store — opt-in, per
+/// node (finding F-004): a TLS-intercepting proxy presents a certificate
+/// chained to a root the OS trusts, so trusting the store lets it
+/// intercept the updater. Nodes behind such a proxy set
+/// KWAAI_UPDATE_TRUST_OS_ROOTS=1.
+pub(crate) fn update_trust_os_roots(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
 }
 
-/// Builder for the updater's clients: the bundled roots plus the OS trust
-/// store, so a TLS-inspecting proxy or AV does not break the release check.
+/// Builder for the updater's clients. The trust base is the webpki root set
+/// (what GitHub serves), not the OS store — any CA a TLS-intercepting
+/// proxy, or anything that got a root installed locally, presented used to
+/// be trusted here (finding F-004). Nodes behind such a proxy opt back in
+/// with KWAAI_UPDATE_TRUST_OS_ROOTS=1.
 async fn client_builder() -> reqwest::ClientBuilder {
+    let base = reqwest::Client::builder().user_agent(format!("kwaainet/{CURRENT_VERSION}"));
+    if !update_trust_os_roots(std::env::var("KWAAI_UPDATE_TRUST_OS_ROOTS").ok().as_deref()) {
+        return base;
+    }
     static OS_ROOTS: tokio::sync::OnceCell<Vec<reqwest::Certificate>> =
         tokio::sync::OnceCell::const_new();
     let roots = OS_ROOTS
@@ -59,10 +65,10 @@ async fn client_builder() -> reqwest::ClientBuilder {
             .unwrap_or_default()
         })
         .await;
-    roots.iter().cloned().fold(
-        reqwest::Client::builder().user_agent(format!("kwaainet/{CURRENT_VERSION}")),
-        |b, cert| b.add_root_certificate(cert),
-    )
+    roots
+        .iter()
+        .cloned()
+        .fold(base, |b, cert| b.add_root_certificate(cert))
 }
 
 /// The certs a client can be built with. OS stores hold malformed roots, and
