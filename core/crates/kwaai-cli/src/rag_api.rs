@@ -64,7 +64,16 @@ struct RagState {
 /// machines (OpenWebUI on another box is the design doc's use case) is an
 /// explicit operator choice: set `KWAAI_RAG_BIND_NON_LOOPBACK=1`.
 pub fn rag_bind_scope(non_loopback_env: Option<&str>) -> crate::net::Scope {
-    crate::net::Scope::Any
+    match non_loopback_env.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            crate::net::Scope::Any
+        }
+        _ => crate::net::Scope::Loopback,
+    }
 }
 
 pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> Result<()> {
@@ -162,13 +171,23 @@ pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> 
             .with_state(state);
 
         print_box_header("RAG Server");
-        println!("  Listening on http://localhost:{port}");
+        let scope = rag_bind_scope(std::env::var("KWAAI_RAG_BIND_NON_LOOPBACK").ok().as_deref());
+        match scope {
+            crate::net::Scope::Loopback => {
+                println!("  Listening on http://localhost:{port}");
+            }
+            crate::net::Scope::Any => {
+                println!("  Listening on ALL interfaces, port {port}");
+                println!("  WARNING: these endpoints are unauthenticated — every device");
+                println!("           on this network can ingest, delete, and read this KB.");
+            }
+        }
         println!("  Inference:  {inference_url}");
         println!("  Tenant:     {tenant_id}");
         print_separator();
 
         let ipv6 = crate::net::configured_ipv6_mode();
-        let listeners = crate::net::bind_dual_stack(crate::net::Scope::Any, port, ipv6)
+        let listeners = crate::net::bind_dual_stack(scope, port, ipv6)
             .with_context(|| format!("binding port {port}"))?
             .into_tokio()?;
         crate::api::serve_all(listeners, app).await?;
