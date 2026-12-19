@@ -272,3 +272,133 @@ fn a_node_stopped_by_signal_cleans_up_its_run_files() {
         );
     }
 }
+
+fn sighup(pid: u32) {
+    use nix::sys::signal::{kill, Signal};
+    kill(nix::unistd::Pid::from_raw(pid as i32), Signal::SIGHUP).unwrap();
+}
+
+fn logged(home: &Home, line: &str) -> bool {
+    wait_for(SHUTDOWN, || home.read("logs/kwaainet.log").contains(line))
+}
+
+/// `shard serve` rewrites the block range and SIGHUPs the node to re-announce it.
+#[test]
+fn sighup_rereads_the_block_range_and_the_node_stays_up() {
+    let home = Home::sealed();
+    let mut reaper = Reaper {
+        home: &home,
+        child: Some(spawn_run_node(&home)),
+        pids: vec![],
+        detached: false,
+    };
+    let pid = reaper.child.as_ref().unwrap().id();
+    wait_until_running(&home, pid, 1);
+
+    let cfg = home.read("config.yaml") + "start_block: 4\nblocks: 8\n";
+    std::fs::write(home.file("config.yaml"), cfg).unwrap();
+    home.assert_sealed();
+    sighup(pid);
+    assert!(
+        logged(&home, "→ [4–12)"),
+        "no block range update; log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
+    assert!(alive(pid), "SIGHUP killed the node");
+    assert_eq!(home.run(&["status", "--json"]).ok().json()["pid"], pid);
+
+    home.run(&["stop"]).ok();
+    let mut child = reaper.child.take().unwrap();
+    assert!(wait_for(SHUTDOWN, || child
+        .try_wait()
+        .ok()
+        .flatten()
+        .is_some()));
+    assert!(child.wait().unwrap().success());
+}
+
+const CORRUPT: &str = "port: [unclosed\n";
+
+fn write_sealed_range(home: &Home, start: u32) {
+    let cfg = format!(
+        "{}start_block: {start}\nblocks: 8\n",
+        support::SEALED_CONFIG
+    );
+    std::fs::write(home.file("config.yaml"), cfg).unwrap();
+    home.assert_sealed();
+}
+
+/// The node read its config at start-up; a broken file afterwards must not reach it.
+#[test]
+fn a_corrupt_config_does_not_reach_a_running_node() {
+    let home = Home::sealed();
+    write_sealed_range(&home, 4);
+    let mut reaper = Reaper {
+        home: &home,
+        child: Some(spawn_run_node(&home)),
+        pids: vec![],
+        detached: false,
+    };
+    let pid = reaper.child.as_ref().unwrap().id();
+    wait_until_running(&home, pid, 1);
+
+    std::fs::write(home.file("config.yaml"), CORRUPT).unwrap();
+    sighup(pid);
+    assert!(logged(&home, "SIGHUP received — re-reading config"));
+    assert_eq!(
+        home.read("config.yaml"),
+        CORRUPT,
+        "the node rewrote the file"
+    );
+    assert_eq!(home.run(&["status", "--json"]).ok().json()["pid"], pid);
+
+    // The next valid reload starts from [4–12): the corrupt one changed nothing.
+    write_sealed_range(&home, 6);
+    sighup(pid);
+    assert!(
+        logged(&home, "[4–12) → [6–14)"),
+        "log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
+    assert!(alive(pid));
+
+    home.run(&["stop"])
+        .ok()
+        .stdout_has("KwaaiNet daemon stopped");
+    let mut child = reaper.child.take().unwrap();
+    assert!(
+        wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
+        "stop needs no config, yet the node outlived it"
+    );
+    assert!(child.wait().unwrap().success());
+}
+
+/// Pinned, not endorsed: restart stops the node before it parses the file, so a
+/// typo in config.yaml turns a restart into an outage.
+#[test]
+fn restart_with_a_corrupt_config_stops_the_node_and_starts_none() {
+    let home = Home::sealed();
+    let mut reaper = Reaper {
+        home: &home,
+        child: Some(spawn_run_node(&home)),
+        pids: vec![],
+        detached: true,
+    };
+    let pid = reaper.child.as_ref().unwrap().id();
+    wait_until_running(&home, pid, 1);
+
+    std::fs::write(home.file("config.yaml"), CORRUPT).unwrap();
+    home.run(&["restart"]).code(1).stderr_has("parsing");
+    // Sealed only while a bad file stays fatal: a default config would dial production.
+    assert_eq!(
+        home.read("config.yaml"),
+        CORRUPT,
+        "restart rewrote the file"
+    );
+    let mut child = reaper.child.take().unwrap();
+    assert!(
+        wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
+        "restart no longer stops the node first: update this pin"
+    );
+    assert!(!home.pid_file().exists(), "and no new node took its place");
+}
