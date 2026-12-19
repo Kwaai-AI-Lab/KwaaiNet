@@ -637,6 +637,99 @@ async fn binary_starts(bin: &std::path::Path, lib_dir: &std::path::Path) -> Resu
     Ok(())
 }
 
+// ── In-process archive extraction (findings F-002, F-003) ───────────────────
+//
+// The Linux CPU path ran the downloaded cargo-dist installer with `sh`, and
+// the CUDA path shelled out to the system `tar` — both executed whatever
+// the release channel served, before any of it was inspected. These helpers
+// extract archives in-process with the Windows path's mitigations:
+// `file_name()` strip (no `../` or absolute-path writes), a name allowlist,
+// and regular files only (a tar symlink cannot point outside).
+
+/// The CPU archive keeps only the binary.
+///
+/// Placeholder so the table-driven tests land red first (today there is no
+/// in-process extraction at all — the installer script decides what lands
+/// on disk); the real allowlist arrives in the next commit.
+#[cfg(unix)]
+#[allow(dead_code)] // red: nothing calls the in-process path yet
+pub(crate) fn cpu_archive_allow(_name: &str) -> bool {
+    true
+}
+
+/// The CUDA archive keeps the binary and its bundled runtime libraries.
+///
+/// Placeholder so the table-driven tests land red first; the real allowlist
+/// arrives in the next commit.
+#[cfg(unix)]
+#[allow(dead_code)] // red: nothing calls the in-process path yet
+pub(crate) fn cuda_archive_allow(_name: &str) -> bool {
+    true
+}
+
+/// Extract a tar stream's regular files, flattened by file name into
+/// `dest`, keeping only names `allow` accepts. Returns how many landed.
+///
+/// Placeholder so the table-driven tests land red first; the real
+/// extraction arrives in the next commit.
+#[cfg(unix)]
+#[allow(dead_code)] // red: nothing calls the in-process path yet
+pub(crate) fn extract_tar_flat<R: std::io::Read>(
+    _reader: R,
+    _dest: &std::path::Path,
+    _allow: impl Fn(&str) -> bool,
+) -> Result<usize> {
+    Ok(0)
+}
+
+/// Extract the `.tar.xz` archive at `path` (every artifact we publish is
+/// xz — cargo-dist's unix tarballs and the CUDA archives alike) via
+/// [`extract_tar_flat`].
+///
+/// Placeholder so the table-driven tests land red first; the real dispatch
+/// arrives in the next commit.
+#[cfg(unix)]
+#[allow(dead_code)] // red: nothing calls the in-process path yet
+pub(crate) fn extract_archive_flat(
+    _path: &std::path::Path,
+    _dest: &std::path::Path,
+    _allow: impl Fn(&str) -> bool,
+) -> Result<usize> {
+    anyhow::bail!("no in-process extraction yet (findings F-002, F-003)")
+}
+
+/// The versioned cargo-dist tarball URL for a platform's CPU build.
+///
+/// Placeholder so the table-driven tests land red first (today the CPU path
+/// downloads `releases/latest/download/kwaainet-installer.sh` and runs it
+/// with `sh` — finding F-002); the real URL arrives in the next commit.
+#[cfg(unix)]
+#[allow(dead_code)] // red: nothing calls the in-process path yet
+pub(crate) fn cpu_archive_url(_version: &str, _triple: &str) -> String {
+    "https://github.com/Kwaai-AI-Lab/KwaaiNet/releases/latest/download/kwaainet-installer.sh"
+        .to_string()
+}
+
+/// The cargo-dist target triple for a platform (pure mapping).
+#[cfg(unix)]
+pub(crate) fn target_triple_from(os: &str, arch: &str, musl: bool) -> String {
+    match os {
+        "macos" => format!("{arch}-apple-darwin"),
+        _ => format!("{arch}-unknown-linux-{}", if musl { "musl" } else { "gnu" }),
+    }
+}
+
+/// The cargo-dist target triple this binary was built for.
+#[cfg(unix)]
+#[allow(dead_code)] // red: nothing calls the in-process path yet
+pub(crate) fn current_target_triple() -> String {
+    target_triple_from(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(target_env = "musl"),
+    )
+}
+
 /// `LD_LIBRARY_PATH` with `lib_dir` searched before what was already there.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 fn lib_search_path(
@@ -1675,5 +1768,381 @@ mod tests {
         // `force` skips the cache read; the error path never writes it.
         let err = UpdateChecker::new().check_at(&url, true).await.unwrap_err();
         assert!(format!("{err:#}").contains("403"), "got: {err:#}");
+    }
+
+    // ── F-002 / F-003: in-process archive extraction ───────────────────
+
+    /// One hand-packed ustar member, exactly as a hostile archive puts it
+    /// on the wire. `tar`'s writer refuses to emit several of the rows below
+    /// (`../` paths, symlink-then-file orderings), so the tables pack raw
+    /// headers instead of going through `tar::Builder`.
+    #[cfg(unix)]
+    struct TarMember<'a> {
+        path: &'a str,
+        typeflag: u8,
+        linkname: &'a str,
+        mode: u32,
+        contents: &'a [u8],
+    }
+
+    #[cfg(unix)]
+    impl<'a> TarMember<'a> {
+        fn file(path: &'a str, contents: &'a [u8]) -> Self {
+            Self {
+                path,
+                typeflag: b'0',
+                linkname: "",
+                mode: 0o644,
+                contents,
+            }
+        }
+        fn with_mode(mut self, mode: u32) -> Self {
+            self.mode = mode;
+            self
+        }
+        fn symlink(path: &'a str, linkname: &'a str) -> Self {
+            Self {
+                path,
+                typeflag: b'2',
+                linkname,
+                mode: 0o777,
+                contents: &[],
+            }
+        }
+        fn hardlink(path: &'a str, linkname: &'a str) -> Self {
+            Self {
+                path,
+                typeflag: b'1',
+                linkname,
+                mode: 0o644,
+                contents: &[],
+            }
+        }
+        fn dir(path: &'a str) -> Self {
+            Self {
+                path,
+                typeflag: b'5',
+                linkname: "",
+                mode: 0o755,
+                contents: &[],
+            }
+        }
+    }
+
+    /// Pack `members` as raw ustar bytes. Nothing is sanitized: the paths,
+    /// modes and typeflags arrive in the headers exactly as specified.
+    #[cfg(unix)]
+    fn pack_ustar(members: &[TarMember<'_>]) -> Vec<u8> {
+        let octal = |field: &mut [u8], digits: usize, value: u32| {
+            let s = format!("{:0digits$o}\0", value);
+            assert_eq!(s.len(), field.len());
+            field.copy_from_slice(s.as_bytes());
+        };
+        let mut out = Vec::new();
+        for m in members {
+            assert!(
+                m.path.len() <= 100 && !m.path.as_bytes().contains(&0) && m.linkname.len() <= 100,
+                "test fixture: keep member paths/linknames in the ustar name field"
+            );
+            let mut hdr = [0u8; 512];
+            hdr[..m.path.len()].copy_from_slice(m.path.as_bytes());
+            octal(&mut hdr[100..108], 7, m.mode); // mode
+            octal(&mut hdr[108..116], 7, 0); // uid
+            octal(&mut hdr[116..124], 7, 0); // gid
+            octal(&mut hdr[124..136], 11, m.contents.len() as u32); // size
+            octal(&mut hdr[136..148], 11, 0); // mtime
+                                              // Checksum field is spaces while it is being summed.
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = m.typeflag;
+            hdr[157..157 + m.linkname.len()].copy_from_slice(m.linkname.as_bytes());
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263] = b'0';
+            let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+            let chksum = format!("{:06o}\0 ", sum);
+            hdr[148..156].copy_from_slice(chksum.as_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(m.contents);
+            let pad = (512 - m.contents.len() % 512) % 512;
+            out.extend(std::iter::repeat_n(0u8, pad));
+        }
+        out.extend(std::iter::repeat_n(0u8, 1024)); // end-of-archive marker
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cpu_archive_allow_keeps_only_the_binary() {
+        // (name, allowed)
+        let cases = [
+            ("kwaainet", true),
+            ("kwaainet.exe", false),
+            ("README.md", false),
+            ("LICENSE", false),
+            ("kwaainet-installer.sh", false),
+            ("libcudart.so.12", false),
+            (".bashrc", false),
+            ("", false),
+        ];
+        for (name, want) in cases {
+            assert_eq!(cpu_archive_allow(name), want, "cpu_archive_allow({name:?})");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cuda_archive_allow_keeps_the_binary_and_runtime_libraries() {
+        // (name, allowed)
+        let cases = [
+            ("kwaainet", true),
+            ("libcudart.so.12", true),
+            ("libcublas.so.12", true),
+            ("libcublasLt.so.12", true),
+            ("libcurand.so.10", true),
+            // The full archive bundles whatever ldd pulls from the toolkit
+            // (`scripts/package-cuda-linux.sh`), not a fixed list.
+            ("libnccl.so.2", true),
+            ("libcudnn.so.9", true),
+            // Unversioned names only ever exist as symlinks, which are
+            // rejected before the allowlist runs.
+            ("libfoo.so", false),
+            ("evil.so.1", false),
+            ("README.md", false),
+            ("install.sh", false),
+            ("", false),
+        ];
+        for (name, want) in cases {
+            assert_eq!(
+                cuda_archive_allow(name),
+                want,
+                "cuda_archive_allow({name:?})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cpu_archive_url_is_the_versioned_tarball_for_the_exact_target() {
+        // (version, triple)
+        let cases = [
+            ("0.7.7", "x86_64-unknown-linux-gnu"),
+            ("0.8.0", "x86_64-unknown-linux-musl"),
+            ("0.8.0", "aarch64-unknown-linux-gnu"),
+            ("0.7.7", "aarch64-apple-darwin"),
+        ];
+        for (version, triple) in cases {
+            let want = format!(
+                "https://github.com/Kwaai-AI-Lab/KwaaiNet/releases/download/\
+                 v{version}/kwaainet-{triple}.tar.xz"
+            );
+            assert_eq!(
+                cpu_archive_url(version, triple),
+                want,
+                "v{version} / {triple}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_triple_from_maps_every_platform_we_publish() {
+        // (os, arch, musl, triple)
+        let cases = [
+            ("macos", "aarch64", false, "aarch64-apple-darwin"),
+            ("macos", "x86_64", false, "x86_64-apple-darwin"),
+            ("linux", "x86_64", false, "x86_64-unknown-linux-gnu"),
+            ("linux", "x86_64", true, "x86_64-unknown-linux-musl"),
+            ("linux", "aarch64", false, "aarch64-unknown-linux-gnu"),
+            ("linux", "aarch64", true, "aarch64-unknown-linux-musl"),
+        ];
+        for (os, arch, musl, want) in cases {
+            assert_eq!(target_triple_from(os, arch, musl), want, "{os}/{arch}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_flat_keeps_only_allowed_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("extract");
+        // 600 bytes crosses the 512-byte block padding boundary.
+        let binary = vec![b'k'; 600];
+        let archive = pack_ustar(&[
+            TarMember::dir("kwaainet-x86_64-unknown-linux-gnu/"),
+            TarMember::file("kwaainet-x86_64-unknown-linux-gnu/kwaainet", &binary),
+            TarMember::file("kwaainet-x86_64-unknown-linux-gnu/README.md", b"docs"),
+        ]);
+        let keep = extract_tar_flat(&archive[..], &dest, cpu_archive_allow).unwrap();
+        assert_eq!(keep, 1, "kept {keep} members");
+        assert_eq!(std::fs::read(dest.join("kwaainet")).unwrap(), binary);
+        assert!(!dest.join("README.md").exists());
+        assert_eq!(
+            std::fs::read_dir(&dest).unwrap().count(),
+            1,
+            "dest holds more than the binary"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_flat_never_escapes_the_dest_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dest = root.join("extract");
+        let archive = pack_ustar(&[
+            TarMember::file("dir/../../pwned", b"1"),
+            TarMember::file("../../pwned2", b"2"),
+            TarMember::file("/pwned3", b"3"),
+            TarMember::file("./pwned4", b"4"),
+            TarMember::file(".", b"5"),
+        ]);
+        let keep = extract_tar_flat(&archive[..], &dest, |_| true).unwrap();
+        // "." flattens to nothing; the other four land inside dest.
+        assert_eq!(keep, 4, "kept {keep} members");
+        for (name, body) in [
+            ("pwned", &b"1"[..]),
+            ("pwned2", b"2"),
+            ("pwned3", b"3"),
+            ("pwned4", b"4"),
+        ] {
+            assert_eq!(
+                std::fs::read(dest.join(name)).unwrap(),
+                body,
+                "{name} was not flattened into dest"
+            );
+        }
+        // Where GNU tar (`-xJf`, finding F-003) and a shell installer
+        // (finding F-002) would have written.
+        assert!(!root.join("pwned").exists(), "escaped via dir/../../");
+        assert!(!root.join("pwned2").exists(), "escaped via ../../");
+        assert_eq!(
+            std::fs::read_dir(&dest).unwrap().count(),
+            4,
+            "dest holds more than the four flattened files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_flat_rejects_symlinks_hardlinks_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("extract");
+        let archive = pack_ustar(&[
+            // The classic tar attack: a symlink first, then a file written
+            // through it — at /etc/passwd, or at the install dir itself.
+            TarMember::symlink("victim", "/etc/passwd"),
+            TarMember::hardlink("victim2", "/etc/passwd"),
+            TarMember::dir("subdir"),
+            TarMember::file("victim", b"regular"),
+        ]);
+        let keep = extract_tar_flat(&archive[..], &dest, |_| true).unwrap();
+        assert_eq!(keep, 1, "kept {keep} members");
+        let victim = std::fs::symlink_metadata(dest.join("victim")).unwrap();
+        assert!(
+            victim.file_type().is_file(),
+            "victim must be the regular file, not the symlink"
+        );
+        assert_eq!(std::fs::read(dest.join("victim")).unwrap(), b"regular");
+        assert!(!dest.join("victim2").exists(), "hardlink was extracted");
+        assert!(
+            !dest.join("subdir").exists(),
+            "directory entry was extracted"
+        );
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_flat_normalizes_modes_instead_of_trusting_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("extract");
+        let archive = pack_ustar(&[
+            TarMember::file("kwaainet", b"bin").with_mode(0o4755), // setuid?
+            TarMember::file("libx.so.0", b"lib").with_mode(0o777), // world-writable
+            TarMember::file("README", b"docs").with_mode(0o666),
+        ]);
+        extract_tar_flat(&archive[..], &dest, |_| true).unwrap();
+        let mode = |name: &str| {
+            std::fs::metadata(dest.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("kwaainet"), 0o755, "setuid bit rode in on the header");
+        assert_eq!(
+            mode("libx.so.0"),
+            0o755,
+            "world-write rode in on the header"
+        );
+        assert_eq!(mode("README"), 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_flat_rejects_a_corrupt_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut archive = pack_ustar(&[TarMember::file("kwaainet", b"bin")]);
+        // Flip a bit in the stored checksum: the recomputed sum no longer
+        // matches what the header claims.
+        archive[150] ^= 0x20;
+        let err = extract_tar_flat(&archive[..], &dir.path().join("x"), |_| true).unwrap_err();
+        assert!(
+            format!("{err:#}").to_lowercase().contains("checksum"),
+            "got: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_with_no_usable_members_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Just the end-of-archive marker: a valid, empty tar.
+        let empty = pack_ustar(&[]);
+        let err = extract_tar_flat(&empty[..], &dir.path().join("x"), |_| true).unwrap_err();
+        assert!(format!("{err:#}").contains("no usable"), "got: {err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_archive_flat_round_trips_the_tar_xz_we_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("kwaainet-x86_64-unknown-linux-gnu.tar.xz");
+        let tar = pack_ustar(&[
+            TarMember::dir("kwaainet-x86_64-unknown-linux-gnu/"),
+            TarMember::file("kwaainet-x86_64-unknown-linux-gnu/kwaainet", b"new binary"),
+            TarMember::file("kwaainet-x86_64-unknown-linux-gnu/README.md", b"docs"),
+        ]);
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut &tar[..], &mut xz).unwrap();
+        std::fs::write(&archive_path, &xz).unwrap();
+
+        let dest = dir.path().join("extract");
+        let keep = extract_archive_flat(&archive_path, &dest, cpu_archive_allow).unwrap();
+        assert_eq!(keep, 1, "kept {keep} members");
+        assert_eq!(std::fs::read(dest.join("kwaainet")).unwrap(), b"new binary");
+        assert!(!dest.join("README.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_archive_flat_rejects_unexpected_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("kwaainet.zip");
+        std::fs::write(&zip, b"PK\x03\x04 not our format").unwrap();
+        let err = extract_archive_flat(&zip, &dir.path().join("x"), |_| true).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unsupported archive format"),
+            "got: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_archive_flat_rejects_garbage() {
+        let dir = tempfile::tempdir().unwrap();
+        let xz = dir.path().join("kwaainet.tar.xz");
+        std::fs::write(&xz, b"this is not an xz stream").unwrap();
+        extract_archive_flat(&xz, &dir.path().join("x"), |_| true).unwrap_err();
     }
 }
