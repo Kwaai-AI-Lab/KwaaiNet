@@ -132,3 +132,23 @@ fn stop_with_a_stale_pid_file_reports_success_and_clears_it() {
         .stdout_has("KwaaiNet daemon stopped");
     assert!(!home.pid_file().exists());
 }
+
+fn with_config_line(from: &str, to: &str) -> Home {
+    let home = Home::sealed();
+    let cfg = support::SEALED_CONFIG.replace(from, to);
+    assert_ne!(cfg, support::SEALED_CONFIG, "SEALED_CONFIG lost {from:?}");
+    std::fs::write(home.file("config.yaml"), cfg).unwrap();
+    home
+}
+
+#[test]
+#[should_panic(expected = "unsealed: map endpoint")]
+fn the_seal_check_rejects_a_map_host_behind_userinfo() {
+    with_config_line("http://127.0.0.1:1/", "http://127.0.0.1:1@map.kwaai.ai/").assert_sealed();
+}
+
+#[test]
+#[should_panic(expected = "unsealed: ollama_port")]
+fn the_seal_check_rejects_the_default_ollama_port() {
+    with_config_line("ollama_port: 1\n", "").assert_sealed();
+}
