@@ -186,11 +186,8 @@ impl ControlServer {
     /// to the local host). A non-loopback bind publishes it to the network
     /// and needs an explicit opt-in (`KWAAI_CONTROL_TCP_NON_LOOPBACK=1`),
     /// read by the caller.
-    ///
-    /// Placeholder so the table-driven tests below land red first (today
-    /// any address binds); the guard arrives in the next commit.
-    fn tcp_bind_allowed(_addr: &std::net::SocketAddr, _opt_in: bool) -> bool {
-        true
+    fn tcp_bind_allowed(addr: &std::net::SocketAddr, opt_in: bool) -> bool {
+        addr.ip().is_loopback() || opt_in
     }
 
     async fn bind_listener(addr: &str) -> Result<Listener> {
@@ -205,6 +202,16 @@ impl ControlServer {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let listener = tokio::net::UnixListener::bind(&path).map_err(Error::Io)?;
+                // F-011: 0600 no matter the ambient umask — the pattern
+                // auth.rs set and the gRPC socket follows. Under umask 0
+                // (containers, some service managers) an unguarded socket
+                // would let any local user dial the unauthenticated control
+                // surface.
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                        .map_err(Error::Io)?;
+                }
                 return Ok(Listener::Unix { listener, path });
             }
             #[cfg(not(unix))]
@@ -222,6 +229,19 @@ impl ControlServer {
                 return Err(Error::Connection(format!("Invalid multiaddr: {addr}")));
             }
             let socket_addr = format!("{}:{}", parts[2], parts[4]);
+            // F-011: the control surface has no authentication; a
+            // non-loopback bind publishes it to the network. Refuse unless
+            // the operator opted in explicitly.
+            if let Ok(parsed) = socket_addr.parse::<std::net::SocketAddr>() {
+                let opt_in =
+                    std::env::var("KWAAI_CONTROL_TCP_NON_LOOPBACK").is_ok_and(|v| v == "1");
+                if !Self::tcp_bind_allowed(&parsed, opt_in) {
+                    return Err(Error::Connection(format!(
+                        "refusing non-loopback control-socket bind {parsed} \
+(the control socket is unauthenticated; set KWAAI_CONTROL_TCP_NON_LOOPBACK=1 to opt in)"
+                    )));
+                }
+            }
             let listener = tokio::net::TcpListener::bind(&socket_addr)
                 .await
                 .map_err(Error::Io)?;
