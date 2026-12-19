@@ -269,9 +269,7 @@ where
         return Err(WireError::FrameTooLarge { len });
     }
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
-    Ok(payload)
+    Ok(read_payload_incremental(reader, len).await?)
 }
 
 /// [`read_framed`] for `futures_io` readers — the trait family libp2p
@@ -307,9 +305,7 @@ where
         return Err(WireError::FrameTooLarge { len });
     }
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
-    Ok(payload)
+    Ok(read_payload_futures_incremental(reader, len).await?)
 }
 
 /// [`read_framed_futures`] with a read budget (finding F-006).
@@ -320,17 +316,68 @@ where
 /// timeouts; this exists for the inbound unary worker, where the read was
 /// the one phase with no deadline at all.
 ///
-/// Placeholder so the table-driven tests below land red first (today the
-/// budget does not exist — the read waits for the peer forever); the
-/// deadline arrives in the next commit.
+/// `biased` matters: the read arm is polled first, so a frame that is
+/// already complete (or a rejection that fires immediately, like
+/// [`WireError::FrameTooLarge`]) wins even against a zero budget — the
+/// deadline can mask a rejection, never manufacture one.
 pub async fn read_framed_deadline<R>(
     reader: &mut R,
-    _budget: std::time::Duration,
+    budget: std::time::Duration,
 ) -> WireResult<Vec<u8>>
 where
     R: futures::io::AsyncRead + Unpin,
 {
-    read_framed_futures(reader).await
+    tokio::select! {
+        biased;
+        result = read_framed_futures(reader) => result,
+        _ = tokio::time::sleep(budget) => Err(WireError::ReadDeadline {
+            budget_ms: budget.as_millis() as u64,
+        }),
+    }
+}
+
+/// Read a declared payload length in bounded steps, growing the buffer as
+/// bytes arrive rather than pre-committing the declared length (finding
+/// F-006). Committed memory tracks bytes actually received, plus at most
+/// one [`PAYLOAD_CHUNK`] of slack.
+const PAYLOAD_CHUNK: usize = 64 * 1024;
+
+async fn read_payload_futures_incremental<R>(
+    reader: &mut R,
+    len: usize,
+) -> std::result::Result<Vec<u8>, io::Error>
+where
+    R: futures::io::AsyncRead + Unpin,
+{
+    use futures::io::AsyncReadExt as _;
+
+    let mut payload = Vec::with_capacity(len.min(PAYLOAD_CHUNK));
+    while payload.len() < len {
+        let start = payload.len();
+        let want = (len - start).min(PAYLOAD_CHUNK);
+        payload.resize(start + want, 0);
+        reader.read_exact(&mut payload[start..]).await?;
+    }
+    Ok(payload)
+}
+
+/// [`read_payload_futures_incremental`] for the tokio twin — same shape,
+/// same 64 KiB steps, so the twins stay twins.
+async fn read_payload_incremental<R>(
+    reader: &mut R,
+    len: usize,
+) -> std::result::Result<Vec<u8>, io::Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut payload = Vec::with_capacity(len.min(PAYLOAD_CHUNK));
+    while payload.len() < len {
+        let start = payload.len();
+        let want = (len - start).min(PAYLOAD_CHUNK);
+        payload.resize(start + want, 0);
+        reader.read_exact(&mut payload[start..]).await?;
+    }
+    Ok(payload)
 }
 
 // ============================================================================
@@ -796,12 +843,21 @@ mod tests {
         }
     }
 
+    /// How a row feeds its reader.
+    enum Feed {
+        /// Bytes already buffered — every read completes immediately.
+        Ready(Vec<u8>),
+        /// One byte every `interval` (the attacker's tool).
+        Trickle(Vec<u8>),
+        /// Never a byte, never a wake.
+        Stall,
+    }
+
     /// One row of the read-deadline table.
     struct DeadlineCase {
         description: &'static str,
         budget: std::time::Duration,
-        /// Feed the reader this. `None` = never yields at all.
-        input: Option<Vec<u8>>,
+        feed: Feed,
         /// Interval between bytes the reader yields.
         interval: std::time::Duration,
         /// How long the case may take in wall time before the row itself is
@@ -817,7 +873,7 @@ mod tests {
             DeadlineCase {
                 description: "complete frame within budget",
                 budget: std::time::Duration::from_secs(5),
-                input: Some(frame(b"hello frame")),
+                feed: Feed::Trickle(frame(b"hello frame")),
                 interval: std::time::Duration::from_millis(1),
                 row_bound: std::time::Duration::from_secs(2),
                 expect: Ok(Some(b"hello frame".to_vec())),
@@ -825,7 +881,7 @@ mod tests {
             DeadlineCase {
                 description: "empty payload within budget",
                 budget: std::time::Duration::from_secs(5),
-                input: Some(frame(b"")),
+                feed: Feed::Trickle(frame(b"")),
                 interval: std::time::Duration::from_millis(1),
                 row_bound: std::time::Duration::from_secs(2),
                 expect: Ok(Some(vec![])),
@@ -837,7 +893,7 @@ mod tests {
                 // 4096-byte payload at 4ms/byte is ~16s of trickle; the
                 // varint lands immediately, so the budget expires deep in
                 // the payload phase.
-                input: Some(frame(&vec![0xA5u8; 4096])),
+                feed: Feed::Trickle(frame(&vec![0xA5u8; 4096])),
                 interval: std::time::Duration::from_millis(4),
                 row_bound: std::time::Duration::from_secs(1),
                 expect: Err("budget"),
@@ -845,17 +901,20 @@ mod tests {
             DeadlineCase {
                 description: "stalled before the length prefix completes",
                 budget: std::time::Duration::from_millis(50),
-                input: None,
+                feed: Feed::Stall,
                 interval: std::time::Duration::from_millis(1),
                 row_bound: std::time::Duration::from_secs(1),
                 expect: Err("budget"),
             },
-            // Corner: an oversized declaration is refused on its own merits,
-            // instantly — the deadline must not mask or race it.
+            // Corner: with the bytes already buffered, an oversized
+            // declaration is refused on its own merits, instantly — the
+            // deadline must not mask the rejection. (With a *trickling*
+            // reader the varint itself takes time, and a 1ns budget rightly
+            // expires first — that is the deadline doing its job, not a race.)
             DeadlineCase {
-                description: "oversized declaration beats the deadline",
+                description: "buffered oversized declaration beats the deadline",
                 budget: std::time::Duration::from_nanos(1),
-                input: Some(
+                feed: Feed::Ready(
                     unsigned_varint::encode::usize(
                         MAX_FRAME_LEN + 1,
                         &mut unsigned_varint::encode::usize_buffer(),
@@ -872,8 +931,16 @@ mod tests {
     #[tokio::test]
     async fn read_framed_deadline_table() {
         for case in deadline_cases() {
-            let got = match case.input {
-                Some(data) => {
+            let got = match case.feed {
+                Feed::Ready(data) => {
+                    let mut reader = futures::io::Cursor::new(data);
+                    tokio::time::timeout(
+                        case.row_bound,
+                        read_framed_deadline(&mut reader, case.budget),
+                    )
+                    .await
+                }
+                Feed::Trickle(data) => {
                     let mut reader = TrickleReader {
                         data,
                         pos: 0,
@@ -886,7 +953,7 @@ mod tests {
                     )
                     .await
                 }
-                None => {
+                Feed::Stall => {
                     let mut reader = StallingReader;
                     tokio::time::timeout(
                         case.row_bound,
