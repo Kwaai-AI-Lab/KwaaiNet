@@ -1,0 +1,569 @@
+kwaainet  [subcommand required]
+kwaainet start
+    --model <MODEL>  [Set]
+    --blocks <BLOCKS>  [Set]
+    --port <PORT>  [Set]
+    --grpc-port <GRPC_PORT>  [Set]
+    --no-gpu  [SetTrue]
+    --public-name <PUBLIC_NAME>  [Set]
+    --public-ip <PUBLIC_IP>  [Set]
+    --announce-addr <ANNOUNCE_ADDR>  [Set]
+    --identity-key <IDENTITY_KEY>  [Set]
+    --no-relay  [SetTrue]
+    --shard  [SetTrue]
+    --no-contribute  [SetTrue]
+    --daemon  [SetTrue]
+kwaainet stop
+kwaainet restart
+kwaainet status
+    --json  [SetTrue]
+kwaainet logs
+    --lines -n <LINES>  [default=50; Set]
+    --follow -f  [SetTrue]
+    --shard  [SetTrue]
+    --storage  [SetTrue]
+kwaainet config
+    --json  [SetTrue]
+kwaainet config show
+kwaainet config set
+    <key>  [required; Set]
+    <value>  [required; Set]
+kwaainet health-status
+kwaainet health-enable
+kwaainet health-disable
+kwaainet node-health
+kwaainet service  [subcommand required]
+kwaainet service install
+kwaainet service uninstall
+kwaainet service status
+kwaainet service restart
+kwaainet reconnect
+kwaainet monitor  [subcommand required]
+kwaainet monitor stats
+kwaainet monitor alert
+    --enable  [SetTrue]
+    --disable  [SetTrue]
+    --threshold <MINUTES>  [Set]
+    --webhook <URL>  [Set]
+    --min-connections <MIN_CONNECTIONS>  [Set]
+kwaainet update
+    --check  [SetTrue]
+    --force  [SetTrue]
+kwaainet calibrate
+    --model <MODEL>  [Set]
+    --force  [SetTrue]
+    --quick  [default=true; SetTrue]
+    --apply <PROFILE>  [Set]
+kwaainet load-model
+    <model>  [required; Set]
+kwaainet generate
+    <model>  [required; Set]
+    <prompt>  [required; Set]
+kwaainet benchmark
+    <model>  [Set]
+    --steps <STEPS>  [default=20; Set]
+    --gpu  [SetTrue]
+    --model-path <PATH>  [Set]
+kwaainet serve
+    <model>  [Set]
+    --port <PORT>  [default=11435; Set]
+kwaainet setup
+    --get-deps  [hidden; SetTrue]
+kwaainet identity  [subcommand required]
+    --json  [SetTrue]
+kwaainet identity show
+kwaainet identity import-vc
+    <path>  [required; Set]
+kwaainet identity list-vcs
+kwaainet identity verify-vc
+    <path>  [required; Set]
+kwaainet p2p  [subcommand required]
+kwaainet p2p info
+kwaainet p2p peers  [subcommand required]
+kwaainet p2p peers list
+kwaainet p2p peers find
+    <peer_id>  [required; Set]
+    --timeout <TIMEOUT>  [default=10; Set]
+kwaainet p2p peers connect
+    --addr <ADDR>  [Set; conflicts=peer]
+    --peer <PEER>  [Set; conflicts=addr]
+    --message <MESSAGE>  [Set]
+kwaainet p2p peers send
+    --peer <PEER>  [required; Set]
+    --proto <PROTO>  [default=/kwaai/p2p/hello/1.0.0; Set]
+    --message <MESSAGE>  [Set]
+    --payload-hex <HEX>  [Set]
+    --payload-bin <PATH>  [Set]
+    --stdin  [SetTrue]
+    --timeout <TIMEOUT>  [default=10; Set]
+kwaainet p2p probe
+    --peer <PEER>  [required; Set]
+    --count <COUNT>  [default=7; Set]
+    --proto <PROTO>  [Set]
+    --concurrency <CONCURRENCY>  [Set]
+    --payload-bytes <PAYLOAD_BYTES>  [default=1; Set]
+    --timeout <TIMEOUT>  [default=10; Set]
+kwaainet vpk  [subcommand required]
+kwaainet vpk enable
+    --mode <MODE>  [required; Set]
+    --port <PORT>  [default=7432; Set]
+kwaainet vpk disable
+kwaainet vpk status
+kwaainet vpk discover
+    --json  [SetTrue]
+kwaainet vpk shard
+    --kb-id <NAME>  [required; Set]
+    --eve-count <N>  [default=1; Set]
+kwaainet vpk resolve
+    --kb-id <NAME>  [required; Set]
+kwaainet vpk tenant  [subcommand required]
+kwaainet vpk tenant create
+    --eve-peer-id <PEER_ID>  [required; Set]
+    --capacity-mb <MB>  [default=1024; Set]
+    --name <NAME>  [Set]
+    --dimension <DIM>  [default=384; Set]
+kwaainet vpk tenant list
+    --eve-peer-id <PEER_ID>  [required; Set]
+kwaainet vpk tenant info
+    <tenant_id>  [required; Set]
+    --eve-peer-id <PEER_ID>  [required; Set]
+kwaainet vpk tenant delete
+    <tenant_id>  [required; Set]
+    --eve-peer-id <PEER_ID>  [required; Set]
+    --yes  [SetTrue]
+kwaainet vpk bench
+    --eve-peer-ids <PEER_IDS>  [required; Set]
+    --vectors <VECTORS>  [default=50000; Set]
+    --dimensions <DIMENSIONS>  [default=384; Set]
+    --queries <QUERIES>  [default=200; Set]
+    --top-k <TOP_K>  [default=10; Set]
+    --batch-size <BATCH_SIZE>  [default=500; Set]
+    --qdrant-url <QDRANT_URL>  [default=http://localhost:6333; Set]
+    --qdrant-api-key <KEY>  [Set]
+    --qdrant-cloud-url <URL>  [Set]
+    --qdrant-cloud-api-key <KEY>  [Set]
+kwaainet reputation  [subcommand required]
+kwaainet reputation list
+kwaainet reputation show
+    <peer_id>  [required; Set]
+kwaainet reputation reset
+    <peer_id>  [required; Set]
+kwaainet ask
+    <target>  [required; Set]
+    <message>  [required; Set]
+    --model <ID>  [Set]
+kwaainet manifest
+    <target>  [required; Set]
+    --json  [SetTrue]
+kwaainet run
+    <target>  [required; Set]
+    <file>  [required; Set]
+    --language <ID>  [Set]
+    --stdin <TEXT>  [Set]
+    --arg <ARG>  [Append]
+    --public  [SetTrue]
+    --timeout <TIMEOUT>  [default=300; Set]
+kwaainet storage  [subcommand required]
+kwaainet storage init
+    --capacity-gb <CAPACITY_GB>  [Set]
+    --port <PORT>  [default=7432; Set]
+    --data-dir <PATH>  [Set]
+kwaainet storage status
+kwaainet storage serve
+kwaainet storage start
+kwaainet storage stop
+kwaainet storage destroy
+    --yes -y  [SetTrue]
+kwaainet uninstall
+    --yes -y  [SetTrue]
+    --keep-data  [SetTrue]
+kwaainet shard  [subcommand required]
+kwaainet shard serve
+    --model-path <PATH>  [Set]
+    --start-block <START_BLOCK>  [Set]
+    --blocks <BLOCKS>  [Set]
+    --no-gpu  [SetTrue]
+    --use-gpu  [SetTrue]
+    --auto  [SetTrue]
+    --no-auto  [SetTrue]
+    --auto-rebalance  [SetTrue]
+    --force-blocks  [SetTrue]
+    --mlx  [SetTrue]
+    --hf-token <TOKEN>  [Set]
+kwaainet shard run
+    <prompt>  [required; Set]
+    --model <MODEL>  [Set]
+    --total-blocks <TOTAL_BLOCKS>  [Set]
+    --max-tokens <MAX_TOKENS>  [Set]
+    --session-id <SESSION_ID>  [Set]
+    --name-filter <SUBSTR>  [Set]
+    --temperature <TEMPERATURE>  [default=1.0; Set]
+    --top-p <TOP_P>  [default=1.0; Set]
+    --top-k <TOP_K>  [default=0; Set]
+    --model-path <PATH>  [Set]
+    --local  [SetTrue]
+    --no-gpu  [SetTrue]
+    --stats  [SetTrue]
+    --route <ROUTE>  [values=star|chain; Set]
+    --circuit <ID>  [Set]
+    --inference-url <URL>  [Set]
+kwaainet shard status
+kwaainet shard chain
+    --dht-prefix <DHT_PREFIX>  [Set]
+    --total-blocks <TOTAL_BLOCKS>  [default=32; Set]
+kwaainet shard api
+    --port <PORT>  [default=8080; Set]
+    --total-blocks <TOTAL_BLOCKS>  [Set]
+    --model <MODEL>  [Set]
+    --model-path <PATH>  [Set]
+    --temperature <TEMPERATURE>  [default=0.7; Set]
+    --ollama-model <MODEL>  [Set]
+    --gguf-path <PATH>  [Set]
+    --name-filter <SUBSTR>  [Set]
+    --circuit <ID>  [Set]
+    --peer <PEER_ID>  [Set]
+kwaainet shard download
+    <model>  [Set]
+    --hf-token <TOKEN>  [Set]
+    --start-block <START_BLOCK>  [Set]
+    --blocks <BLOCKS>  [Set]
+kwaainet shard gap
+kwaainet shard circuit  [subcommand required]
+kwaainet shard circuit create
+    --name-filter <SUBSTR>  [Set]
+    --ttl-minutes <TTL_MINUTES>  [default=30; Set]
+kwaainet shard circuit list
+kwaainet shard circuit close
+    <id>  [required; Set]
+kwaainet rag  [subcommand required]
+kwaainet rag init
+    --kb <NAME>  [default=default; Set]
+    --embed-model <EMBED_MODEL>  [default=nomic-embed-text; Set]
+    --rag-dir <PATH>  [Set]
+    --graph  [SetTrue]
+kwaainet rag list
+kwaainet rag connect-eve
+    <peer_id>  [required; Set]
+    --url <URL>  [Set]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag ingest
+    <file>  [required; Set]
+    --doc-name <DOC_NAME>  [Set]
+    --chunk-size <CHUNK_SIZE>  [default=800; Set]
+    --chunk-overlap <CHUNK_OVERLAP>  [default=200; Set]
+    --min-chunk-len <MIN_CHUNK_LEN>  [default=20; Set]
+    --extract-entities  [SetTrue]
+    --inference-url <URL>  [Set]
+    --extraction-model <MODEL>  [default=default; Set]
+    --chunk-strategy <STRATEGY>  [default=character; Set]
+    --surr-mode <MODE>  [default=truncated; Set]
+    --doc-meta <YAML_FILE>  [Set]
+    --doc-schema <YAML_FILE>  [Set]
+    --ontology-library <DIR>  [Set]
+    --own-corpus <NAME>  [Set]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag query
+    <text>  [required; Set]
+    --top-k -k <TOP_K>  [default=20; Set]
+    --min-score <MIN_SCORE>  [default=0.0; Set]
+    --json  [SetTrue]
+    --kb <NAME>  [default=default; Set]
+    --understand  [SetTrue]
+    --inference-url <URL>  [Set]
+    --mode <MODE>  [default=iterative; Set]
+    --model <MODEL>  [default=default; Set]
+    --hyde  [SetTrue]
+    --hyde-alpha <ALPHA>  [Set]
+    --rerank  [SetTrue]
+    --graph-mode <MODE>  [default=inject; Set]
+    --query-classify <METHOD>  [default=rule; Set]
+kwaainet rag chat
+    --top-k -k <TOP_K>  [default=20; Set]
+    --inference-url <INFERENCE_URL>  [Set]
+    --kb <NAME>  [default=default; Set]
+    --understand  [SetTrue]
+    --model <MODEL>  [default=default; Set]
+    --hyde  [SetTrue]
+    --hyde-alpha <ALPHA>  [Set]
+    --rerank  [SetTrue]
+    --mode <MODE>  [default=iterative; Set]
+    --local  [SetTrue]
+    --no-narrate  [SetTrue]
+    --pace <MS>  [default=12; Set]
+    --no-cache  [SetTrue]
+    --no-judge  [SetTrue]
+    --no-interactive  [SetTrue]
+kwaainet rag docs
+    --kb <NAME>  [default=default; Set]
+kwaainet rag delete-doc
+    <name>  [required; Set]
+    --yes -y  [SetTrue]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag reembed-vectors
+    --embed-url <URL>  [Set]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag destroy
+    --yes -y  [SetTrue]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag rebuild
+    <file>  [required; Set]
+    --kb <NAME>  [default=default; Set]
+    --embed-model <EMBED_MODEL>  [default=nomic-embed-text; Set]
+    --inference-urls <URLS>  [default=http://localhost:11434; Set]
+    --model <MODEL>  [default=llama3.2:3b; Set]
+    --workers <N>  [default=4; Set]
+    --seed-file <FILE>  [Set]
+    --chunk-strategy <STRATEGY>  [default=paragraph; Set]
+    --doc-meta <YAML_FILE>  [Set]
+    --doc-schema <YAML_FILE>  [Set]
+    --entity-types <TYPES>  [Set]
+    --relation-types <TYPES>  [Set]
+    --no-relations  [SetTrue]
+    --timeline  [SetTrue]
+    --graph-window <N>  [default=1; Set]
+    --sample-pct <PERCENT>  [Set]
+    --yes -y  [SetTrue]
+    --axiomatic-threshold <FLOAT>  [default=0.0; Set]
+    --relation-threshold-high <FLOAT>  [default=0.0; Set]
+    --relation-threshold-low <FLOAT>  [default=0.0; Set]
+kwaainet rag serve
+    --port <PORT>  [default=9090; Set]
+    --inference-url <INFERENCE_URL>  [default=http://localhost:8080; Set]
+    --top-k -k <TOP_K>  [default=20; Set]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag sync
+    <folder>  [required; Set]
+    --extensions <EXTENSIONS>  [default=txt,md,pdf,docx,doc; Set]
+    --delete  [SetTrue]
+    --watch  [SetTrue]
+    --interval <INTERVAL>  [default=60; Set]
+    --chunk-size <CHUNK_SIZE>  [default=800; Set]
+    --chunk-overlap <CHUNK_OVERLAP>  [default=200; Set]
+    --min-chunk-len <MIN_CHUNK_LEN>  [default=20; Set]
+    --extract-entities  [SetTrue]
+    --inference-url <URL>  [Set]
+    --extraction-model <MODEL>  [default=default; Set]
+    --chunk-strategy <STRATEGY>  [default=character; Set]
+    --surr-mode <MODE>  [default=truncated; Set]
+    --doc-meta <YAML_FILE>  [Set]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag graph  [subcommand required]
+    --kb <NAME>  [global; default=default; Set]
+kwaainet rag graph stats
+kwaainet rag graph show
+    <name>  [required; Set]
+kwaainet rag graph clear
+    --all  [SetTrue]
+    --yes -y  [SetTrue]
+kwaainet rag graph build
+    --inference-url <URL>  [Set]
+    --model <MODEL>  [default=default; Set]
+    --limit <N>  [Set]
+    --docs <PATTERNS>  [Set]
+    --workers <N>  [default=1; Set]
+    --inference-urls <URLS>  [Set]
+    --entity-types <TYPES>  [Set]
+    --relation-types <TYPES>  [Set]
+    --no-relations  [SetTrue]
+    --graph-window <N>  [default=1; Set]
+    --reset-graph  [SetTrue]
+    --sample-pct <PERCENT>  [Set]
+    --chunk-ids <FILE>  [Set]
+    --gliner-url <URL>  [Set]
+    --entity-centric  [SetTrue]
+    --chunk-batch <N>  [default=1; Set]
+    --ec-refine-threshold <THRESHOLD>  [default=0.0; Set]
+    --ec-refine-budget <N>  [default=50; Set]
+    --ec-refine-only  [SetTrue]
+    --validation-model <MODEL>  [Set]
+    --validation-floor <FLOAT>  [default=0.7; Set]
+    --validation-budget <N>  [default=200; Set]
+    --timeline  [SetTrue]
+    --axiomatic-threshold <FLOAT>  [default=0.0; Set]
+    --relation-threshold-high <FLOAT>  [default=0.0; Set]
+    --relation-threshold-low <FLOAT>  [default=0.0; Set]
+kwaainet rag graph unmerge
+    --entity-type <TYPE>  [default=Person; Set]
+    --canonical <NAME>  [Set; conflicts=pairs_file]
+    --alias <NAME>  [Set; conflicts=pairs_file]
+    --pairs-file <FILE>  [Set; conflicts=canonical,alias]
+kwaainet rag graph seed
+    --file <FILE>  [required; Set]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag graph seed-from-json
+    --file <FILE>  [required; Set]
+    --emit-yaml <FILE>  [Set]
+kwaainet rag graph dedup
+    --threshold <FLOAT>  [default=0.85; Set]
+    --auto  [SetTrue]
+    --auto-threshold <FLOAT>  [Set]
+    --dry-run  [SetTrue]
+kwaainet rag graph reembed
+    --embed-url <URL>  [Set]
+kwaainet rag graph chunk-tag
+    --embed-url <URL>  [Set]
+    --max-tags <MAX_TAGS>  [default=3; Set]
+    --restore  [SetTrue]
+kwaainet rag graph delete
+    <name>  [required; Set]
+    --entity-type <TYPE>  [default=Person; Set]
+kwaainet rag graph ghost-prune
+    --with-relations  [SetTrue]
+    --dry-run  [SetTrue]
+kwaainet rag graph score
+    --top <N>  [default=20; Set]
+    --json  [SetTrue]
+kwaainet rag graph alias-scan
+    --auto  [SetTrue]
+    --dry-run  [SetTrue]
+    --min-hits <N>  [default=1; Set]
+kwaainet rag graph coref
+    --inference-url <URL>  [default=http://localhost:11434; Set]
+    --model <MODEL>  [default=llama3.1:8b; Set]
+    --sample <FRAC>  [default=1.0; Set]
+    --window <N>  [default=2; Set]
+    --output <FILE>  [Set]
+    --commit  [SetTrue]
+    --no-llm  [SetTrue]
+kwaainet rag graph remove-relation
+    --from <NAME>  [required; Set]
+    --relation <TYPE>  [required; Set]
+    --to <NAME>  [required; Set]
+kwaainet rag graph extract-relations
+    --inference-url <URL>  [default=http://localhost:11434; Set]
+    --model <MODEL>  [default=llama3.1:8b; Set]
+    --sample <FRAC>  [default=0.01; Set]
+    --output <FILE>  [Set]
+    --commit  [SetTrue]
+    --list-models  [SetTrue]
+    --pull <MODEL>  [Set]
+    --rc  [SetTrue]
+    --rc-window <N>  [default=200; Set]
+kwaainet rag graph sanitize
+kwaainet rag graph set-metadata
+    --doc-schema <FILE>  [required; Set]
+kwaainet rag graph enrich-entities
+    --inference-url <URL>  [default=http://localhost:11434; Set]
+    --inference-urls <URLS>  [Set]
+    --model <MODEL>  [default=llama3.1:8b; Set]
+    --workers <N>  [default=4; Set]
+    --min-mentions <N>  [default=2; Set]
+    --entity-types <TYPES>  [default=Person,Place,Organization; Set]
+    --limit <N>  [Set]
+    --force  [SetTrue]
+    --no-gender  [SetTrue]
+kwaainet rag graph coref-marriage
+    --output <FILE>  [Set]
+    --commit  [SetTrue]
+kwaainet rag graph set-description
+    --entity <NAME>  [required; Set]
+    --description <TEXT>  [required; Set]
+kwaainet rag graph retype
+    --entity <NAME>  [required; Set]
+    --new-type <TYPE>  [required; Set]
+    --yes -y  [SetTrue]
+kwaainet rag graph export
+    --output-dir <DIR>  [required; Set]
+kwaainet rag graph import
+    --input-dir <DIR>  [required; Set]
+    --since <SECS>  [default=0; Set]
+kwaainet rag graph timeline  [subcommand required]
+kwaainet rag graph timeline build
+    --inference-urls <URL>  [delimiter=,; Append]
+    --model <MODEL>  [default=llama3.1:8b; Set]
+    --workers <N>  [default=4; Set]
+    --reset  [SetTrue]
+    --confidence-threshold <THRESHOLD>  [default=0.6; Set]
+kwaainet rag graph timeline show
+    --entity <NAME>  [required; Set]
+kwaainet rag graph timeline export-mermaid
+    --entity <NAME>  [required; Set]
+kwaainet rag graph timeline stats
+kwaainet rag graph timeline delete-event
+    --entity <NAME>  [required; Set]
+    --description <TEXT>  [Set]
+    --date <DATE>  [Set]
+    --yes -y  [SetTrue]
+kwaainet rag graph schema  [subcommand required]
+kwaainet rag graph schema load
+    --file <FILE>  [required; Set]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag graph schema select
+    --library <DIR>  [required; Set]
+    --kb <NAME>  [default=default; Set]
+    --dry-run  [SetTrue]
+    --sample <N>  [default=60; Set]
+    --min-share <F>  [default=0.15; Set]
+    --explain  [SetTrue]
+    --own-corpus <NAME>  [Set]
+kwaainet rag graph schema set
+    --file <FILE>  [required; Set]
+    --kb <NAME>  [default=default; Set]
+kwaainet rag graph schema show
+    --kb <NAME>  [default=default; Set]
+kwaainet rag cache  [subcommand required]
+    --kb <NAME>  [global; default=default; Set]
+kwaainet rag cache stats
+kwaainet rag cache clear
+kwaainet rag eval
+    --questions <FILE>  [required; Set]
+    --kb <NAME>  [default=default; Set]
+    --inference-url <URL>  [Set]
+    --model <MODEL>  [default=llama3.1:8b; Set]
+    --top-k -k <TOP_K>  [default=20; Set]
+    --mode <MODE>  [default=iterative; Set]
+    --hyde  [SetTrue]
+    --hyde-alpha <ALPHA>  [Set]
+    --rerank  [SetTrue]
+    --understand  [SetTrue]
+    --llm-judge  [SetTrue]
+    --judge-model <MODEL>  [Set]
+    --output <FILE>  [Set]
+    --progress-file <FILE>  [Set]
+    --graph-mode <MODE>  [default=inject; Set]
+    --query-classify <METHOD>  [default=rule; Set]
+    --summary-expansion  [SetTrue]
+    --biographical-expansion  [SetTrue]
+    --semantic-score  [SetTrue]
+    --semantic-low <FLOAT>  [default=0.55; Set]
+    --semantic-high <FLOAT>  [default=0.85; Set]
+    --dump-jsonl <FILE>  [Set]
+    --run-tag <TAG>  [Set]
+kwaainet rag dream  [subcommand required]
+    --kb <NAME>  [global; default=default; Set]
+kwaainet rag dream run
+    --inference-url <URL>  [Set]
+    --inference-urls <URLS>  [Set]
+    --model <MODEL>  [default=default; Set]
+    --threshold <FLOAT>  [default=0.6; Set]
+    --dedup-threshold <FLOAT>  [default=0.92; Set]
+    --max-completions <N>  [default=50; Set]
+    --workers <N>  [default=4; Set]
+    --prune-threshold <FLOAT>  [default=0.3; Set]
+    --no-relations  [SetTrue]
+    --relation-summary  [SetTrue]
+kwaainet rag dream status
+kwaainet rag dream embed-eval
+    --max-queries <N>  [Set]
+    --output <PATH>  [Set]
+    --verbose  [SetTrue]
+    --json  [SetTrue]
+kwaainet rag summarize
+    --kb <NAME>  [default=default; Set]
+    --inference-url <URL>  [default=http://localhost:11434; Set]
+    --model <MODEL>  [default=llama3.1:8b; Set]
+    --window-size <N>  [default=10; Set]
+    --reset  [SetTrue]
+kwaainet run-node  [hidden]
+    --model <MODEL>  [Set]
+    --blocks <BLOCKS>  [Set]
+    --port <PORT>  [Set]
+    --grpc-port <GRPC_PORT>  [Set]
+    --no-gpu  [SetTrue]
+    --public-name <PUBLIC_NAME>  [Set]
+    --public-ip <PUBLIC_IP>  [Set]
+    --announce-addr <ANNOUNCE_ADDR>  [Set]
+    --identity-key <IDENTITY_KEY>  [Set]
+    --no-relay  [SetTrue]
+    --shard  [SetTrue]
+    --no-contribute  [SetTrue]
