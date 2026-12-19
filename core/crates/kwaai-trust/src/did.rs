@@ -111,8 +111,37 @@ pub fn p256_spki_to_did(spki_bytes: &[u8]) -> Result<String, anyhow::Error> {
             uncompressed[0]
         ));
     }
-    let x = &uncompressed[1..33];
-    let y_lsb = uncompressed[64];
+    Ok(did_from_p256_tail(&uncompressed[1..]))
+}
+
+/// Derive a `did:key:` DID from a raw 65-byte uncompressed P-256 point
+/// (`0x04 || x || y`) (finding F-014).
+///
+/// This is the COSE-path twin of [`p256_spki_to_did`]: the summit server
+/// must derive a registrant's DID from the *verified* passkey COSE key
+/// rather than from client-asserted SPKI bytes, and the COSE form of a
+/// P-256 key is exactly this point. Both paths produce identical DIDs
+/// for the same key (pinned by tests).
+pub fn p256_point_to_did(point: &[u8]) -> Result<String, anyhow::Error> {
+    if point.len() != 65 {
+        return Err(anyhow::anyhow!(
+            "P-256 point must be 65 bytes (0x04 || x || y), got {}",
+            point.len()
+        ));
+    }
+    if point[0] != 0x04 {
+        return Err(anyhow::anyhow!(
+            "P-256 point must be uncompressed (0x04 prefix), got 0x{:02x}",
+            point[0]
+        ));
+    }
+    Ok(did_from_p256_tail(&point[1..]))
+}
+
+/// Shared tail of both derivation paths: compress the point and encode it.
+fn did_from_p256_tail(x_y: &[u8]) -> String {
+    let x = &x_y[..32];
+    let y_lsb = x_y[63]; // x (32) || y (32); the LSB of y is the last byte
 
     // Compress: 0x02 if y is even, 0x03 if y is odd
     let prefix = if y_lsb & 1 == 0 { 0x02u8 } else { 0x03u8 };
@@ -126,25 +155,7 @@ pub fn p256_spki_to_did(spki_bytes: &[u8]) -> Result<String, anyhow::Error> {
     multikey.extend_from_slice(&compressed);
 
     // Base58btc encode and prepend multibase 'z' prefix
-    Ok(format!(
-        "did:key:z{}",
-        bs58::encode(&multikey).into_string()
-    ))
-}
-
-/// Derive a `did:key:` DID from a raw 65-byte uncompressed P-256 point
-/// (`0x04 || x || y`) (finding F-014).
-///
-/// This is the COSE-path twin of [`p256_spki_to_did`]: the summit server
-/// must derive a registrant's DID from the *verified* passkey COSE key
-/// rather than from client-asserted SPKI bytes, and the COSE form of a
-/// P-256 key is exactly this point.
-///
-/// Placeholder so the table-driven tests below land red first; the
-/// derivation arrives in the next commit.
-#[allow(dead_code)] // wired into the SPKI path in the next commit
-pub fn p256_point_to_did(_point: &[u8]) -> Result<String, anyhow::Error> {
-    Err(anyhow::anyhow!("point-based DID derivation is not implemented"))
+    format!("did:key:z{}", bs58::encode(&multikey).into_string())
 }
 
 #[cfg(test)]
