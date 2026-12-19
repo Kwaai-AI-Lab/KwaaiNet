@@ -13,14 +13,14 @@
 //! `PeerId`. Any Verifiable Credentials issued to the previous PeerId become
 //! orphaned — their subject DID no longer matches the node's current identity.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use libp2p::{identity::Keypair, PeerId};
 use std::path::{Path, PathBuf};
 use tracing::info;
 
 use crate::cli::{IdentityAction, IdentityArgs};
 use crate::display::*;
-use kwaai_trust::{verify, CredentialStore, TrustScore, VerifiableCredential};
+use kwaai_trust::{verify, verify_trusted, CredentialStore, TrustScore, VerifiableCredential};
 
 // ---------------------------------------------------------------------------
 // NodeIdentity — the persistent cryptographic identity
@@ -105,7 +105,10 @@ impl NodeIdentity {
 pub async fn run_identity_command(args: IdentityArgs) -> Result<()> {
     match args.action {
         IdentityAction::Show => show_identity(args.json).await,
-        IdentityAction::ImportVc { path } => import_vc(&path).await,
+        IdentityAction::ImportVc {
+            path,
+            allow_untrusted_issuer,
+        } => import_vc(&path, allow_untrusted_issuer).await,
         IdentityAction::ListVcs => list_vcs().await,
         IdentityAction::VerifyVc { path } => verify_vc_cmd(&path).await,
     }
@@ -180,11 +183,23 @@ async fn show_identity(json: bool) -> Result<()> {
 // import-vc
 // ---------------------------------------------------------------------------
 
-async fn import_vc(path: &Path) -> Result<()> {
+/// Decide whether a verified VC may be imported (finding F-016).
+///
+/// Placeholder replicating today's behaviour — import regardless — so the
+/// table-driven tests land red first; the gate arrives in the next commit.
+fn import_decision(_result: &kwaai_trust::VerificationResult, _allow_untrusted: bool) -> Result<(), String> {
+    Ok(())
+}
+
+async fn import_vc(path: &Path, allow_untrusted: bool) -> Result<()> {
     let store = CredentialStore::open_default()?;
     let vc = store.import_file(path)?;
 
-    let result = verify(&vc);
+    let cfg = crate::config::KwaaiNetConfig::load_or_create()?;
+    let result = verify_trusted(&vc, &cfg.trusted_vc_issuers);
+    if let Err(msg) = import_decision(&result, allow_untrusted) {
+        bail!("{msg}");
+    }
     let vc_type = vc.kwaai_type().map(|t| t.as_str()).unwrap_or("Unknown");
 
     print_box_header("Import Verifiable Credential");
@@ -316,5 +331,93 @@ fn abbreviate_did(did: &str, max_len: usize) -> String {
         did.to_string()
     } else {
         format!("{}…", &did[..max_len])
+    }
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod f016_tests {
+    use super::*;
+
+    fn result(structure: bool, signature: Option<bool>, trusted: bool) -> kwaai_trust::VerificationResult {
+        kwaai_trust::VerificationResult {
+            structure_valid: structure,
+            signature_valid: signature,
+            issuer_trusted: trusted,
+            message: String::new(),
+        }
+    }
+
+    /// One row of the import-gate table: a verification outcome, the state
+    /// of the escape hatch, and whether the VC may be stored.
+    struct GateCase {
+        description: &'static str,
+        outcome: kwaai_trust::VerificationResult,
+        allow_untrusted: bool,
+        expect_ok: bool,
+    }
+
+    fn gate_cases() -> Vec<GateCase> {
+        vec![
+            // Positive: a fully trusted VC imports.
+            GateCase {
+                description: "signed by a pinned issuer",
+                outcome: result(true, Some(true), true),
+                allow_untrusted: false,
+                expect_ok: true,
+            },
+            // Negative: untrusted issuer, no escape hatch — refused.
+            GateCase {
+                description: "untrusted issuer, no --allow-untrusted-issuer",
+                outcome: result(true, Some(true), false),
+                allow_untrusted: false,
+                expect_ok: false,
+            },
+            // Boundary: the escape hatch admits an untrusted issuer.
+            GateCase {
+                description: "untrusted issuer with --allow-untrusted-issuer",
+                outcome: result(true, Some(true), false),
+                allow_untrusted: true,
+                expect_ok: true,
+            },
+            // Negative: the escape hatch does not rescue a bad signature.
+            GateCase {
+                description: "bad signature, escape hatch set",
+                outcome: result(true, Some(false), false),
+                allow_untrusted: true,
+                expect_ok: false,
+            },
+            GateCase {
+                description: "expired/invalid structure, escape hatch set",
+                outcome: result(false, None, false),
+                allow_untrusted: true,
+                expect_ok: false,
+            },
+            // Corner: unsigned but pinned is still not importable.
+            GateCase {
+                description: "no proof, pinned issuer",
+                outcome: result(true, None, false),
+                allow_untrusted: false,
+                expect_ok: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn import_gate_table() {
+        for case in gate_cases() {
+            let got = import_decision(&case.outcome, case.allow_untrusted);
+            assert_eq!(
+                got.is_ok(),
+                case.expect_ok,
+                "{}: {:?}",
+                case.description,
+                got.err()
+            );
+        }
+        // The refusal says what to do about it.
+        let msg = import_decision(&result(true, Some(true), false), false).unwrap_err();
+        assert!(msg.contains("trusted_vc_issuers") || msg.contains("--allow-untrusted-issuer"), "msg: {msg:?}");
     }
 }

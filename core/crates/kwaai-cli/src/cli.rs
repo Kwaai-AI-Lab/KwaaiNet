@@ -579,6 +579,11 @@ pub enum IdentityAction {
         /// Path to the VC JSON file (e.g. summit-attendee-vc.json)
         #[arg(value_name = "FILE")]
         path: std::path::PathBuf,
+
+        /// Store the VC even when its issuer is not in trusted_vc_issuers
+        /// (finding F-016 escape hatch — the VC is then marked untrusted)
+        #[arg(long)]
+        allow_untrusted_issuer: bool,
     },
     /// List all stored Verifiable Credentials
     ListVcs,
