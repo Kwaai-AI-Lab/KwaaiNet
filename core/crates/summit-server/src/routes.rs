@@ -6,13 +6,11 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
 use crate::{db, state::SharedState, vc_issuer};
-use kwaai_trust::p256_spki_to_did;
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -40,14 +38,45 @@ type ApiResult<T> = Result<Json<T>, AppError>;
 // ---------------------------------------------------------------------------
 
 /// Derive the subject `did:key:` from the COSE key of the passkey that was
-/// just verified — never from client-asserted bytes.
+/// just verified — never from client-asserted bytes (finding F-014).
 ///
-/// Placeholder so the table-driven tests land red first (today the DID
-/// comes from `public_key_spki_b64`, unverified client input); the
-/// derivation arrives in the next commit.
-#[allow(dead_code)] // wired into register_complete in the next commit
-fn cose_key_did(_cose: &COSEKey) -> Result<String, anyhow::Error> {
-    Err(anyhow::anyhow!("COSE-based DID derivation is not implemented"))
+/// The old flow took the DID from `public_key_spki_b64`, which the same
+/// client that performed the WebAuthn ceremony chose freely: the signed
+/// claim "this human controls DID D" was unproven, and a DID public before
+/// its owner registered here was takeable by a first-registration race.
+/// The COSE key inside the verified passkey is the one thing the client
+/// cannot choose.
+fn cose_key_did(cose: &COSEKey) -> Result<String, anyhow::Error> {
+    if cose.type_ != COSEAlgorithm::ES256 {
+        return Err(anyhow::anyhow!(
+            "passkey algorithm is {:?}, not ES256; cannot derive a did:key",
+            cose.type_
+        ));
+    }
+    let COSEKeyType::EC_EC2(ec2) = &cose.key else {
+        return Err(anyhow::anyhow!(
+            "passkey key is not an EC2 point; cannot derive a did:key"
+        ));
+    };
+    if ec2.curve != ECDSACurve::SECP256R1 {
+        return Err(anyhow::anyhow!(
+            "passkey curve is {:?}, not SECP256R1; cannot derive a did:key",
+            ec2.curve
+        ));
+    }
+    let (x, y) = (ec2.x.as_slice(), ec2.y.as_slice());
+    if x.len() != 32 || y.len() != 32 {
+        return Err(anyhow::anyhow!(
+            "P-256 coordinates must be 32 bytes each, got x={} y={}",
+            x.len(),
+            y.len()
+        ));
+    }
+    let mut point = Vec::with_capacity(65);
+    point.push(0x04);
+    point.extend_from_slice(x);
+    point.extend_from_slice(y);
+    kwaai_trust::p256_point_to_did(&point)
 }
 
 // ---------------------------------------------------------------------------
@@ -102,9 +131,10 @@ pub async fn register_begin(
 pub struct RegisterCompleteRequest {
     pub challenge_id: Uuid,
     pub credential: RegisterPublicKeyCredential,
-    /// DER/SPKI-encoded P-256 public key from `credential.response.getPublicKey()`,
-    /// base64url-encoded by the browser.
-    pub public_key_spki_b64: String,
+    // F-014 removed `public_key_spki_b64` (a client-asserted SPKI the
+    // server trusted to name the registrant's DID — unverified input). The
+    // DID is now derived from the verified passkey's COSE key. Old clients
+    // still sending the field are ignored (serde skips unknown fields).
 }
 
 #[derive(Serialize)]
@@ -131,11 +161,9 @@ pub async fn register_complete(
         .finish_passkey_registration(&req.credential, &reg_state)
         .map_err(|e| anyhow::anyhow!("WebAuthn registration finish failed: {e}"))?;
 
-    // Derive did:key: from the P-256 SPKI bytes sent by the browser
-    let spki_bytes = URL_SAFE_NO_PAD
-        .decode(&req.public_key_spki_b64)
-        .map_err(|e| anyhow::anyhow!("Invalid public_key_spki_b64: {e}"))?;
-    let did = p256_spki_to_did(&spki_bytes)?;
+    // F-014: derive did:key: from the COSE key of the passkey that was just
+    // verified — the one thing in this ceremony the client cannot choose.
+    let did = cose_key_did(passkey.get_public_key())?;
 
     // Persist the passkey credential
     let cred_id: Vec<u8> = passkey.cred_id().to_vec();
@@ -390,7 +418,9 @@ fn compute_tier(vc_strings: &[String]) -> String {
 mod f014_tests {
     use super::*;
     use base64urlsafedata::HumanBinaryData;
-    use webauthn_rs::prelude::*;
+    use webauthn_rs::prelude::{
+        COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, COSERSAKey, ECDSACurve,
+    };
 
     /// One row of the COSE-derivation table.
     struct CoseCase {
@@ -481,7 +511,10 @@ mod f014_tests {
                 Err(fragment) => {
                     let err = got.err().unwrap_or_else(|| panic!("{label}: was allowed"));
                     let msg = format!("{err:#}");
-                    assert!(msg.contains(fragment), "{label}: {msg:?} lacks {fragment:?}");
+                    assert!(
+                        msg.contains(fragment),
+                        "{label}: {msg:?} lacks {fragment:?}"
+                    );
                 }
             }
         }
@@ -494,12 +527,17 @@ mod f014_tests {
         let cose = valid_key();
         let did = cose_key_did(&cose).expect("derives");
         let point = {
-            let COSEKeyType::EC_EC2(ec2) = &cose.key else { unreachable!() };
+            let COSEKeyType::EC_EC2(ec2) = &cose.key else {
+                unreachable!()
+            };
             let mut p = vec![0x04];
             p.extend_from_slice(ec2.x.as_slice());
             p.extend_from_slice(ec2.y.as_slice());
             p
         };
-        assert_eq!(did, kwaai_trust::p256_point_to_did(&point).expect("point path"));
+        assert_eq!(
+            did,
+            kwaai_trust::p256_point_to_did(&point).expect("point path")
+        );
     }
 }
