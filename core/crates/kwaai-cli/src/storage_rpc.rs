@@ -150,39 +150,47 @@ pub fn ownership_required() -> bool {
     )
 }
 
-/// Does this caller own this tenant? The tenant's recorded `peer_id` is the
-/// owner.
-///
-/// Placeholder so the table-driven tests land red first (today there is no
-/// ownership check at all — every caller owns every tenant); the real
-/// comparison arrives in the next commit.
-pub fn caller_owns(_caller: Option<&PeerId>, _tenant: &TenantInfo) -> bool {
-    true
+/// Does this caller own this tenant? The tenant's recorded `peer_id` is
+/// the owner — recorded from the transport caller at create time (see
+/// [`create_tenant_owner`]).
+pub fn caller_owns(caller: Option<&PeerId>, tenant: &TenantInfo) -> bool {
+    caller.map(|c| c.to_base58()).as_deref() == Some(tenant.peer_id.as_str())
 }
 
-/// Whose peer id a new tenant records (finding F-007).
-///
-/// Placeholder so the table-driven tests land red first (today the
-/// client-asserted `peer_id` from the payload is recorded verbatim, with no
-/// transport to vouch for it); the real policy arrives in the next commit.
+/// Whose peer id a new tenant records (finding F-007): the transport caller
+/// when enforcement is on — the client-asserted `peer_id` only under the
+/// kill-switch, for mixed fleets during an upgrade window. A create with no
+/// caller cannot be attributed and is refused.
 pub fn create_tenant_owner(
-    _enforced: bool,
-    _caller: Option<&PeerId>,
+    enforced: bool,
+    caller: Option<&PeerId>,
     claimed: &str,
 ) -> Result<String, String> {
-    Ok(claimed.to_string())
+    if !enforced {
+        return Ok(claimed.to_string());
+    }
+    match caller {
+        Some(c) => Ok(c.to_base58()),
+        None => Err("caller unknown — cannot attribute tenant ownership".into()),
+    }
 }
 
-/// Which tenants a ListTenants caller may see (finding F-007).
-///
-/// Placeholder so the table-driven tests land red first (today the full list
-/// goes to whoever asks); the real policy arrives in the next commit.
+/// Which tenants a ListTenants caller may see (finding F-007): its own.
+/// An unnamed caller enumerates nothing; under the kill-switch the full
+/// list goes out as before.
 pub fn visible_tenants(
-    _enforced: bool,
+    enforced: bool,
     all: Vec<TenantInfo>,
-    _caller: Option<&PeerId>,
+    caller: Option<&PeerId>,
 ) -> Result<Vec<TenantInfo>, String> {
-    Ok(all)
+    if !enforced {
+        return Ok(all);
+    }
+    let caller = caller.ok_or_else(|| "caller unknown — cannot list tenants".to_string())?;
+    Ok(all
+        .into_iter()
+        .filter(|t| caller_owns(Some(caller), t))
+        .collect())
 }
 
 // ── Server-side handler factory ───────────────────────────────────────────────
@@ -1216,6 +1224,7 @@ mod f007_tests {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)] // the policy table's row type
     fn create_tenant_owner_policy_table() {
         let caller = PeerId::random();
         let caller_b58 = caller.to_base58();
@@ -1238,6 +1247,7 @@ mod f007_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::type_complexity)] // the policy table's row type
     async fn visible_tenants_policy_table() {
         let (tmp, db) = test_db();
         let a = PeerId::random();
