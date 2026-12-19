@@ -3228,6 +3228,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "axum",
+ "base64 0.22.1",
  "candle-core",
  "chrono",
  "clap",

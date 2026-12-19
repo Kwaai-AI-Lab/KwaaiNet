@@ -588,6 +588,13 @@ pub enum IdentityAction {
         #[arg(value_name = "FILE")]
         path: std::path::PathBuf,
     },
+    /// Sign a summit node-binding challenge with this node's identity key
+    /// (finding F-015: proves control of the node to the summit server)
+    SignBinding {
+        /// The challenge string the summit web UI displays
+        #[arg(value_name = "CHALLENGE_B64")]
+        challenge_b64: String,
+    },
 }
 
 // ---------------------------------------------------------------------------

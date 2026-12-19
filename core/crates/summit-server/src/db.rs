@@ -16,16 +16,60 @@ pub async fn build_pool(database_url: &str) -> Result<Pool> {
 }
 
 pub async fn migrate(pool: &Pool) -> Result<()> {
-    let sql = include_str!("../migrations/001_initial.sql");
+    // Ordered; each entry must be idempotent (CREATE TABLE IF NOT EXISTS).
+    const MIGRATIONS: [&str; 2] = [
+        include_str!("../migrations/001_initial.sql"),
+        include_str!("../migrations/002_node_binding_challenges.sql"),
+    ];
     let client = pool
         .get()
         .await
         .context("DB pool exhausted during migration")?;
-    client
-        .batch_execute(sql)
-        .await
-        .context("Migration failed")?;
+    for sql in MIGRATIONS {
+        client
+            .batch_execute(sql)
+            .await
+            .context("Migration failed")?;
+    }
     Ok(())
+}
+
+// Pending node-binding challenges (F-015).
+
+pub async fn insert_node_binding_challenge(
+    pool: &Pool,
+    challenge_id: Uuid,
+    passkey_did: &str,
+    node_did: &str,
+    challenge: &[u8],
+) -> Result<()> {
+    let client = pool.get().await.context("DB pool exhausted")?;
+    client
+        .execute(
+            "INSERT INTO node_binding_challenges              (challenge_id, passkey_did, node_did, challenge) VALUES ($1, $2, $3, $4)",
+            &[&challenge_id, &passkey_did, &node_did, &challenge],
+        )
+        .await
+        .context("Failed to insert node-binding challenge")?;
+    Ok(())
+}
+
+/// Take (and consume) a pending binding challenge. `None` if it does not
+/// exist, has expired, or was already taken — single use, like the WebAuthn
+/// challenges.
+pub async fn take_node_binding_challenge(
+    pool: &Pool,
+    challenge_id: Uuid,
+) -> Result<Option<(String, String, Vec<u8>)>> {
+    let client = pool.get().await.context("DB pool exhausted")?;
+    let row = client
+        .query_opt(
+            "DELETE FROM node_binding_challenges              WHERE challenge_id = $1 AND expires_at > NOW()              RETURNING passkey_did, node_did, challenge",
+            &[&challenge_id],
+        )
+        .await
+        .context("Failed to take node-binding challenge")?;
+    Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
 }
 
 // ---------------------------------------------------------------------------

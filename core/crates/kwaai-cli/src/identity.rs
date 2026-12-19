@@ -99,6 +99,42 @@ impl NodeIdentity {
 }
 
 // ---------------------------------------------------------------------------
+// sign-binding (F-015)
+// ---------------------------------------------------------------------------
+
+/// Sign a summit node-binding challenge with this node's identity key.
+///
+/// The summit server recovers the Ed25519 public key from the node DID the
+/// operator entered, so the signature printed here is the proof that this
+/// machine — not just anyone who knows the DID — controls the node.
+async fn sign_binding(challenge_b64: &str) -> Result<()> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let challenge = URL_SAFE_NO_PAD
+        .decode(challenge_b64.trim())
+        .context("The challenge must be the exact base64 string the summit web UI displays")?;
+
+    let identity = NodeIdentity::load_or_create()?;
+    let signature = identity
+        .keypair
+        .clone()
+        .try_into_ed25519()
+        .context("Node identity key is not Ed25519")?
+        .sign(&challenge);
+
+    print_box_header("Node Binding Signature");
+    println!("  Node DID:   {}", identity.did());
+    println!();
+    print_info("Paste this signature into the summit web UI:");
+    println!();
+    println!("  {}", URL_SAFE_NO_PAD.encode(signature));
+    println!();
+    print_separator();
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // CLI command handler
 // ---------------------------------------------------------------------------
 
@@ -108,6 +144,7 @@ pub async fn run_identity_command(args: IdentityArgs) -> Result<()> {
         IdentityAction::ImportVc { path } => import_vc(&path).await,
         IdentityAction::ListVcs => list_vcs().await,
         IdentityAction::VerifyVc { path } => verify_vc_cmd(&path).await,
+        IdentityAction::SignBinding { challenge_b64 } => sign_binding(&challenge_b64).await,
     }
 }
 
