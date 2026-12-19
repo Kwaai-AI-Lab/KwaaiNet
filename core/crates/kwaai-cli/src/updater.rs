@@ -346,36 +346,39 @@ impl UpdateChecker {
         Ok(())
     }
 
-    /// Run the cargo-dist shell installer (CPU build, all non-GPU Unix paths).
+    /// Install the CPU build for this exact target from the versioned
+    /// cargo-dist tarball (finding F-002: no installer script is executed —
+    /// the archive is extracted in-process and only the `kwaainet` binary
+    /// is kept).
     #[cfg(unix)]
     async fn install_cpu_linux(&self, version: &str) -> Result<()> {
-        let url = "https://github.com/Kwaai-AI-Lab/KwaaiNet/releases/latest/download/kwaainet-installer.sh";
-        let tmp = std::env::temp_dir().join("kwaainet-installer.sh");
-        self.download_to(url, &tmp).await?;
-        if let Err(e) = ensure_not_cancelled(&CANCEL_UPDATE) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+        let install_dir = linux_install_dir()?;
+        let triple = current_target_triple();
+        println!("  Downloading kwaainet v{version} ({triple})…");
+        let url = cpu_archive_url(version, &triple);
+        let archive = std::env::temp_dir().join("kwaainet-update.tar.xz");
+        self.download_to(&url, &archive).await?;
+
+        // Extracted beside the install, not in /tmp: the start check runs the
+        // new binary, and /tmp is often mounted noexec.
+        let tmp = install_dir.join(".kwaainet-extract");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+        let installed = async {
+            ensure_not_cancelled(&CANCEL_UPDATE)?;
+            extract_archive_flat(&archive, &tmp, cpu_archive_allow)?;
+            binary_starts(&tmp.join("kwaainet"), &install_dir).await?;
+            ensure_not_cancelled(&CANCEL_UPDATE)?;
+            install_extracted(&tmp, &install_dir)
         }
-
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-
-        let status = std::process::Command::new("sh")
-            .arg(&tmp)
-            .status()
-            .context("Failed to launch installer")?;
-
-        let _ = std::fs::remove_file(&tmp);
-        if !status.success() {
-            anyhow::bail!("Installer exited with {}", status);
-        }
+        .await;
+        let _ = std::fs::remove_file(&archive);
+        let _ = std::fs::remove_dir_all(&tmp);
+        installed?;
 
         // macOS 26+ kills unsigned binaries even after quarantine removal.
         #[cfg(target_os = "macos")]
         {
-            let install_dir = dirs::home_dir()
-                .map(|h| h.join(".cargo/bin"))
-                .unwrap_or_default();
             let path = install_dir.join("kwaainet");
             if path.exists() {
                 let _ = std::process::Command::new("xattr")
@@ -389,7 +392,6 @@ impl UpdateChecker {
             }
         }
 
-        let _ = version;
         Ok(())
     }
 
@@ -403,35 +405,7 @@ impl UpdateChecker {
     /// system CUDA 12 toolkit was updated into a binary that could not run.
     #[cfg(all(unix, not(target_os = "macos")))]
     async fn install_cuda_linux(&self, version: &str) -> Result<()> {
-        // Derive install dir from the running binary's path.
-        let exe_path = current_exe_path();
-        let install_dir_candidate = exe_path
-            .as_deref()
-            .and_then(|p| p.parent())
-            .map(|d| d.to_path_buf())
-            .or_else(|| dirs::home_dir().map(|h| h.join(".cargo/bin")))
-            .context("Cannot determine install directory")?;
-
-        // Verify we can actually write there; if not, fall back to ~/.cargo/bin.
-        let install_dir = if std::fs::metadata(&install_dir_candidate)
-            .map(|m| !m.permissions().readonly())
-            .unwrap_or(false)
-        {
-            install_dir_candidate
-        } else {
-            let fallback = dirs::home_dir()
-                .map(|h| h.join(".cargo/bin"))
-                .context("Cannot determine fallback install directory")?;
-            if install_dir_candidate != fallback {
-                println!(
-                    "  ⚠  {} is not writable — installing to {} instead.",
-                    install_dir_candidate.display(),
-                    fallback.display()
-                );
-            }
-            std::fs::create_dir_all(&fallback)?;
-            fallback
-        };
+        let install_dir = linux_install_dir()?;
         debug!("CUDA install dir: {}", install_dir.display());
 
         let client = client_builder()
@@ -517,29 +491,22 @@ impl UpdateChecker {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp)?;
 
-        let status = std::process::Command::new("tar")
-            .args(["-xJf"])
-            .arg(&archive)
-            .arg("-C")
-            .arg(&tmp)
-            .status()
-            .context("Failed to extract CUDA archive (is tar installed?)")?;
-
-        let _ = std::fs::remove_file(&archive);
-        if !status.success() {
-            anyhow::bail!("tar exited with {status}");
-        }
-
-        let subdir = tmp.join("kwaainet-x86_64-unknown-linux-gnu-cuda");
+        // In-process extraction (finding F-003): no system `tar`, and the
+        // same flatten + allowlist + regular-files-only policy as the CPU
+        // path — GNU tar does not refuse `..` members by default. The
+        // archive's `kwaainet-x86_64-unknown-linux-gnu-cuda/` prefix is
+        // flattened away, so the binary and libraries land in `tmp` itself.
         let installed = async {
             ensure_not_cancelled(&CANCEL_UPDATE)?;
+            extract_archive_flat(&archive, &tmp, cuda_archive_allow)?;
             // The libraries it brings are found beside it (RPATH $ORIGIN); a lean
             // binary finds the ones already installed, as it will once moved there.
-            binary_starts(&subdir.join("kwaainet"), install_dir).await?;
+            binary_starts(&tmp.join("kwaainet"), install_dir).await?;
             ensure_not_cancelled(&CANCEL_UPDATE)?;
-            install_extracted(&subdir, install_dir)
+            install_extracted(&tmp, install_dir)
         }
         .await;
+        let _ = std::fs::remove_file(&archive);
         let _ = std::fs::remove_dir_all(&tmp);
         installed?;
         println!("  CUDA binary installed to {}.", install_dir.display());
@@ -559,7 +526,7 @@ impl UpdateChecker {
 enum LinuxUpdate {
     /// `install_cuda_linux`: the x86_64 gnu-linked CUDA archive.
     Cuda,
-    /// `install_cpu_linux`: the shell installer, which picks gnu or musl itself.
+    /// `install_cpu_linux`: the versioned tarball for this exact target.
     Cpu,
 }
 
@@ -646,68 +613,115 @@ async fn binary_starts(bin: &std::path::Path, lib_dir: &std::path::Path) -> Resu
 // `file_name()` strip (no `../` or absolute-path writes), a name allowlist,
 // and regular files only (a tar symlink cannot point outside).
 
-/// The CPU archive keeps only the binary.
-///
-/// Placeholder so the table-driven tests land red first (today there is no
-/// in-process extraction at all — the installer script decides what lands
-/// on disk); the real allowlist arrives in the next commit.
+/// The CPU archive keeps only the binary. cargo-dist tarballs also carry
+/// README/LICENSE (`kwaainet-<triple>/…`); none of that is installed.
 #[cfg(unix)]
-#[allow(dead_code)] // red: nothing calls the in-process path yet
-pub(crate) fn cpu_archive_allow(_name: &str) -> bool {
-    true
+pub(crate) fn cpu_archive_allow(name: &str) -> bool {
+    name == "kwaainet"
 }
 
-/// The CUDA archive keeps the binary and its bundled runtime libraries.
-///
-/// Placeholder so the table-driven tests land red first; the real allowlist
-/// arrives in the next commit.
+/// The CUDA archive keeps the binary and the runtime libraries it bundles.
+/// The full archive carries whatever `ldd` pulls from the toolkit
+/// (`scripts/package-cuda-linux.sh`), not a fixed list, so the rule is
+/// "the binary, or a versioned `lib*.so.<n>` soname". Unversioned names
+/// only ever exist as link-time symlinks, which [`extract_tar_flat`]
+/// rejects before the allowlist runs.
 #[cfg(unix)]
-#[allow(dead_code)] // red: nothing calls the in-process path yet
-pub(crate) fn cuda_archive_allow(_name: &str) -> bool {
-    true
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) fn cuda_archive_allow(name: &str) -> bool {
+    name == "kwaainet"
+        || (name.starts_with("lib")
+            && name.rsplit_once(".so.").is_some_and(|(_, version)| {
+                !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            }))
 }
 
-/// Extract a tar stream's regular files, flattened by file name into
-/// `dest`, keeping only names `allow` accepts. Returns how many landed.
-///
-/// Placeholder so the table-driven tests land red first; the real
-/// extraction arrives in the next commit.
 #[cfg(unix)]
-#[allow(dead_code)] // red: nothing calls the in-process path yet
 pub(crate) fn extract_tar_flat<R: std::io::Read>(
-    _reader: R,
-    _dest: &std::path::Path,
-    _allow: impl Fn(&str) -> bool,
+    reader: R,
+    dest: &std::path::Path,
+    allow: impl Fn(&str) -> bool,
 ) -> Result<usize> {
-    Ok(0)
+    use std::os::unix::fs::PermissionsExt;
+    let mut archive = tar::Archive::new(reader);
+    std::fs::create_dir_all(dest)?;
+    let mut kept = 0usize;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        // Regular files only — the Windows path's `is_file` check. A tar
+        // symlink cannot point outside dest, a hardlink cannot alias a file
+        // the extractor never wrote, and no device nodes land.
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let raw = entry.path()?.to_string_lossy().into_owned();
+        // Flatten to the file name — the Windows path's traversal guard:
+        // `dir/../../pwned`, `../../pwned2` and `/pwned3` all land in dest.
+        let Some(name) = std::path::Path::new(&raw).file_name() else {
+            continue; // ".", ".." and anything else with no file name
+        };
+        let name = name.to_string_lossy().into_owned();
+        if !allow(&name) {
+            continue;
+        }
+        let target = dest.join(&name);
+        let mut out = std::fs::File::create(&target)
+            .with_context(|| format!("Creating {}", target.display()))?;
+        std::io::copy(&mut entry, &mut out).with_context(|| format!("Extracting {name}"))?;
+        drop(out);
+        // Normalize instead of trusting the header: exec bit -> 0755,
+        // everything else 0644. No setuid/setgid or world-write bit rides in.
+        let mode = if entry.header().mode().unwrap_or(0) & 0o111 != 0 {
+            0o755
+        } else {
+            0o644
+        };
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+        kept += 1;
+    }
+    anyhow::ensure!(
+        kept > 0,
+        "archive contained no usable files — nothing was installed"
+    );
+    Ok(kept)
 }
 
-/// Extract the `.tar.xz` archive at `path` (every artifact we publish is
-/// xz — cargo-dist's unix tarballs and the CUDA archives alike) via
-/// [`extract_tar_flat`].
-///
-/// Placeholder so the table-driven tests land red first; the real dispatch
-/// arrives in the next commit.
+/// Extract the `.tar.xz` archive at `path` via [`extract_tar_flat`] — every
+/// artifact we publish for unix is xz (cargo-dist's tarballs and the CUDA
+/// archives alike). The xz layer is decoded to a file beside the archive,
+/// not into memory: the cuda-full tarball is ~1 GB.
 #[cfg(unix)]
-#[allow(dead_code)] // red: nothing calls the in-process path yet
 pub(crate) fn extract_archive_flat(
-    _path: &std::path::Path,
-    _dest: &std::path::Path,
-    _allow: impl Fn(&str) -> bool,
+    path: &std::path::Path,
+    dest: &std::path::Path,
+    allow: impl Fn(&str) -> bool,
 ) -> Result<usize> {
-    anyhow::bail!("no in-process extraction yet (findings F-002, F-003)")
+    anyhow::ensure!(
+        path.extension().is_some_and(|ext| ext == "xz"),
+        "unsupported archive format: {} (expected .tar.xz)",
+        path.display()
+    );
+    let raw = path.with_extension("tar");
+    let installed = (|| -> Result<usize> {
+        let mut input = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut output = std::fs::File::create(&raw)?;
+        lzma_rs::xz_decompress(&mut input, &mut output)?;
+        drop(output);
+        extract_tar_flat(std::fs::File::open(&raw)?, dest, allow)
+    })();
+    let _ = std::fs::remove_file(&raw);
+    installed
 }
 
-/// The versioned cargo-dist tarball URL for a platform's CPU build.
-///
-/// Placeholder so the table-driven tests land red first (today the CPU path
-/// downloads `releases/latest/download/kwaainet-installer.sh` and runs it
-/// with `sh` — finding F-002); the real URL arrives in the next commit.
+/// The versioned cargo-dist tarball URL for this exact target — never
+/// `releases/latest/download/`, so a concurrently-published release cannot
+/// change what the version check approved (finding F-002: this replaces
+/// the shell installer the CPU path used to run with `sh`).
 #[cfg(unix)]
-#[allow(dead_code)] // red: nothing calls the in-process path yet
-pub(crate) fn cpu_archive_url(_version: &str, _triple: &str) -> String {
-    "https://github.com/Kwaai-AI-Lab/KwaaiNet/releases/latest/download/kwaainet-installer.sh"
-        .to_string()
+pub(crate) fn cpu_archive_url(version: &str, triple: &str) -> String {
+    format!(
+        "https://github.com/Kwaai-AI-Lab/KwaaiNet/releases/download/v{version}/kwaainet-{triple}.tar.xz"
+    )
 }
 
 /// The cargo-dist target triple for a platform (pure mapping).
@@ -721,13 +735,43 @@ pub(crate) fn target_triple_from(os: &str, arch: &str, musl: bool) -> String {
 
 /// The cargo-dist target triple this binary was built for.
 #[cfg(unix)]
-#[allow(dead_code)] // red: nothing calls the in-process path yet
 pub(crate) fn current_target_triple() -> String {
     target_triple_from(
         std::env::consts::OS,
         std::env::consts::ARCH,
         cfg!(target_env = "musl"),
     )
+}
+
+/// Where a Unix update installs: beside the running binary, falling back
+/// to `~/.cargo/bin` when that is not writable (e.g. a system install
+/// under `/usr/bin`). One decision shared by the CPU and CUDA paths — the
+/// shell installer the CPU path used to run always wrote `~/.cargo/bin`,
+/// which could leave the running binary stale in front of it on `PATH`.
+#[cfg(unix)]
+fn linux_install_dir() -> Result<std::path::PathBuf> {
+    let candidate = current_exe_path()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cargo/bin")))
+        .context("Cannot determine install directory")?;
+    if std::fs::metadata(&candidate)
+        .map(|m| !m.permissions().readonly())
+        .unwrap_or(false)
+    {
+        return Ok(candidate);
+    }
+    let fallback = dirs::home_dir()
+        .map(|h| h.join(".cargo/bin"))
+        .context("Cannot determine fallback install directory")?;
+    if candidate != fallback {
+        println!(
+            "  ⚠  {} is not writable — installing to {} instead.",
+            candidate.display(),
+            fallback.display()
+        );
+    }
+    std::fs::create_dir_all(&fallback)?;
+    Ok(fallback)
 }
 
 /// `LD_LIBRARY_PATH` with `lib_dir` searched before what was already there.
@@ -2083,12 +2127,14 @@ mod tests {
     fn extract_tar_flat_rejects_a_corrupt_header() {
         let dir = tempfile::tempdir().unwrap();
         let mut archive = pack_ustar(&[TarMember::file("kwaainet", b"bin")]);
-        // Flip a bit in the stored checksum: the recomputed sum no longer
-        // matches what the header claims.
-        archive[150] ^= 0x20;
+        // Flip a bit in the member name after packing: the stored checksum
+        // no longer matches the bytes it claims to cover.
+        archive[0] ^= 0x20;
         let err = extract_tar_flat(&archive[..], &dir.path().join("x"), |_| true).unwrap_err();
+        // tar-rs words the two failure paths differently ("archive header
+        // checksum mismatch" / "when getting cksum for …"); either is fine.
         assert!(
-            format!("{err:#}").to_lowercase().contains("checksum"),
+            format!("{err:#}").to_lowercase().contains("cksum"),
             "got: {err:#}"
         );
     }
