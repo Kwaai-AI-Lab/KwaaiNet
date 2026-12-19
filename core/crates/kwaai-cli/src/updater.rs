@@ -31,6 +31,19 @@ pub struct UpdateInfo {
     pub body: Option<String>,
 }
 
+/// Whether update downloads also trust the OS root store (finding F-004).
+///
+/// Today the OS store is trusted unconditionally, so a TLS-intercepting
+/// proxy — or anything that got a root installed locally — can intercept the
+/// updater: the update channel's trust base is the whole OS root store, not
+/// GitHub's certificate. The next commit makes that opt-in per node:
+/// `KWAAI_UPDATE_TRUST_OS_ROOTS=1`. This placeholder replicates today's
+/// behavior so the decision table lands red first.
+#[allow(dead_code)] // red: nothing calls the opt-in yet
+pub(crate) fn update_trust_os_roots(_value: Option<&str>) -> bool {
+    true
+}
+
 /// Builder for the updater's clients: the bundled roots plus the OS trust
 /// store, so a TLS-inspecting proxy or AV does not break the release check.
 async fn client_builder() -> reqwest::ClientBuilder {
@@ -1675,5 +1688,116 @@ mod tests {
         // `force` skips the cache read; the error path never writes it.
         let err = UpdateChecker::new().check_at(&url, true).await.unwrap_err();
         assert!(format!("{err:#}").contains("403"), "got: {err:#}");
+    }
+
+    // ── F-004: the update channel's TLS trust base ───────────────────
+
+    #[test]
+    fn trusting_the_os_root_store_is_opt_in() {
+        // (value of KWAAI_UPDATE_TRUST_OS_ROOTS, expected)
+        let cases = [
+            (None, false), // unset: webpki roots only
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("FALSE"), false),
+            (Some("no"), false),
+            (Some("garbage"), false),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("TRUE"), true),
+            (Some("yes"), true),
+            (Some(" 1 "), true), // trimmed
+        ];
+        for (value, want) in cases {
+            assert_eq!(
+                update_trust_os_roots(value),
+                want,
+                "KWAAI_UPDATE_TRUST_OS_ROOTS={value:?}"
+            );
+        }
+    }
+
+    /// A local HTTPS server presenting a self-signed certificate — exactly
+    /// what a TLS-intercepting proxy looks like from the wire: a certificate
+    /// that chains to a root only the interceptor would have you trust.
+    /// Returns its URL and that root's DER.
+    async fn tls_interceptor() -> (String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut params = rcgen::CertificateParams::default();
+        params.subject_alt_names = vec![rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        ))];
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let der = cert.der().to_vec();
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/latest", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            // A rejecting client aborts the handshake; keep accepting so the
+            // same interceptor can be dialed again with its root added.
+            for _ in 0..4 {
+                let (sock, _) = match listener.accept().await {
+                    Ok(a) => a,
+                    Err(_) => break,
+                };
+                let Ok(mut tls) = acceptor.accept(sock).await else {
+                    continue; // the client refused our certificate
+                };
+                let mut buf = [0u8; 1024];
+                let _ = tls.read(&mut buf).await;
+                let body = r#"{"tag_name":"v9.9.9"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        (url, der)
+    }
+
+    #[tokio::test]
+    async fn the_update_check_rejects_a_tls_interceptor_unless_a_root_was_added_for_it() {
+        let (url, ca_der) = tls_interceptor().await;
+
+        // The default channel (finding F-004): the interceptor's
+        // certificate chains to nothing the client trusts, so the release
+        // check must fail rather than accept its answer.
+        let err = UpdateChecker::new().check_at(&url, true).await.unwrap_err();
+        let root = err.root_cause().to_string().to_lowercase();
+        assert!(
+            root.contains("certificate") || root.contains("unknownissuer"),
+            "got: {err:#}"
+        );
+
+        // And that is exactly what a node opts into with
+        // KWAAI_UPDATE_TRUST_OS_ROOTS=1: the interceptor's root joins the
+        // trust base and the interception succeeds. Same mechanism
+        // `client_builder` uses to add OS roots.
+        let client = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_der(&ca_der).unwrap())
+            .build()
+            .unwrap();
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let release: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(release["tag_name"], "v9.9.9");
     }
 }

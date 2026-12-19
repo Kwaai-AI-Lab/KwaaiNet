@@ -134,6 +134,15 @@ sha2 = "0.10"
 # Dial the gRPC Unix socket in the auth tests; both already in the lockfile.
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.4", features = ["util"] }
+# F-004 test: a local TLS interceptor (self-signed cert + ALPN server).
+# All three already in the workspace lockfile via libp2p — test-only, so
+# none of this compiles into the shipped binary.
+rcgen = "0.13"
+# `ring` explicitly: the graph enables both TLS backends (aws-lc-rs via
+# libp2p), so rustls cannot auto-pick a process default; the test server
+# builds with this provider directly.
+rustls = { version = "0.23", features = ["ring"] }
+tokio-rustls = "0.26"
 
 [features]
 default = ["storage", "rag", "ipv6"]
