@@ -2999,6 +2999,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bincode",
+ "ed25519-dalek",
  "futures",
  "libp2p",
  "prost 0.12.6",

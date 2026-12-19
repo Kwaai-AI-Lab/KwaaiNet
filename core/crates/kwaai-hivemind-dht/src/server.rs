@@ -354,6 +354,23 @@ impl DHTStorage {
             } else {
                 &self.inner.storage
             };
+            // F-009 record validator: an element under a peer subkey must
+            // be signed by that peer (the key is recovered from the subkey,
+            // never from the client). Catalog subkeys pass — see
+            // `validator` module docs for what is deliberately not covered.
+            // The kill-switch is a mixed-fleet rollout hatch.
+            if crate::validator::validation_required() {
+                if let Err(reason) = crate::validator::validate_element(
+                    tag,
+                    value,
+                    request.signatures.get(i).map(|s| s.as_slice()),
+                ) {
+                    warn!(index = i, %reason, "STORE: record rejected by validator");
+                    store_ok.push(false);
+                    continue;
+                }
+            }
+
             let Ok(mut store) = tier.write() else {
                 warn!("STORE: storage lock poisoned; rejecting");
                 store_ok.push(false);
@@ -592,6 +609,7 @@ mod tests {
             expiration_time: expirations,
             in_cache,
             peer: None,
+            signatures: Vec::new(),
         }
     }
 
@@ -1309,5 +1327,103 @@ mod tests {
         let wanted: BTreeSet<Vec<u8>> = [b"a".to_vec(), b"absent".to_vec()].into();
         let rows = s.local_records_for(&wanted);
         assert_eq!(rows, vec![all[0].clone(), all[2].clone()]);
+    }
+
+    // ── F-009: record validators at the store layer ─────────────────────
+
+    fn signed_store_fixture() -> (Vec<u8>, StoreRequest, Vec<u8>, Vec<Vec<u8>>) {
+        // A node announcing itself under a peer subkey, the announce kinds.
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        let peer = keypair.public().to_peer_id();
+        let value = b"server-info".to_vec();
+        let signature = keypair.clone().try_into_ed25519().unwrap().sign(&value);
+        let subkey = rmp_serde::to_vec(&peer.to_base58()).unwrap();
+
+        let request = StoreRequest {
+            auth: Some(RequestAuthInfo::new()),
+            keys: vec![b"some-key".to_vec()],
+            subkeys: vec![subkey.clone()],
+            values: vec![value],
+            expiration_time: vec![future()],
+            in_cache: vec![false],
+            peer: None,
+            signatures: vec![signature],
+        };
+        (
+            subkey,
+            request,
+            b"some-key".to_vec(),
+            vec![b"server-info".to_vec()],
+        )
+    }
+
+    fn dht_storage() -> DHTStorage {
+        DHTStorage::new(PeerId::random())
+    }
+
+    /// The happy path: a record signed by the peer its subkey names stores.
+    #[test]
+    fn signed_peer_subkey_record_stores() {
+        let (_subkey, request, _key, _value) = signed_store_fixture();
+        let storage = dht_storage();
+        let response = storage.handle_store(request);
+        assert!(
+            response.store_ok.first().copied().unwrap_or(false),
+            "a signed record under its own peer subkey must store"
+        );
+    }
+
+    /// The F-009 spoof: a record under a peer subkey with no signature —
+    /// or a wrong one — must be refused, never stored.
+    #[test]
+    fn unsigned_peer_subkey_record_is_rejected() {
+        let (subkey, request, _key, _value) = signed_store_fixture();
+        let storage = dht_storage();
+        let mut unsigned = StoreRequest {
+            signatures: vec![],
+            ..request.clone()
+        };
+        unsigned.subkeys = vec![subkey.clone()];
+        let response = storage.handle_store(unsigned);
+        assert!(
+            !response.store_ok.first().copied().unwrap_or(true),
+            "an unsigned record under a peer subkey must be rejected"
+        );
+
+        // And a signature by a different key is just as refused.
+        let mut signed_wrong = StoreRequest {
+            signatures: vec![libp2p::identity::Keypair::generate_ed25519()
+                .try_into_ed25519()
+                .unwrap()
+                .sign(b"server-info")],
+            ..request
+        };
+        signed_wrong.subkeys = vec![subkey];
+        let response = storage.handle_store(signed_wrong);
+        assert!(
+            !response.store_ok.first().copied().unwrap_or(true),
+            "a record under a peer subkey signed by a different key must be rejected"
+        );
+    }
+
+    /// The catalog keys pass through unsigned — their subkeys name no peer.
+    #[test]
+    fn unsigned_catalog_record_stores() {
+        let storage = dht_storage();
+        let request = StoreRequest {
+            auth: Some(RequestAuthInfo::new()),
+            keys: vec![b"registry".to_vec()],
+            subkeys: vec![rmp_serde::to_vec("Qwen/Qwen3-8B-hf").unwrap()],
+            values: vec![b"model-info".to_vec()],
+            expiration_time: vec![future()],
+            in_cache: vec![false],
+            peer: None,
+            signatures: vec![],
+        };
+        let response = storage.handle_store(request);
+        assert!(
+            response.store_ok.first().copied().unwrap_or(false),
+            "a catalog record (non-peer subkey) must store without a signature"
+        );
     }
 }

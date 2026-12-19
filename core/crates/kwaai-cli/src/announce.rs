@@ -697,6 +697,7 @@ pub fn build_announce_records(
             expiration_time: expirations,
             in_cache,
             peer: Some(node_info.clone()),
+            signatures: Vec::new(),
         });
     }
 
@@ -714,6 +715,7 @@ pub fn build_announce_records(
         expiration_time: vec![expiration],
         in_cache: vec![false],
         peer: Some(node_info.clone()),
+        signatures: Vec::new(),
     });
 
     // 3. Inference-node registry — the same ServerInfo value under a
@@ -727,6 +729,7 @@ pub fn build_announce_records(
         expiration_time: vec![expiration],
         in_cache: vec![false],
         peer: Some(node_info.clone()),
+        signatures: Vec::new(),
     });
 
     // 4. VPK registry — only for nodes that actually serve VPK.
@@ -739,6 +742,7 @@ pub fn build_announce_records(
             expiration_time: vec![expiration],
             in_cache: vec![false],
             peer: Some(node_info),
+            signatures: Vec::new(),
         });
     }
 
@@ -789,6 +793,7 @@ pub fn build_unannounce_records(
             expiration_time: vec![expiration],
             in_cache: vec![false],
             peer: Some(node_info),
+            signatures: Vec::new(),
         });
     }
 
@@ -870,7 +875,23 @@ fn tombstone_blocks(
         expiration_time: expirations,
         in_cache,
         peer: Some(NodeInfo::from_peer_id(ctx.peer_id)),
+        signatures: Vec::new(),
     }))
+}
+
+/// Sign every element of every record with the node's identity key (finding
+/// F-009): `signatures[i]` is the Ed25519 signature over `values[i]`, which
+/// the receiving node's validator checks against the key recoverable from
+/// `subkeys[i]`.
+///
+/// Placeholder so the table-driven tests land red first (today records go
+/// out unsigned — no validator exists on the receiving side either); the
+/// signing arrives in the next commit.
+pub fn sign_records(
+    _records: &mut [StoreRequest],
+    _keypair: &libp2p::identity::Keypair,
+) -> Result<()> {
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,6 +1063,7 @@ fn split_by_key(request: &StoreRequest) -> Vec<StoreRequest> {
                 expiration_time: vec![*request.expiration_time.get(i)?],
                 in_cache: vec![*request.in_cache.get(i)?],
                 peer: request.peer.clone(),
+                signatures: vec![request.signatures.get(i).cloned().unwrap_or_default()],
             })
         })
         .collect()
@@ -1945,6 +1967,7 @@ mod tests {
             expiration_time: vec![],
             in_cache: vec![],
             peer: None,
+            signatures: vec![],
         };
         assert!(split_by_key(&empty).is_empty());
     }
@@ -1961,6 +1984,7 @@ mod tests {
             expiration_time: vec![1.0, 2.0],
             in_cache: vec![false, false],
             peer: None,
+            signatures: vec![],
         };
         assert_eq!(split_by_key(&misaligned).len(), 1);
     }
@@ -2255,5 +2279,48 @@ mod tests {
             "pre-existing fields must still decode alongside the new one"
         );
         assert!(!lease_v1);
+    }
+
+    // ── F-009: sign_records ─────────────────────────────────────────────
+
+    /// Every element a node announces must leave signed, and every signature
+    /// must verify against the key recoverable from the element's subkey.
+    #[test]
+    fn sign_records_signs_every_element() {
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        // The records announce THIS node — the context's peer must be the
+        // signer's, or the validator would rightly reject them.
+        let ctx = crate::announce::AnnounceContext {
+            peer_id: keypair.public().to_peer_id(),
+            prefix: "test/model",
+            repository: "test/model-hf",
+            total_blocks: 4,
+        };
+        let info = server_info(None);
+        let mut records = build_announce_records(&ctx, &info).expect("records build");
+
+        sign_records(&mut records, &keypair).expect("signing");
+
+        for record in &records {
+            assert!(
+                record.keys.len() == record.signatures.len(),
+                "one signature per element: {} keys, {} signatures",
+                record.keys.len(),
+                record.signatures.len()
+            );
+            for (i, subkey) in record.subkeys.iter().enumerate() {
+                let signature = &record.signatures[i];
+                assert!(!signature.is_empty(), "element {i} left unsigned");
+                // The receiving node's validator must accept each element
+                // as-is (peer subkeys by signature; the catalog subkey by
+                // exemption).
+                kwaai_hivemind_dht::validator::validate_element(
+                    subkey,
+                    &record.values[i],
+                    Some(signature),
+                )
+                .unwrap_or_else(|e| panic!("element {i} must validate: {e}"));
+            }
+        }
     }
 }
