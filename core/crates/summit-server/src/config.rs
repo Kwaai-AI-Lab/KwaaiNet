@@ -14,6 +14,12 @@ pub struct Config {
     pub signing_key_hex: String,
     /// TCP bind address (default "0.0.0.0:3000")
     pub bind_addr: String,
+    /// Fixed window for the begin-endpoint rate limiter, in seconds
+    /// (default 60; `SUMMIT_BEGIN_WINDOW_SECS`)
+    pub begin_window_secs: u64,
+    /// Max register/auth begins per IP per window (default 10;
+    /// `SUMMIT_BEGIN_MAX`)
+    pub begin_max: u32,
 }
 
 impl Config {
@@ -26,6 +32,14 @@ impl Config {
             signing_key_hex: std::env::var("SUMMIT_SIGNING_KEY_HEX")
                 .context("SUMMIT_SIGNING_KEY_HEX must be set (32 hex-encoded bytes)")?,
             bind_addr: std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string()),
+            begin_window_secs: std::env::var("SUMMIT_BEGIN_WINDOW_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
+            begin_max: std::env::var("SUMMIT_BEGIN_MAX")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10),
         })
     }
 }
