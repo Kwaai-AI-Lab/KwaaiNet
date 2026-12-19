@@ -14,7 +14,7 @@
 //! will be wired up in Phase 4.
 
 use crate::credential::VerifiableCredential;
-use crate::did::{did_to_peer_id, extract_ed25519_bytes};
+use crate::did::ed25519_key_of_did;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -119,21 +119,47 @@ pub fn verify(vc: &VerifiableCredential) -> VerificationResult {
 ///
 /// A valid Ed25519 signature on a VC proves only that the key the VC *names
 /// for itself* in `verificationMethod` signed it — anyone with a throwaway
-/// keypair can mint one. Trust comes from the pin list: the signing key's
-/// DID (the `verificationMethod` with its `#fragment` stripped) must be a
-/// member.
+/// keypair can mint one. Trust comes from the pin list: the signing key
+/// must be the same key one of the pinned DIDs resolves to. Matching is by
+/// underlying key, so a pin may be spelled in either DID form (`did:key:z…`
+/// or `did:peer:…`) and entries may carry their `#key-1` fragment.
 ///
-/// Placeholder replicating today's de-facto policy so the table-driven
-/// tests land red first: any correctly signed VC counts as trusted (the
-/// list is ignored), and `did:key` verification methods cannot resolve at
-/// all. Real pinning and the `did:key` interop fix arrive in the next
-/// commit.
-pub fn verify_trusted(
-    vc: &VerifiableCredential,
-    _trusted_issuers: &[String],
-) -> VerificationResult {
+/// The `issuer` field must also resolve to the same key as the signing
+/// key — a VC whose issuer and signer disagree is malformed, not trusted.
+pub fn verify_trusted(vc: &VerifiableCredential, trusted_issuers: &[String]) -> VerificationResult {
     let mut result = verify(vc);
-    result.issuer_trusted = result.is_valid();
+    if !result.is_valid() {
+        return result;
+    }
+
+    let vm_did = vc
+        .proof
+        .as_ref()
+        .and_then(|p| p.verification_method.split('#').next().map(str::to_string));
+    let Some(signing_key) = vm_did.as_deref().and_then(ed25519_key_of_did) else {
+        return result;
+    };
+
+    let pinned = trusted_issuers.iter().any(|entry| {
+        ed25519_key_of_did(entry.split('#').next().unwrap_or(entry)) == Some(signing_key)
+    });
+
+    let issuer_agrees = vc.issuer_did() == vm_did.as_deref().unwrap_or_default()
+        || ed25519_key_of_did(vc.issuer_did()) == Some(signing_key);
+
+    if !pinned {
+        result.message = format!(
+            "{} — issuer is not in the trusted issuer list",
+            result.message
+        );
+    } else if !issuer_agrees {
+        result.message = format!(
+            "{} — issuer field disagrees with the signing key",
+            result.message
+        );
+    } else {
+        result.issuer_trusted = true;
+    }
     result
 }
 
@@ -162,15 +188,16 @@ fn verify_ed25519_proof(vc: &VerifiableCredential) -> Result<bool> {
     let sig_array: [u8; 64] = sig_bytes.try_into().unwrap();
     let signature = Signature::from_bytes(&sig_array);
 
-    // Extract verifying key from the verificationMethod DID
-    // Format: "did:peer:<base58>#key-1"
+    // Extract verifying key from the verificationMethod DID. Both forms
+    // resolve (finding F-016 interop fix): "did:peer:<base58>#key-1"
+    // (node-issued, a PeerId embedding the key) and "did:key:z<base58>#key-1"
+    // (issuer-issued, the summit server's shape). Before this, only
+    // did:peer resolved, so genuine summit VCs failed verification while
+    // self-minted did:peer ones passed.
     let vm = &proof.verification_method;
     let did = vm.split('#').next().context("invalid verificationMethod")?;
-    let peer_id =
-        did_to_peer_id(did).with_context(|| format!("could not parse DID as PeerId: {did}"))?;
-
-    let key_bytes = extract_ed25519_bytes(&peer_id)
-        .with_context(|| format!("could not extract Ed25519 key from PeerId: {peer_id}"))?;
+    let key_bytes: [u8; 32] = ed25519_key_of_did(did)
+        .with_context(|| format!("could not extract an Ed25519 key from DID: {did}"))?;
 
     let verifying_key =
         VerifyingKey::from_bytes(&key_bytes).context("invalid Ed25519 public key")?;
@@ -323,7 +350,9 @@ mod trusted_tests {
                 description: "expired, issuer pinned",
                 setup: Setup::Expired,
                 pin: PinList::Pinned,
-                expected_signature: Some(true),
+                // Expiry fails the structure check before the signature is
+                // ever examined — hence None, not Some(false).
+                expected_signature: None,
                 expected_trusted: false,
             },
             // Corner: pin entries may carry the #key-1 fragment.
@@ -365,12 +394,13 @@ mod trusted_tests {
         match setup {
             Setup::DidKey => sign_as(&issuer_did, &issuer, &mut vc),
             Setup::DidPeer => {
-                let peer_id = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
-                let _ = peer_id_to_did(&peer_id); // shape documented
-                // did:peer verification method from an Ed25519 PeerId:
-                // derive one whose bytes the verifier can extract.
-                let kp = libp2p::identity::Keypair::generate_ed25519();
-                let peer_id = kp.public().to_peer_id();
+                // The vm must name the issuer's own PeerId — build it from
+                // the issuer's secret so extract_ed25519_bytes recovers the
+                // signing key.
+                let mut expanded = issuer.to_keypair_bytes(); // seed || public
+                let kp = libp2p::identity::ed25519::Keypair::try_from_bytes(&mut expanded)
+                    .expect("issuer secret is a valid ed25519 keypair");
+                let peer_id = libp2p::identity::Keypair::from(kp).public().to_peer_id();
                 sign_as(&peer_id_to_did(&peer_id), &issuer, &mut vc);
             }
             Setup::WrongKeyClaimingPinnedDid => {
@@ -383,8 +413,12 @@ mod trusted_tests {
                 vc.expiration_date = Some(chrono::Utc::now() - chrono::Duration::days(1));
             }
             Setup::IssuerDisagreesWithVm => {
+                // A different but *resolvable* issuer DID, set BEFORE
+                // signing so the signature stays valid — the point is a
+                // well-signed VC whose issuer field names someone else.
+                let other = SigningKey::from_bytes(&[3u8; 32]);
+                vc.issuer = ed25519_key_to_did_key(&other.verifying_key().to_bytes());
                 sign_as(&issuer_did, &issuer, &mut vc);
-                vc.issuer = "did:key:zsomeoneelse".to_string();
             }
         }
         (issuer, vc)

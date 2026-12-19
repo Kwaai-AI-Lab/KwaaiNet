@@ -185,21 +185,50 @@ async fn show_identity(json: bool) -> Result<()> {
 
 /// Decide whether a verified VC may be imported (finding F-016).
 ///
-/// Placeholder replicating today's behaviour — import regardless — so the
-/// table-driven tests land red first; the gate arrives in the next commit.
-fn import_decision(_result: &kwaai_trust::VerificationResult, _allow_untrusted: bool) -> Result<(), String> {
-    Ok(())
+/// The gate refuses a VC whose issuer is not pinned unless the operator
+/// passed --allow-untrusted-issuer — and no flag rescues a bad signature or
+/// an invalid structure.
+fn import_decision(
+    result: &kwaai_trust::VerificationResult,
+    allow_untrusted: bool,
+) -> Result<(), String> {
+    if !result.structure_valid {
+        return Err(format!("credential is invalid: {}", result.message));
+    }
+    if result.signature_valid != Some(true) {
+        return Err(format!(
+            "credential signature does not verify: {}",
+            result.message
+        ));
+    }
+    if result.issuer_trusted {
+        return Ok(());
+    }
+    if allow_untrusted {
+        Ok(())
+    } else {
+        Err(format!(
+            "issuer is not in trusted_vc_issuers; pin it in the config or \
+             pass --allow-untrusted-issuer ({})",
+            result.message
+        ))
+    }
 }
 
 async fn import_vc(path: &Path, allow_untrusted: bool) -> Result<()> {
-    let store = CredentialStore::open_default()?;
-    let vc = store.import_file(path)?;
+    // F-016: verify BEFORE storing — the old path saved the file first and
+    // only printed the verification outcome.
+    let json = std::fs::read_to_string(path)
+        .with_context(|| format!("reading credential file: {}", path.display()))?;
+    let vc: VerifiableCredential =
+        serde_json::from_str(&json).context("parsing credential JSON")?;
 
     let cfg = crate::config::KwaaiNetConfig::load_or_create()?;
     let result = verify_trusted(&vc, &cfg.trusted_vc_issuers);
     if let Err(msg) = import_decision(&result, allow_untrusted) {
         bail!("{msg}");
     }
+    let store = CredentialStore::open_default()?;
     let vc_type = vc.kwaai_type().map(|t| t.as_str()).unwrap_or("Unknown");
 
     print_box_header("Import Verifiable Credential");
@@ -215,13 +244,24 @@ async fn import_vc(path: &Path, allow_untrusted: bool) -> Result<()> {
     }
     println!();
 
-    match (result.structure_valid, result.signature_valid) {
-        (true, Some(true)) => print_success(&format!("Signature verified: {}", result.message)),
-        (true, None) => print_warning(&format!("No proof to verify: {}", result.message)),
-        (true, Some(false)) => print_warning(&format!("Signature check: {}", result.message)),
-        (false, _) => print_error(&format!("Invalid credential: {}", result.message)),
+    match (
+        result.structure_valid,
+        result.signature_valid,
+        result.issuer_trusted,
+    ) {
+        (true, Some(true), true) => {
+            print_success(&format!("Signature verified: {}", result.message))
+        }
+        (true, Some(true), false) => print_warning(&format!(
+            "Signature verified, issuer UNTRUSTED (imported via --allow-untrusted-issuer): {}",
+            result.message
+        )),
+        (true, None, _) => print_warning(&format!("No proof to verify: {}", result.message)),
+        (true, Some(false), _) => print_warning(&format!("Signature check: {}", result.message)),
+        (false, _, _) => print_error(&format!("Invalid credential: {}", result.message)),
     }
 
+    store.save(&vc)?;
     print_success(&format!(
         "Saved to: {}",
         CredentialStore::default_dir().display()
@@ -340,7 +380,11 @@ fn abbreviate_did(did: &str, max_len: usize) -> String {
 mod f016_tests {
     use super::*;
 
-    fn result(structure: bool, signature: Option<bool>, trusted: bool) -> kwaai_trust::VerificationResult {
+    fn result(
+        structure: bool,
+        signature: Option<bool>,
+        trusted: bool,
+    ) -> kwaai_trust::VerificationResult {
         kwaai_trust::VerificationResult {
             structure_valid: structure,
             signature_valid: signature,
@@ -418,6 +462,9 @@ mod f016_tests {
         }
         // The refusal says what to do about it.
         let msg = import_decision(&result(true, Some(true), false), false).unwrap_err();
-        assert!(msg.contains("trusted_vc_issuers") || msg.contains("--allow-untrusted-issuer"), "msg: {msg:?}");
+        assert!(
+            msg.contains("trusted_vc_issuers") || msg.contains("--allow-untrusted-issuer"),
+            "msg: {msg:?}"
+        );
     }
 }
