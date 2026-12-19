@@ -3073,3 +3073,234 @@ mod sign_binding_args {
         }
     }
 }
+
+/// Pins every command and flag, so a refactor that drops or renames one fails here.
+/// After an intended change: `KWAAINET_BLESS=1 cargo test -p kwaainet --bin kwaainet cli_surface`
+#[cfg(test)]
+mod cli_surface {
+    use super::*;
+    use clap::CommandFactory;
+
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/cli_surface.txt"
+    );
+
+    /// The full command tree overflows a test thread's 2 MiB stack in a debug
+    /// build; `main` runs on the 8 MiB main thread.
+    fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    fn describe_arg(cmd: &clap::Command, arg: &clap::Arg) -> String {
+        let mut s = match (arg.get_long(), arg.get_short()) {
+            (Some(l), Some(c)) => format!("--{l} -{c}"),
+            (Some(l), None) => format!("--{l}"),
+            (None, Some(c)) => format!("-{c}"),
+            (None, None) => format!("<{}>", arg.get_id()),
+        };
+        let takes_value = arg.get_action().takes_values();
+        if takes_value && arg.get_long().is_some() {
+            let names = arg.get_value_names().map(|n| n.join(" "));
+            s += &format!(" <{}>", names.unwrap_or_else(|| arg.get_id().to_string()));
+        }
+        let mut notes = Vec::new();
+        if arg.is_required_set() {
+            notes.push("required".to_string());
+        }
+        if arg.is_hide_set() {
+            notes.push("hidden".to_string());
+        }
+        if let Some(aliases) = arg.get_all_aliases() {
+            notes.push(format!("aliases={}", aliases.join(",")));
+        }
+        if let Some(shorts) = arg.get_all_short_aliases() {
+            notes.push(format!(
+                "short-aliases={}",
+                shorts.iter().collect::<String>()
+            ));
+        }
+        if arg.is_global_set() {
+            notes.push("global".to_string());
+        }
+        if let Some(d) = arg.get_value_delimiter() {
+            notes.push(format!("delimiter={d}"));
+        }
+        if let Some(env) = arg.get_env() {
+            notes.push(format!("env={}", env.to_string_lossy()));
+        }
+        let defaults = arg.get_default_values();
+        if !defaults.is_empty() {
+            let d: Vec<_> = defaults.iter().map(|v| v.to_string_lossy()).collect();
+            notes.push(format!("default={}", d.join(",")));
+        }
+        let possible = arg.get_possible_values();
+        if takes_value && !possible.is_empty() {
+            let p: Vec<_> = possible.iter().map(|v| v.get_name()).collect();
+            notes.push(format!("values={}", p.join("|")));
+        }
+        notes.push(format!("{:?}", arg.get_action()));
+        if let Some(n) = arg.get_num_args() {
+            notes.push(format!("num_args={n}"));
+        }
+        let conflicts: Vec<_> = cmd
+            .get_arg_conflicts_with(arg)
+            .iter()
+            .map(|a| a.get_id().to_string())
+            .collect();
+        if !conflicts.is_empty() {
+            notes.push(format!("conflicts={}", conflicts.join(",")));
+        }
+        if notes.is_empty() {
+            s
+        } else {
+            format!("{s}  [{}]", notes.join("; "))
+        }
+    }
+
+    fn describe(cmd: &clap::Command, parent: &str, out: &mut String) {
+        let path = format!("{parent}{}", cmd.get_name());
+        let mut line = path.clone();
+        if cmd.is_hide_set() {
+            line += "  [hidden]";
+        }
+        if cmd.is_subcommand_required_set() {
+            line += "  [subcommand required]";
+        }
+        let aliases: Vec<_> = cmd.get_all_aliases().collect();
+        if !aliases.is_empty() {
+            line += &format!("  [aliases={}]", aliases.join(","));
+        }
+        out.push_str(&line);
+        out.push('\n');
+        for arg in cmd.get_arguments() {
+            // Built-ins, and `--synthetic`: the only flag a feature adds, so
+            // every build describes the same surface.
+            if matches!(arg.get_id().as_str(), "help" | "version" | "synthetic") {
+                continue;
+            }
+            out.push_str(&format!("    {}\n", describe_arg(cmd, arg)));
+        }
+        for sub in cmd.get_subcommands() {
+            describe(sub, &format!("{path} "), out);
+        }
+    }
+
+    fn surface() -> String {
+        let mut out = String::new();
+        describe(&Cli::command(), "", &mut out);
+        out
+    }
+
+    #[test]
+    fn the_cli_definition_is_valid() {
+        on_big_stack(|| Cli::command().debug_assert());
+    }
+
+    #[test]
+    fn cli_surface_matches_the_fixture() {
+        let now = on_big_stack(surface);
+        if std::env::var("KWAAINET_BLESS").as_deref() == Ok("1") {
+            std::fs::write(FIXTURE, &now).expect("write fixture");
+            return;
+        }
+        let pinned = std::fs::read_to_string(FIXTURE)
+            .expect("missing fixture: run with KWAAINET_BLESS=1")
+            .replace("\r\n", "\n");
+        if let Some((i, (want, got))) = pinned
+            .lines()
+            .zip(now.lines())
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            panic!(
+                "CLI surface changed at fixture line {}:\n  pinned: {want}\n  now:    {got}\n\
+                 If intended: KWAAINET_BLESS=1 cargo test -p kwaainet --bin kwaainet cli_surface",
+                i + 1
+            );
+        }
+        assert_eq!(
+            pinned.lines().count(),
+            now.lines().count(),
+            "CLI surface gained or lost lines at the end; if intended, re-bless"
+        );
+    }
+
+    fn try_parse(argv: &[&str]) -> Result<Command, clap::Error> {
+        let argv: Vec<String> = std::iter::once("kwaainet")
+            .chain(argv.iter().copied())
+            .map(String::from)
+            .collect();
+        on_big_stack(move || Cli::try_parse_from(argv).map(|c| c.command))
+    }
+
+    fn parse(argv: &[&str]) -> Command {
+        try_parse(argv).unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"))
+    }
+
+    #[test]
+    fn config_forms_land_on_their_actions() {
+        assert!(matches!(
+            parse(&["config"]),
+            Command::Config(ConfigArgs {
+                json: false,
+                action: None
+            })
+        ));
+        assert!(matches!(
+            parse(&["config", "--json"]),
+            Command::Config(ConfigArgs {
+                json: true,
+                action: None
+            })
+        ));
+        match parse(&["config", "set", "public_name", "alice-m4"]) {
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Set { key, value }),
+                ..
+            }) => assert_eq!((key.as_str(), value.as_str()), ("public_name", "alice-m4")),
+            _ => panic!("config set must parse to ConfigAction::Set"),
+        }
+    }
+
+    #[test]
+    fn lifecycle_commands_parse() {
+        assert!(matches!(parse(&["stop"]), Command::Stop));
+        assert!(matches!(parse(&["restart"]), Command::Restart));
+        assert!(matches!(
+            parse(&["status", "--json"]),
+            Command::Status(StatusArgs { json: true })
+        ));
+        match parse(&[
+            "start",
+            "--daemon",
+            "--shard",
+            "--model",
+            "org/m",
+            "--grpc-port",
+            "0",
+        ]) {
+            Command::Start(StartArgs { daemon, overrides }) => {
+                assert!(daemon);
+                assert!(overrides.shard);
+                assert_eq!(overrides.model.as_deref(), Some("org/m"));
+                assert_eq!(overrides.grpc_port, Some(0));
+            }
+            _ => panic!("start must parse to Command::Start"),
+        }
+    }
+
+    #[test]
+    fn a_daemon_flag_is_not_a_node_flag() {
+        // `start` forwards its node flags to `run-node`; `--daemon` must not ride along.
+        let err = try_parse(&["run-node", "--daemon"])
+            .err()
+            .expect("must not parse");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+}
