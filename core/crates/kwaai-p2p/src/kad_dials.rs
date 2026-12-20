@@ -24,7 +24,7 @@
 //! nothing about a peer's circuits, and no other dial consults it.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     ops::{Deref, DerefMut},
     task::{Context, Poll},
@@ -58,6 +58,9 @@ pub struct Behaviour {
     /// Whether the swarm can dial QUIC, which decides the circuit form kept per relay.
     dials_quic: bool,
     own: OwnAddresses,
+    /// Refusals since the last [`Behaviour::take_skipped`], by reason. The swarm
+    /// reports a denied dial to no one but the behaviours, so it is counted here.
+    skipped: BTreeMap<&'static str, u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -120,6 +123,7 @@ impl Behaviour {
             walk_backoff: DialBackoff::default(),
             dials_quic,
             own: OwnAddresses::default(),
+            skipped: BTreeMap::new(),
         }
     }
 
@@ -201,6 +205,11 @@ impl Behaviour {
         };
         self.refuse_dial(opts, refusal);
         None
+    }
+
+    /// The dials refused since the last call, by reason, resetting the count.
+    pub fn take_skipped(&mut self) -> BTreeMap<&'static str, u64> {
+        std::mem::take(&mut self.skipped)
     }
 
     /// Have the swarm refuse kad's own dial, so kad sees an ordinary failure.
@@ -295,11 +304,21 @@ impl NetworkBehaviour for Behaviour {
     ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
         if let Some(refusal) = self.refuse.remove(&connection_id) {
             if let Some(peer) = maybe_peer {
-                return Err(match refusal {
-                    Refusal::OnlyCircuits => ConnectionDenied::new(OnlyCircuitAddresses(peer)),
-                    Refusal::AllInBackoff => ConnectionDenied::new(AddressesInBackoff(peer)),
-                    Refusal::OnlyOurs => ConnectionDenied::new(OnlyOurAddresses(peer)),
-                });
+                let (label, cause) = match refusal {
+                    Refusal::OnlyCircuits => (
+                        "only-circuits",
+                        ConnectionDenied::new(OnlyCircuitAddresses(peer)),
+                    ),
+                    Refusal::AllInBackoff => (
+                        "in-backoff",
+                        ConnectionDenied::new(AddressesInBackoff(peer)),
+                    ),
+                    Refusal::OnlyOurs => {
+                        ("only-ours", ConnectionDenied::new(OnlyOurAddresses(peer)))
+                    }
+                };
+                *self.skipped.entry(label).or_default() += 1;
+                return Err(cause);
             }
         }
         self.inner
@@ -625,6 +644,59 @@ mod tests {
             },
         ));
         assert!(b.refuse.is_empty(), "no refusal outlives its dial");
+    }
+
+    #[tokio::test]
+    async fn a_refused_walk_dial_reaches_the_summary_through_the_swarm() {
+        use futures::StreamExt;
+        use libp2p::swarm::SwarmEvent;
+
+        let mut swarm = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                libp2p::tcp::Config::default(),
+                libp2p::noise::Config::new,
+                libp2p::yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|key| {
+                let local = key.public().to_peer_id();
+                let cfg = kad::Config::new(libp2p::StreamProtocol::new("/kwaai/kad/1.0.0"));
+                Behaviour::new(
+                    kad::Behaviour::with_config(local, MemoryStore::new(local), cfg),
+                    false,
+                )
+            })
+            .unwrap()
+            .build();
+        let relayed = PeerId::random();
+        swarm
+            .behaviour_mut()
+            .add_address(&relayed, circuit("/ip4/198.51.100.2/tcp/8000", relayed));
+        // A walk for some other key asks the only peer it knows: a walk dial.
+        swarm.behaviour_mut().get_closest_peers(PeerId::random());
+
+        let mut stats = crate::diag::DialStats::default();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while swarm.behaviour().skipped.is_empty() {
+            let event = tokio::time::timeout_at(deadline, swarm.select_next_some())
+                .await
+                .expect("the walk dial was never refused");
+            if let SwarmEvent::OutgoingConnectionError { error, .. } = event {
+                stats.dial_failed(&error);
+            }
+        }
+        stats.walk_skips(swarm.behaviour_mut().take_skipped());
+        let line = stats.take();
+        assert!(line.contains("dials failed=0 "), "{line}");
+        assert!(
+            line.contains("kad walk dials skipped=1 (only-circuits:1)"),
+            "{line}"
+        );
+        assert!(
+            swarm.behaviour_mut().take_skipped().is_empty(),
+            "take resets"
+        );
     }
 
     /// Fail a walk dial on every address it carried, as the swarm reports it.

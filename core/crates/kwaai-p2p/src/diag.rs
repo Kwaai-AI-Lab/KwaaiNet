@@ -303,7 +303,7 @@ pub struct DialStats {
     circuit: BTreeMap<DialFailure, u64>,
     punches_ok: u64,
     punches_failed: u64,
-    /// kad walk dials the kad wrapper refused before they reached the network.
+    /// kad dials the kad wrapper refused before they reached the network.
     walk_skipped: BTreeMap<&'static str, u64>,
     /// Routed backoff windows opened, and those a connection ended early.
     routed_windows: u64,
@@ -314,22 +314,6 @@ pub struct DialStats {
 
 impl DialStats {
     pub fn dial_failed(&mut self, error: &DialError) {
-        // The kad wrapper's refusals never touched the network: count them as
-        // skips, not failed dials.
-        if let DialError::Denied { cause } = error {
-            use crate::kad_dials::{AddressesInBackoff, OnlyCircuitAddresses};
-            let skip = if cause.downcast_ref::<AddressesInBackoff>().is_some() {
-                Some("in-backoff")
-            } else if cause.downcast_ref::<OnlyCircuitAddresses>().is_some() {
-                Some("only-circuits")
-            } else {
-                None
-            };
-            if let Some(why) = skip {
-                *self.walk_skipped.entry(why).or_default() += 1;
-                return;
-            }
-        }
         let attempts = classify(error);
         if attempts.is_empty() {
             return;
@@ -342,6 +326,14 @@ impl DialStats {
                 &mut self.direct
             };
             *bucket.entry(why).or_default() += 1;
+        }
+    }
+
+    /// Add the kad wrapper's refusals, which never reach `dial_failed`: the
+    /// swarm reports a dial denied before it started to the behaviours only.
+    pub fn walk_skips(&mut self, skips: BTreeMap<&'static str, u64>) {
+        for (why, n) in skips {
+            *self.walk_skipped.entry(why).or_default() += n;
         }
     }
 
@@ -468,19 +460,11 @@ mod tests {
 
     #[test]
     fn kad_refusals_are_skips_and_routed_backoff_is_counted() {
-        use crate::kad_dials::{AddressesInBackoff, OnlyCircuitAddresses};
         use libp2p::swarm::ConnectionDenied;
         let p = PeerId::random();
         let mut stats = DialStats::default();
-        for _ in 0..2 {
-            stats.dial_failed(&DialError::Denied {
-                cause: ConnectionDenied::new(AddressesInBackoff(p)),
-            });
-        }
-        stats.dial_failed(&DialError::Denied {
-            cause: ConnectionDenied::new(OnlyCircuitAddresses(p)),
-        });
-        // Another local denial is still a failed dial.
+        stats.walk_skips(BTreeMap::from([("in-backoff", 2), ("only-circuits", 1)]));
+        // A local denial that does surface as a dial error is a failed dial.
         stats.dial_failed(&DialError::Denied {
             cause: ConnectionDenied::new(std::io::Error::other("connection limit")),
         });

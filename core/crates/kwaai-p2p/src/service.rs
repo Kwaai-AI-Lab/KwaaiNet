@@ -2693,6 +2693,8 @@ impl NetworkService {
     /// activity; logged even when idle, so silence means the node is not running.
     fn log_summaries(&mut self) {
         let window_secs = self.summary_window.roll(Instant::now()).as_secs();
+        let skips = self.swarm.behaviour_mut().kad.take_skipped();
+        self.dial_stats.walk_skips(skips);
         info!(window_secs, summary = %self.dial_stats.take(), "network summary");
         if self.swarm.behaviour().relay_server.is_enabled() {
             let relay = self.relay_stats.take(self.relay_reservations.held.len());
