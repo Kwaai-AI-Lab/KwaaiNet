@@ -9,7 +9,8 @@
 //! - Per peer, in the service's routed path: a routed dial tries every address
 //!   we know for the peer, and a lookup that finds no address says the DHT does
 //!   not know it either. A backed-off peer gets one routed dial and one lookup
-//!   per window, and a dial on any address the window has not tried.
+//!   per window, and a dial on any address the window has not tried. A peer we
+//!   have connected to gets another lookup every [`LOOKUP_REARM`] while asked for.
 //!
 //! Dials of any other origin (LAN, kad's bucket liveness check, dial-on-demand
 //! in the request behaviours, dcutr, the relay client) are neither refused nor
@@ -29,6 +30,9 @@ pub const SEEN_BASE: Duration = Duration::from_secs(30);
 pub const UNSEEN_BASE: Duration = Duration::from_secs(2 * 60);
 /// Ceiling on any backoff.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+/// How long after a window's lookup a seen peer may have another, if still asked
+/// for. Each lookup dials the peer's circuits, which spends relay circuit budget.
+pub const LOOKUP_REARM: Duration = SEEN_BASE;
 /// Keys tracked at once, per map; a memory bound, oldest out.
 const MAX_TRACKED: usize = 4096;
 
@@ -160,8 +164,8 @@ fn classify_text(text: &str) -> Verdict {
 struct Entry {
     failures: u32,
     until: Instant,
-    /// Whether this window's one DHT lookup has been used.
-    lookup_spent: bool,
+    /// When this window's DHT lookup was last used.
+    lookup_at: Option<Instant>,
     /// Whether this window's one dial has been used.
     dial_spent: bool,
 }
@@ -211,7 +215,7 @@ impl<K: Hash + Eq + Clone> DialBackoff<K> {
             return Duration::ZERO;
         }
         if let Some(entry) = self.entries.get_mut(&key).filter(|e| now < e.until) {
-            entry.spend(cause);
+            entry.spend(cause, now);
             return entry.until - now;
         }
         let seen = self.seen.contains_key(&key);
@@ -225,10 +229,10 @@ impl<K: Hash + Eq + Clone> DialBackoff<K> {
         let mut entry = Entry {
             failures,
             until: now + delay,
-            lookup_spent: false,
+            lookup_at: None,
             dial_spent: false,
         };
-        entry.spend(cause);
+        entry.spend(cause, now);
         self.entries.insert(key, entry);
         delay
     }
@@ -238,16 +242,20 @@ impl<K: Hash + Eq + Clone> DialBackoff<K> {
         self.open_window(key, now).is_none_or(|e| !e.dial_spent)
     }
 
-    /// Whether a lookup for `key` may run now: not in backoff, or its window's lookup is unused.
+    /// Whether a lookup for `key` may run now: not in backoff, its window's lookup
+    /// unused, or, for a key we have connected to, [`LOOKUP_REARM`] since the last.
     pub fn can_lookup(&self, key: &K, now: Instant) -> bool {
-        self.open_window(key, now).is_none_or(|e| !e.lookup_spent)
+        match self.open_window(key, now).map(|e| e.lookup_at) {
+            None | Some(None) => true,
+            Some(Some(at)) => self.seen.contains_key(key) && now >= at + LOOKUP_REARM,
+        }
     }
 
     /// Mark the running window's dial or lookup used; nothing outside a window.
     pub fn spend(&mut self, key: &K, cause: Cause, now: Instant) {
         if self.remaining(key, now).is_some() {
             if let Some(entry) = self.entries.get_mut(key) {
-                entry.spend(cause);
+                entry.spend(cause, now);
             }
         }
     }
@@ -303,10 +311,10 @@ impl<K: Hash + Eq + Clone> DialBackoff<K> {
 }
 
 impl Entry {
-    fn spend(&mut self, cause: Cause) {
+    fn spend(&mut self, cause: Cause, now: Instant) {
         match cause {
             Cause::Dial => self.dial_spent = true,
-            Cause::Lookup => self.lookup_spent = true,
+            Cause::Lookup => self.lookup_at = Some(now),
         }
     }
 }
@@ -480,6 +488,51 @@ mod tests {
         assert!(
             b.can_dial(&p, t1) && b.can_lookup(&p, t1),
             "a new window resets both"
+        );
+    }
+
+    /// Fail `p` at the end of each window until one outlasts two re-arms;
+    /// returns when that window opened.
+    fn long_window(b: &mut DialBackoff<PeerId>, p: PeerId, mut t: Instant) -> Instant {
+        loop {
+            let delay = b.record_failure(p, Verdict::Failed, Cause::Dial, t);
+            if delay > LOOKUP_REARM * 2 {
+                return t;
+            }
+            t += delay;
+        }
+    }
+
+    #[test]
+    fn a_seen_peer_may_look_up_again_after_the_rearm() {
+        let mut b = DialBackoff::default();
+        let p = peer();
+        let t0 = Instant::now();
+        b.on_connected(p, t0);
+        b.on_closed(&p);
+        let t = long_window(&mut b, p, t0);
+        b.spend(&p, Cause::Lookup, t);
+        assert!(!b.can_lookup(&p, t + LOOKUP_REARM - Duration::from_secs(1)));
+        assert!(
+            b.can_lookup(&p, t + LOOKUP_REARM),
+            "a restarted peer that moved relays is found within one re-arm"
+        );
+        assert!(
+            b.remaining(&p, t + LOOKUP_REARM).is_some(),
+            "still in the window"
+        );
+    }
+
+    #[test]
+    fn a_never_seen_peer_gets_one_lookup_per_window() {
+        let mut b = DialBackoff::default();
+        let p = peer();
+        let t = long_window(&mut b, p, Instant::now());
+        b.spend(&p, Cause::Lookup, t);
+        assert!(b.remaining(&p, t + LOOKUP_REARM).is_some());
+        assert!(
+            !b.can_lookup(&p, t + LOOKUP_REARM),
+            "no evidence it exists: a stale record must not buy a lookup per re-arm"
         );
     }
 

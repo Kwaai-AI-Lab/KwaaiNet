@@ -168,7 +168,8 @@ pub struct NetworkService {
     /// What each peer's parked routed requests are waiting on.
     routed_attempts: HashMap<PeerId, RoutedAttempt>,
     /// Peers whose routed dials (every known address) or lookups (no address)
-    /// failed: one dial and one lookup per window for their routed requests.
+    /// failed: one dial and one lookup per window for their routed requests
+    /// (another lookup every `LOOKUP_REARM` for a peer we have connected to).
     routed_backoff: DialBackoff<PeerId>,
     /// For peers in `routed_backoff`, the addresses their failed routed dials
     /// tried this window, bare: an address outside it is new evidence.
@@ -1620,7 +1621,8 @@ impl NetworkService {
         }
 
         // In backoff: one dial and one lookup per window (a peer that moved
-        // relays must stay findable), plus a dial whenever an address turns
+        // relays must stay findable; re-armed for a peer we have connected
+        // to, see `LOOKUP_REARM`), plus a dial whenever an address turns
         // up that this window has not tried. Further requests fail without
         // touching the network, so a retrying caller cannot spend a relay
         // circuit per request.
