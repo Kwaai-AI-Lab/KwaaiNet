@@ -58,7 +58,18 @@ pub async fn run_node(
     //
     // The native path also hands it the swarm once that exists, which is what
     // lets the Network op serve; see `attach_network`.
-    let grpc_handle = crate::grpc_server::spawn(config.clone(), grpc_port)?;
+    //
+    // Config: this is the one read of config.yaml the node makes. From here on
+    // every daemon-side consumer takes it from the snapshot, which only an
+    // explicit, validated reload replaces — see `config_live`.
+    let config_store = std::sync::Arc::new(crate::config_live::ConfigStore::new(
+        config.clone(),
+        overrides.clone(),
+    ));
+    if !crate::config_live::install(config_store.clone()) {
+        warn!("a config snapshot was already installed in this process; keeping it");
+    }
+    let grpc_handle = crate::grpc_server::spawn(config_store, grpc_port)?;
 
     // -----------------------------------------------------------------------
     // Persistent identity — load or generate the keypair so the PeerId is
@@ -408,12 +419,13 @@ fn auto_update_off_for(
 }
 
 /// Why this node will not update itself, or `None` when it will. Reads the
-/// config from disk, exactly as the announce tick does.
+/// node's config snapshot (the file, outside the node), exactly as the
+/// announce tick does.
 pub(crate) fn auto_update_off() -> Option<AutoUpdateOff> {
     auto_update_off_for(
         crate::updater::packaged_install(),
         no_auto_update_env(),
-        KwaaiNetConfig::load_or_create()
+        crate::config_live::current_or_load()
             .ok()
             .map(|c| c.contribute.auto_update),
         crate::config::is_pre_release(),

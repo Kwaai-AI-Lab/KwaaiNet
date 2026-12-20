@@ -2107,6 +2107,9 @@ pub struct ShardRunOptions {
     /// Resume this conversation's session from `conversations` when it can.
     pub conversation_id: Option<String>,
     pub conversations: Option<Arc<ConversationCache>>,
+    /// The config this run uses throughout: the node's snapshot, taken when
+    /// the run was asked for. A reload during the run does not reach it.
+    pub config: Arc<KwaaiNetConfig>,
 }
 
 /// Events emitted by [`run_streaming`]. Every successful generation ends with
@@ -2599,7 +2602,7 @@ async fn run_streaming_inner(
     opts: ShardRunOptions,
     tx: tokio::sync::mpsc::Sender<ShardRunEvent>,
 ) -> Result<FinishReason> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
+    let cfg = opts.config.clone();
     let model_ref = opts.model.as_deref().unwrap_or(&cfg.model).to_string();
     let dht_prefix = if opts.model.is_some() && opts.model.as_deref() != Some(&cfg.model) {
         let base = model_ref.split('/').next_back().unwrap_or(&model_ref);
@@ -2622,7 +2625,7 @@ async fn run_streaming_inner(
             .msg(format!("{model_ref} · {total_blocks} blocks"))
     });
 
-    // An explicit length wins; otherwise shard.max_tokens, read per run.
+    // An explicit length wins; otherwise shard.max_tokens from the run's snapshot.
     let max_tokens = opts.max_tokens.unwrap_or_else(|| cfg.shard.max_tokens());
     // Sampling defaults also mirror ShardRunArgs.
     let sampling = crate::block_rpc::SamplingParams {
@@ -3445,7 +3448,8 @@ pub struct BlockServerEntry {
 /// network outgrows "ask everyone we know", the per-key ranking already exists
 /// and this function becomes the place that consults it.
 async fn resolve_query_peers(client: &mut P2PClient, configured: &[String]) -> Vec<String> {
-    match KwaaiNetConfig::load_or_create() {
+    // The node's snapshot inside `run-node`, the file in a CLI command.
+    match crate::config_live::current_or_load().as_deref() {
         Ok(c) if c.decentralized_dht => {}
         // Flag off, or the config could not be read: behave exactly as before.
         _ => return configured.to_vec(),

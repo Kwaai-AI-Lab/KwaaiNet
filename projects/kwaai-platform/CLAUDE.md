@@ -66,6 +66,7 @@ silent tag-event failures. Always write python3 patches as one-liners in release
 | `kwaai-cli/src/main.rs` | Top-level dispatch |
 | `kwaai-cli/src/cli.rs` | All clap Args/Command structs |
 | `kwaai-cli/src/config.rs` | `KwaaiNetConfig`, YAML persistence |
+| `kwaai-cli/src/config_live.rs` | The running node's config snapshot, `reload()`, and the per-key reload/restart table |
 | `kwaai-cli/src/display.rs` | All terminal output helpers |
 | `kwaai-cli/src/service.rs` | Daemon / service management |
 | `kwaai-cli/src/updater.rs` | Self-update |
@@ -79,8 +80,16 @@ pub field: Option<T>,
 // + skip_serializing_if = "Option::is_none"
 ```
 
+A new top-level field does not compile until it is classified in
+`config_live.rs` (`classify_keys!`) as reload-applied or restart-required —
+add its row to the table there too. Code inside `run-node` takes config from
+the snapshot (`ConfigStore::snapshot`, or `config_live::current_or_load` in
+code shared with the CLI), never `KwaaiNetConfig::load_or_create()`;
+`scripts/check_daemon_config_reads.py` enforces that in CI.
+
 ## Do not
 
+- Do not call `KwaaiNetConfig::load_or_create()` from anything the daemon runs — see "Config fields pattern"
 - Do not add business logic to `main.rs` — it dispatches only
 - Do not skip `codesign` after build on macOS 26+ — Gatekeeper will kill the binary
 - Do not use `--no-verify` to skip git hooks

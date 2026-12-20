@@ -1201,7 +1201,7 @@ impl KwaaiNetConfig {
         if ShardManager::shard_is_ready() || ShardManager::whole_model_is_ready() {
             return 2;
         }
-        match Self::load_or_create() {
+        match crate::config_live::current_or_load() {
             Ok(cfg) if cfg.announce_online_without_shard => 2,
             _ => 1,
         }
@@ -1242,24 +1242,51 @@ impl KwaaiNetConfig {
         from_yaml::<LogLevelOnly>(&text).ok()?.log_level
     }
 
+    /// Read and parse a config file that must already exist, normalised the
+    /// way [`load_or_create`](Self::load_or_create) normalises it — but
+    /// without creating, migrating on disk, or writing anything.
+    ///
+    /// The second value says whether the legacy `initial_peers` default was
+    /// migrated in memory, so a caller that owns the file can persist it.
+    ///
+    /// This is the only read the running node makes of `config.yaml` after
+    /// start-up: [`crate::config_live::ConfigStore::reload`] and the store's
+    /// merge-before-write go through it, so a missing, truncated or invalid
+    /// file is an error the caller sees, never a silently-defaulted config.
+    pub fn read_from(path: &std::path::Path) -> Result<(Self, bool)> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut cfg: KwaaiNetConfig =
+            from_yaml(&text).with_context(|| format!("parsing {}", path.display()))?;
+        // Map-derived fields are only valid for the model that was active when
+        // the map was consulted. If the configured model is an explicit HF path,
+        // clear them so node.rs derives the correct values from the model name.
+        if cfg.model.contains('/') {
+            cfg.model_dht_prefix = None;
+            cfg.model_repository = None;
+        }
+        let migrated = migrate_default_peers(&mut cfg.initial_peers);
+        Ok((cfg, migrated))
+    }
+
     /// Load config from `~/.kwaainet/config.yaml`, creating it with defaults if absent.
+    ///
+    /// For CLI commands and start-up only. Inside the running node
+    /// (`run-node`) config comes from the snapshot in
+    /// [`crate::config_live`]; a call here after the snapshot is installed is
+    /// a bug, is logged as one, and is answered from the snapshot rather than
+    /// the file so a bad or half-written `config.yaml` cannot reach a live
+    /// node through it.
     pub fn load_or_create() -> Result<Self> {
+        if let Some(live) = crate::config_live::installed() {
+            return Ok(live.snapshot_from_stray_load());
+        }
         let cfg_file = config_file();
         std::fs::create_dir_all(cfg_file.parent().unwrap())?;
 
         if cfg_file.exists() {
-            let text = std::fs::read_to_string(&cfg_file)
-                .with_context(|| format!("reading {}", cfg_file.display()))?;
-            let mut cfg: KwaaiNetConfig =
-                from_yaml(&text).with_context(|| format!("parsing {}", cfg_file.display()))?;
-            // Map-derived fields are only valid for the model that was active when
-            // the map was consulted. If the configured model is an explicit HF path,
-            // clear them so node.rs derives the correct values from the model name.
-            if cfg.model.contains('/') {
-                cfg.model_dht_prefix = None;
-                cfg.model_repository = None;
-            }
-            if migrate_default_peers(&mut cfg.initial_peers) {
+            let (cfg, migrated) = Self::read_from(&cfg_file)?;
+            if migrated {
                 info!("initial_peers migrated to the /dnsaddr bootstrap list");
                 let _ = cfg.save();
             }
@@ -1275,15 +1302,21 @@ impl KwaaiNetConfig {
 
     /// Persist the current config to disk, migrating legacy `rag:` to `rag_kbs` first.
     pub fn save(&self) -> Result<()> {
-        let cfg_file = config_file();
-        std::fs::create_dir_all(cfg_file.parent().unwrap())?;
+        self.save_to(&config_file())
+    }
+
+    /// [`save`](Self::save) to an explicit path.
+    pub fn save_to(&self, cfg_file: &std::path::Path) -> Result<()> {
+        if let Some(parent) = cfg_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         // Migrate legacy single-KB entry to rag_kbs before serializing.
         let mut out = self.clone();
         if let Some(legacy) = out.rag.take() {
             out.rag_kbs.entry("default".to_string()).or_insert(legacy);
         }
         let text = serde_yaml::to_string(&out).context("serializing config")?;
-        std::fs::write(&cfg_file, text)
+        std::fs::write(cfg_file, text)
             .with_context(|| format!("writing {}", cfg_file.display()))?;
         debug!("Saved config to {}", cfg_file.display());
         Ok(())
