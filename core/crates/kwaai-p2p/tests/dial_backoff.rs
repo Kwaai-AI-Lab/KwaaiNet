@@ -278,3 +278,44 @@ async fn an_inbound_connection_clears_the_backoff() {
         "the request did not run its lookup: {text}"
     );
 }
+
+#[tokio::test]
+async fn an_address_that_failed_without_blame_is_not_redialed_in_the_window() {
+    let (a, _a_task, _) = spawn_isolated();
+    let (_b, _b_task, b_id) = spawn_isolated();
+    let (c, _c_task, _) = spawn_isolated();
+    let c_addr = first_listen_addr(&c).await;
+    let (dead, _accepts) = counting_dead_end();
+
+    a.add_kad_address(b_id, dead)
+        .await
+        .expect("seed the dead end");
+    within(
+        "the routed connect that opens the window",
+        a.connect_peer(&format!("/p2p/{b_id}")),
+    )
+    .await
+    .expect_err("the dead end drops every connection");
+
+    // C answers on its address as itself: WrongPeerId says nothing about B,
+    // as a relay's resource-limit refusal does not.
+    let first = within(
+        "the connect on an untried address",
+        a.connect_peer_with_addrs(b_id, vec![c_addr.clone()]),
+    )
+    .await
+    .expect_err("C is not B");
+    assert!(!first.to_string().contains("suppressed"), "{first}");
+    for n in 0..3 {
+        let again = within(
+            "the same address again",
+            a.connect_peer_with_addrs(b_id, vec![c_addr.clone()]),
+        )
+        .await
+        .expect_err("C is still not B");
+        assert!(
+            again.to_string().contains("suppressed"),
+            "request {n} re-dialed an address this window tried: {again}"
+        );
+    }
+}

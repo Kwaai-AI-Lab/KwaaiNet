@@ -1749,6 +1749,11 @@ impl NetworkService {
             .routed_backoff
             .record_failure(peer, verdict, cause, now);
         if delay.is_zero() {
+            // A failure that says nothing about the peer (a relay's refusal)
+            // still tried these addresses: without this, each request re-dials them.
+            if window_open && !tried.is_empty() {
+                self.routed_tried.entry(peer).or_default().extend(tried);
+            }
             return delay;
         }
         if !window_open {
