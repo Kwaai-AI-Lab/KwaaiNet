@@ -31,8 +31,10 @@ pub const UNSEEN_BASE: Duration = Duration::from_secs(2 * 60);
 /// Ceiling on any backoff.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// How long after a window's lookup a seen peer may have another, if still asked
-/// for. Each lookup dials the peer's circuits, which spends relay circuit budget.
-pub const LOOKUP_REARM: Duration = SEEN_BASE;
+/// for. Each lookup dials the peer's circuits, spending the relay's per-IP
+/// circuit budget that every node behind one router shares; at 30 s a client
+/// asking through a 10-minute outage was refused by the relay.
+pub const LOOKUP_REARM: Duration = Duration::from_secs(2 * 60);
 /// Keys tracked at once, per map; a memory bound, oldest out.
 const MAX_TRACKED: usize = 4096;
 
