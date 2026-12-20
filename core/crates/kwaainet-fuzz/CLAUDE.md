@@ -1,8 +1,6 @@
 # kwaainet-fuzz
 
-Fuzz harnesses for the wire protocols (P3 of
-[`projects/kwaai-platform/plans/Redteam-Core-2026-12-plan.md`], scope in
-[`docs/THREAT_MODEL.md`]). Cross-domain by nature: it targets parsers in
+Fuzz harnesses for the wire protocols. They target parsers in
 kwaai-hivemind-dht, kwaai-p2p, and kwaai-p2p-daemon.
 
 - **Do not** add external dependencies — the harness deliberately has none
