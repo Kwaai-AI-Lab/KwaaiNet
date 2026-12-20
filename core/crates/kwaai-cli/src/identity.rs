@@ -188,8 +188,9 @@ pub async fn run_identity_command(args: IdentityArgs) -> Result<()> {
 
 async fn show_identity(json: bool) -> Result<()> {
     let identity = NodeIdentity::load_or_create()?;
+    let cfg = crate::config::KwaaiNetConfig::load_or_create()?;
     let store = CredentialStore::open_default()?;
-    let vcs = store.load_valid_for_subject(&identity.did());
+    let vcs = store.load_trusted_for_subject(&identity.did(), &cfg.trusted_vc_issuers);
     let score = TrustScore::from_credentials(&vcs);
 
     if json {
@@ -224,7 +225,7 @@ async fn show_identity(json: bool) -> Result<()> {
         score.tier_label(),
         score.score * 100.0
     );
-    println!("  Valid credentials: {}", vcs.len());
+    println!("  Trusted credentials: {}", vcs.len());
 
     if !vcs.is_empty() {
         println!();

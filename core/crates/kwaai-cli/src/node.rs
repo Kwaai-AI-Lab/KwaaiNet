@@ -77,14 +77,14 @@ pub async fn run_node(
     let node_did = node_identity.did();
     info!("Node DID: {}", node_did);
 
-    // Load valid VCs for this node's DID to include in DHT announcements
+    // Only signed VCs from pinned issuers may enter DHT announcements.
     let trust_attestations = match kwaai_trust::CredentialStore::open_default() {
         Ok(store) => {
-            let vcs = store.load_valid_for_subject(&node_did);
+            let vcs = store.load_trusted_for_subject(&node_did, &config.trusted_vc_issuers);
             if vcs.is_empty() {
                 info!("Trust attestations: none (run `kwaainet identity import-vc` to add)");
             } else {
-                info!("Trust attestations: {} valid VC(s)", vcs.len());
+                info!("Trust attestations: {} trusted VC(s)", vcs.len());
                 for vc in &vcs {
                     info!(
                         "  [{}] issued by {}",
