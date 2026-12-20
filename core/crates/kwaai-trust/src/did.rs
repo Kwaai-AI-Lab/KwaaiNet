@@ -183,25 +183,61 @@ mod tests {
         vec![
             // Positive: both parities of y (the compression bit is derived
             // from y's least-significant bit).
-            PointCase { description: "uncompressed point, y even", point: test_point(false), expect_ok: true },
-            PointCase { description: "uncompressed point, y odd", point: test_point(true), expect_ok: true },
+            PointCase {
+                description: "uncompressed point, y even",
+                point: test_point(false),
+                expect_ok: true,
+            },
+            PointCase {
+                description: "uncompressed point, y odd",
+                point: test_point(true),
+                expect_ok: true,
+            },
             // Negative: compressed or wrong-prefix forms.
             PointCase {
                 description: "compressed form (0x02 prefix)",
-                point: { let mut p = test_point(false); p[0] = 0x02; p },
+                point: {
+                    let mut p = test_point(false);
+                    p[0] = 0x02;
+                    p
+                },
                 expect_ok: false,
             },
             PointCase {
                 description: "odd-compressed form (0x03 prefix)",
-                point: { let mut p = test_point(true); p[0] = 0x03; p },
+                point: {
+                    let mut p = test_point(true);
+                    p[0] = 0x03;
+                    p
+                },
                 expect_ok: false,
             },
             // Boundary: length.
-            PointCase { description: "one byte short", point: test_point(false)[..64].to_vec(), expect_ok: false },
-            PointCase { description: "one byte long", point: { let mut p = test_point(false); p.push(0); p }, expect_ok: false },
+            PointCase {
+                description: "one byte short",
+                point: test_point(false)[..64].to_vec(),
+                expect_ok: false,
+            },
+            PointCase {
+                description: "one byte long",
+                point: {
+                    let mut p = test_point(false);
+                    p.push(0);
+                    p
+                },
+                expect_ok: false,
+            },
             // Corner.
-            PointCase { description: "empty", point: vec![], expect_ok: false },
-            PointCase { description: "prefix only", point: vec![0x04], expect_ok: false },
+            PointCase {
+                description: "empty",
+                point: vec![],
+                expect_ok: false,
+            },
+            PointCase {
+                description: "prefix only",
+                point: vec![0x04],
+                expect_ok: false,
+            },
         ]
     }
 
@@ -209,7 +245,13 @@ mod tests {
     fn p256_point_did_table() {
         for case in point_cases() {
             let got = p256_point_to_did(&case.point);
-            assert_eq!(got.is_ok(), case.expect_ok, "{}: {:?}", case.description, got.err());
+            assert_eq!(
+                got.is_ok(),
+                case.expect_ok,
+                "{}: {:?}",
+                case.description,
+                got.err()
+            );
         }
     }
 
