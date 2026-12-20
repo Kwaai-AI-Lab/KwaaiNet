@@ -225,24 +225,37 @@ impl ControlServer {
 
         if addr.starts_with("/ip4/") || addr.starts_with("/ip6/") {
             let parts: Vec<&str> = addr.split('/').collect();
-            if parts.len() < 5 || parts[3] != "tcp" {
+            if parts.len() != 5 || parts[3] != "tcp" {
                 return Err(Error::Connection(format!("Invalid multiaddr: {addr}")));
             }
-            let socket_addr = format!("{}:{}", parts[2], parts[4]);
+            // Parse the address family explicitly. Passing an unparsed string
+            // to TcpListener::bind would resolve a hostname in an /ip4/ path,
+            // bypassing the non-loopback check below.
+            let ip = match parts[1] {
+                "ip4" => parts[2]
+                    .parse::<std::net::Ipv4Addr>()
+                    .map(std::net::IpAddr::V4),
+                "ip6" => parts[2]
+                    .parse::<std::net::Ipv6Addr>()
+                    .map(std::net::IpAddr::V6),
+                _ => unreachable!(),
+            }
+            .map_err(|_| Error::Connection(format!("Invalid multiaddr: {addr}")))?;
+            let port = parts[4]
+                .parse::<u16>()
+                .map_err(|_| Error::Connection(format!("Invalid multiaddr: {addr}")))?;
+            let socket_addr = std::net::SocketAddr::new(ip, port);
             // F-011: the control surface has no authentication; a
             // non-loopback bind publishes it to the network. Refuse unless
             // the operator opted in explicitly.
-            if let Ok(parsed) = socket_addr.parse::<std::net::SocketAddr>() {
-                let opt_in =
-                    std::env::var("KWAAI_CONTROL_TCP_NON_LOOPBACK").is_ok_and(|v| v == "1");
-                if !Self::tcp_bind_allowed(&parsed, opt_in) {
-                    return Err(Error::Connection(format!(
-                        "refusing non-loopback control-socket bind {parsed} \
+            let opt_in = std::env::var("KWAAI_CONTROL_TCP_NON_LOOPBACK").is_ok_and(|v| v == "1");
+            if !Self::tcp_bind_allowed(&socket_addr, opt_in) {
+                return Err(Error::Connection(format!(
+                    "refusing non-loopback control-socket bind {socket_addr} \
 (the control socket is unauthenticated; set KWAAI_CONTROL_TCP_NON_LOOPBACK=1 to opt in)"
-                    )));
-                }
+                )));
             }
-            let listener = tokio::net::TcpListener::bind(&socket_addr)
+            let listener = tokio::net::TcpListener::bind(socket_addr)
                 .await
                 .map_err(Error::Io)?;
             return Ok(Listener::Tcp(listener));
@@ -1918,6 +1931,23 @@ mod f011_tests {
             got.is_err(),
             "an unauthenticated control socket must not bind 0.0.0.0"
         );
+    }
+
+    /// A hostname in an /ip4/ address used to skip the guard and then be
+    /// resolved by TcpListener::bind, potentially to a LAN interface.
+    #[tokio::test]
+    async fn hostname_cannot_bypass_non_loopback_guard() {
+        for addr in [
+            "/ip4/localhost/tcp/0",
+            "/ip4/my-lan-host/tcp/0",
+            "/ip6/localhost/tcp/0",
+            "/ip4/127.0.0.1/tcp/not-a-port",
+        ] {
+            assert!(
+                ControlServer::bind_listener(addr).await.is_err(),
+                "invalid control address was accepted: {addr}"
+            );
+        }
     }
 
     /// Loopback TCP stays available (it is the Windows path).
