@@ -189,7 +189,7 @@ impl Behaviour {
             FromSwarm::ConnectionEstablished(established) => {
                 self.walk_dials.remove(&established.connection_id);
                 if let libp2p::core::ConnectedPoint::Dialer { address, .. } = established.endpoint {
-                    self.walk_backoff.on_connected(strip_p2p(address), now);
+                    let _ = self.walk_backoff.on_connected(strip_p2p(address), now);
                 }
             }
             FromSwarm::ConnectionClosed(closed) => {

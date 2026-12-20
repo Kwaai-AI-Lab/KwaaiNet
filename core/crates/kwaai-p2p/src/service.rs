@@ -1639,6 +1639,7 @@ impl NetworkService {
                 self.start_routed_lookup(peer);
                 return;
             }
+            self.dial_stats.routed_suppressed(peer);
             self.fail_routed(
                 peer,
                 format!(
@@ -1749,6 +1750,7 @@ impl NetworkService {
             return delay;
         }
         if !window_open {
+            self.dial_stats.routed_window_opened();
             // Drop peers no longer in backoff so the map follows `routed_backoff`.
             let backoff = &self.routed_backoff;
             self.routed_tried
@@ -2208,7 +2210,9 @@ impl NetworkService {
                 endpoint,
                 ..
             } => {
-                self.routed_backoff.on_connected(peer_id, Instant::now());
+                if self.routed_backoff.on_connected(peer_id, Instant::now()) {
+                    self.dial_stats.routed_window_cleared();
+                }
                 self.routed_tried.remove(&peer_id);
                 // `via` is the local end of an inbound connection. For a
                 // relayed one that is our circuit listener, which names the

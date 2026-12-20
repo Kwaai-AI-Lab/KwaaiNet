@@ -260,13 +260,16 @@ impl<K: Hash + Eq + Clone> DialBackoff<K> {
     }
 
     /// A connection to `key` was established: it is alive, forget its failures.
-    pub fn on_connected(&mut self, key: K, now: Instant) {
+    /// Returns whether that ended a running backoff window early.
+    pub fn on_connected(&mut self, key: K, now: Instant) -> bool {
+        let cleared = self.remaining(&key, now).is_some();
         self.entries.remove(&key);
         *self.connected.entry(key.clone()).or_default() += 1;
         if self.seen.len() >= MAX_TRACKED && !self.seen.contains_key(&key) {
             evict_oldest(&mut self.seen);
         }
         self.seen.insert(key, now);
+        cleared
     }
 
     /// One connection to `key` closed; call once per [`Self::on_connected`].
@@ -512,8 +515,10 @@ mod tests {
         let mut b = DialBackoff::default();
         let p = peer();
         let t0 = Instant::now();
+        assert!(!b.on_connected(p, t0), "no window to clear");
+        b.on_closed(&p);
         b.record_failure(p, Verdict::Failed, Cause::Dial, t0);
-        b.on_connected(p, t0);
+        assert!(b.on_connected(p, t0), "the open window was cleared");
         assert_eq!(b.remaining(&p, t0), None);
         b.on_closed(&p);
         assert_eq!(
