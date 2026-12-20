@@ -93,7 +93,11 @@ impl Compressor for TopKCompressor {
                 compressed.values.len()
             )));
         }
-        let shape_elements: usize = compressed.shape.iter().product();
+        let shape_elements = compressed.shape.iter().try_fold(1usize, |size, &dim| {
+            size.checked_mul(dim).ok_or_else(|| {
+                CompressionError::InvalidData("shape element count overflows usize".to_string())
+            })
+        })?;
         if compressed.original_size != shape_elements {
             return Err(CompressionError::InvalidData(format!(
                 "original_size {} disagrees with shape {:?} ({} elements)",
@@ -334,6 +338,16 @@ mod tests {
                     values: vec![1.0],
                     original_size: 4,
                     shape: vec![5], // product 5 != original_size 4
+                },
+                expect: Err("shape"),
+            },
+            SparseCase {
+                description: "shape element count overflows",
+                sg: SparseGradient {
+                    indices: vec![],
+                    values: vec![],
+                    original_size: 4,
+                    shape: vec![usize::MAX, 2],
                 },
                 expect: Err("shape"),
             },
