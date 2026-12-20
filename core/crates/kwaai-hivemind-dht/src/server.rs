@@ -318,6 +318,7 @@ impl DHTStorage {
         debug!("STORE: {} keys", request.keys.len());
 
         let mut store_ok = Vec::with_capacity(request.keys.len());
+        let require_validation = crate::validator::validation_required();
 
         for (i, key) in request.keys.iter().enumerate() {
             // Bound the per-request work: each element can cost an eviction
@@ -363,10 +364,13 @@ impl DHTStorage {
             // never from the client). Catalog subkeys pass — see
             // `validator` module docs for what is deliberately not covered.
             // The kill-switch is a mixed-fleet rollout hatch.
-            if crate::validator::validation_required() {
+            if require_validation {
                 if let Err(reason) = crate::validator::validate_element(
+                    key,
                     tag,
                     value,
+                    expiration,
+                    in_cache,
                     request.signatures.get(i).map(|s| s.as_slice()),
                 ) {
                     warn!(index = i, %reason, "STORE: record rejected by validator");
@@ -385,6 +389,20 @@ impl DHTStorage {
                 // Whole-dictionary store: merge every entry independently.
                 match parse_dictionary(value) {
                     Some(dict) => {
+                        // The outer sentinel carries no identity and the wire
+                        // format has no signatures for individual dictionary
+                        // entries. Never merge a peer-named entry through it:
+                        // that would bypass the per-subkey validator above.
+                        if require_validation
+                            && dict
+                                .entries
+                                .keys()
+                                .any(|subkey| crate::validator::peer_subkey(subkey))
+                        {
+                            warn!(index = i, "STORE: unsigned peer entry in whole dictionary");
+                            store_ok.push(false);
+                            continue;
+                        }
                         // `all()` over an empty iterable is True in Python
                         // (protocol.py:251-255).
                         let mut all_ok = true;
@@ -407,7 +425,21 @@ impl DHTStorage {
                     }
                 }
             } else if tag == IS_REGULAR_VALUE {
-                store.store(key.clone(), value.clone(), expiration)
+                // A plain value could otherwise replace an existing
+                // dictionary of authenticated peer records simply by naming
+                // a later expiration. Preserve the dictionary's peer entries.
+                if require_validation
+                    && store.get(key).is_some_and(|(stored, _)| match stored {
+                        Stored::Dictionary { entries, .. } => entries
+                            .keys()
+                            .any(|subkey| crate::validator::peer_subkey(subkey)),
+                        Stored::Regular { .. } => false,
+                    })
+                {
+                    false
+                } else {
+                    store.store(key.clone(), value.clone(), expiration)
+                }
             } else {
                 store.store_subkey(key.clone(), tag.to_vec(), value.clone(), expiration)
             };
@@ -1340,15 +1372,23 @@ mod tests {
         let keypair = libp2p::identity::Keypair::generate_ed25519();
         let peer = keypair.public().to_peer_id();
         let value = b"server-info".to_vec();
-        let signature = keypair.clone().try_into_ed25519().unwrap().sign(&value);
         let subkey = rmp_serde::to_vec(&peer.to_base58()).unwrap();
+        let expiration = future();
+        let payload = crate::validator::signed_record_payload(
+            b"some-key",
+            &subkey,
+            &value,
+            expiration,
+            false,
+        );
+        let signature = keypair.clone().try_into_ed25519().unwrap().sign(&payload);
 
         let request = StoreRequest {
             auth: Some(RequestAuthInfo::new()),
             keys: vec![b"some-key".to_vec()],
             subkeys: vec![subkey.clone()],
             values: vec![value],
-            expiration_time: vec![future()],
+            expiration_time: vec![expiration],
             in_cache: vec![false],
             peer: None,
             signatures: vec![signature],
@@ -1375,6 +1415,53 @@ mod tests {
             response.store_ok.first().copied().unwrap_or(false),
             "a signed record under its own peer subkey must store"
         );
+    }
+
+    #[test]
+    fn sentinel_stores_cannot_overwrite_a_signed_peer_record() {
+        let (subkey, signed, key, _) = signed_store_fixture();
+        let storage = dht_storage();
+        let later = signed.expiration_time[0] + 100.0;
+        assert_eq!(storage.handle_store(signed).store_ok, vec![true]);
+
+        let mut entries = BTreeMap::new();
+        entries.insert(subkey.clone(), (b"forged".to_vec(), later));
+        entries.insert(b"catalog".to_vec(), (b"also forged".to_vec(), later));
+        let forged_dictionary = store_req(
+            vec![key.clone()],
+            vec![IS_DICTIONARY.to_vec()],
+            vec![serialize_dictionary(&entries, None, later)],
+            vec![later],
+            vec![false],
+        );
+        assert_eq!(
+            storage.handle_store(forged_dictionary).store_ok,
+            vec![false]
+        );
+
+        let forged_regular = store_req(
+            vec![key.clone()],
+            vec![IS_REGULAR_VALUE.to_vec()],
+            vec![b"forged regular".to_vec()],
+            vec![later],
+            vec![false],
+        );
+        assert_eq!(storage.handle_store(forged_regular).store_ok, vec![false]);
+
+        let found = storage.handle_find(find_req(vec![key]));
+        let dict = crate::storage::parse_dictionary(&found.results[0].value).unwrap();
+        assert_eq!(dict.entries.len(), 1);
+        assert_eq!(dict.entries.get(&subkey).unwrap().0, b"server-info");
+    }
+
+    #[test]
+    fn replay_cannot_extend_a_signed_peer_record() {
+        let (_, signed, _, _) = signed_store_fixture();
+        let storage = dht_storage();
+        assert_eq!(storage.handle_store(signed.clone()).store_ok, vec![true]);
+        let mut replay = signed;
+        replay.expiration_time[0] += 3600.0;
+        assert_eq!(storage.handle_store(replay).store_ok, vec![false]);
     }
 
     /// The F-009 spoof: a record under a peer subkey with no signature —

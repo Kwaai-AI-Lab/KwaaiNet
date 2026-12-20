@@ -14,7 +14,8 @@
 //! Ed25519 PeerId is an identity multihash of the protobuf-encoded public
 //! key, so the verifying key is recoverable from the subkey alone and cannot
 //! be swapped by the writer. A record whose subkey names a peer must carry
-//! that peer's signature over its value bytes.
+//! that peer's signature over the complete store element: key, subkey,
+//! value, expiration, and storage tier.
 //!
 //! # What is deliberately not covered
 //!
@@ -23,7 +24,9 @@
 //! published wire format that must not change (`announce.rs` module docs) —
 //! those elements pass through unvalidated, as before. The address list has
 //! its own signed envelope (`DHTServerInfo::signed_addrs`), whose docs this
-//! module is the answer to.
+//! module is the answer to. A whole-dictionary STORE has no per-entry
+//! signatures, so one containing peer subkeys is rejected. A plain value
+//! cannot replace an existing dictionary containing peer subkeys.
 //!
 //! # Rollout
 //!
@@ -56,14 +59,17 @@ pub fn validation_required() -> bool {
 ///
 /// * A subkey that msgpack-decodes to a base58 [`PeerId`] names the
 ///   announcing node: `signature` must be that node's Ed25519 signature over
-///   `value`.
+///   the complete element.
 /// * Any other subkey names no identity to bind to and passes unvalidated
 ///   (see the module docs — the catalog keys' value formats are a published
 ///   wire format).
 ///
 pub fn validate_element(
+    key: &[u8],
     subkey: &[u8],
     value: &[u8],
+    expiration: f64,
+    in_cache: bool,
     signature: Option<&[u8]>,
 ) -> Result<(), String> {
     // Only a msgpack *string* can name a peer; announce subkeys are
@@ -89,8 +95,43 @@ pub fn validate_element(
         .map_err(|_| "record rejected: signature is malformed".to_string())?;
     use ed25519_dalek::Verifier as _;
     verifying_key
-        .verify(value, &signature)
+        .verify(
+            &signed_record_payload(key, subkey, value, expiration, in_cache),
+            &signature,
+        )
         .map_err(|_| "record rejected: signature does not verify".to_string())
+}
+
+/// Domain-separated, unambiguous bytes signed for one peer-keyed STORE
+/// element. All fields that determine where and how long the value is stored
+/// are covered; otherwise a peer could replay a genuine value under another
+/// key or with a far-future expiration.
+pub fn signed_record_payload(
+    key: &[u8],
+    subkey: &[u8],
+    value: &[u8],
+    expiration: f64,
+    in_cache: bool,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(key.len() + subkey.len() + value.len() + 42);
+    payload.extend_from_slice(b"kwaainet-dht-store-v1\0");
+    for bytes in [key, subkey, value] {
+        payload.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        payload.extend_from_slice(bytes);
+    }
+    payload.extend_from_slice(&expiration.to_bits().to_be_bytes());
+    payload.push(u8::from(in_cache));
+    payload
+}
+
+/// Whether this raw msgpack subkey names a PeerId. Whole-dictionary STOREs
+/// have no per-entry signature field, so a dictionary containing one of these
+/// subkeys must be refused rather than merged around the validator.
+pub fn peer_subkey(subkey: &[u8]) -> bool {
+    rmp_serde::from_slice::<String>(subkey)
+        .ok()
+        .and_then(|s| s.parse::<libp2p::PeerId>().ok())
+        .is_some()
 }
 
 /// Extract the raw 32-byte Ed25519 public key from a libp2p PeerId.
@@ -194,8 +235,17 @@ mod tests {
         rmp_serde::to_vec(&s).unwrap()
     }
 
-    fn sign_with(keypair: &libp2p::identity::Keypair, value: &[u8]) -> Vec<u8> {
-        keypair.clone().try_into_ed25519().unwrap().sign(value)
+    const TEST_KEY: &[u8] = b"test-key";
+    const TEST_EXP: f64 = 4_102_444_800.0;
+
+    fn sign_with(keypair: &libp2p::identity::Keypair, subkey: &[u8], value: &[u8]) -> Vec<u8> {
+        keypair
+            .clone()
+            .try_into_ed25519()
+            .unwrap()
+            .sign(&signed_record_payload(
+                TEST_KEY, subkey, value, TEST_EXP, false,
+            ))
     }
 
     fn valid_cases() -> Vec<ValidCase> {
@@ -219,14 +269,14 @@ mod tests {
                 description: "peer subkey, signed by that peer",
                 subkey: peer_subkey(&node_peer),
                 value: value.clone(),
-                signature: Some(sign_with(&node, &value)),
+                signature: Some(sign_with(&node, &peer_subkey(&node_peer), &value)),
                 expect: Ok(()),
             },
             ValidCase {
                 description: "a second node, its own subkey",
                 subkey: peer_subkey(&other_peer),
                 value: other_value.clone(),
-                signature: Some(sign_with(&other, &other_value)),
+                signature: Some(sign_with(&other, &peer_subkey(&other_peer), &other_value)),
                 expect: Ok(()),
             },
             // Positive: non-peer subkeys pass (the catalog).
@@ -251,6 +301,7 @@ mod tests {
                 value: value.clone(),
                 signature: Some(sign_with(
                     &libp2p::identity::Keypair::generate_ed25519(),
+                    &peer_subkey(&node_peer),
                     &value,
                 )),
                 expect: Err("verify"),
@@ -259,7 +310,11 @@ mod tests {
                 description: "peer subkey, signature over different bytes",
                 subkey: peer_subkey(&node_peer),
                 value: value.clone(),
-                signature: Some(sign_with(&node, b"something else")),
+                signature: Some(sign_with(
+                    &node,
+                    &peer_subkey(&node_peer),
+                    b"something else",
+                )),
                 expect: Err("verify"),
             },
             // Boundary: empty means unsigned.
@@ -275,7 +330,7 @@ mod tests {
                 description: "peer subkey whose key cannot be recovered",
                 subkey: peer_subkey(&hashed_peer),
                 value: value.clone(),
-                signature: Some(sign_with(&node, &value)),
+                signature: Some(sign_with(&node, &peer_subkey(&hashed_peer), &value)),
                 expect: Err("recover"),
             },
             ValidCase {
@@ -298,7 +353,14 @@ mod tests {
     #[test]
     fn validate_element_table() {
         for case in valid_cases() {
-            let got = validate_element(&case.subkey, &case.value, case.signature.as_deref());
+            let got = validate_element(
+                TEST_KEY,
+                &case.subkey,
+                &case.value,
+                TEST_EXP,
+                false,
+                case.signature.as_deref(),
+            );
             let label = case.description;
             match case.expect {
                 Ok(()) => {
@@ -313,5 +375,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn signature_covers_placement_expiration_and_tier() {
+        let node = libp2p::identity::Keypair::generate_ed25519();
+        let subkey = peer_subkey(&node.public().to_peer_id());
+        let value = b"server-info";
+        let signature = sign_with(&node, &subkey, value);
+
+        for (key, tag, exp, in_cache) in [
+            (&b"other-key"[..], &subkey[..], TEST_EXP, false),
+            (TEST_KEY, &subkey[..], TEST_EXP + 1.0, false),
+            (TEST_KEY, &subkey[..], TEST_EXP, true),
+        ] {
+            assert!(
+                validate_element(key, tag, value, exp, in_cache, Some(&signature)).is_err(),
+                "mutated store metadata accepted"
+            );
+        }
+        assert!(
+            validate_element(TEST_KEY, &subkey, value, TEST_EXP, false, Some(&signature),).is_ok()
+        );
     }
 }

@@ -19,7 +19,7 @@
 //! | `_kwaai.inference.nodes` | msgpack(peer b58) | `Ext(64)` ServerInfo |
 //! | `_kwaai.vpk.nodes` (VPK nodes only) | msgpack(peer b58) | msgpack VPK map |
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use kwaai_hivemind_dht::protocol::{NodeInfo, RequestAuthInfo, StoreRequest, StoreResponse};
 use kwaai_hivemind_dht::value::get_dht_time;
 use kwaai_p2p::{NetworkHandle, PeerId};
@@ -880,9 +880,9 @@ fn tombstone_blocks(
 }
 
 /// Sign every element of every record with the node's identity key (finding
-/// F-009): `signatures[i]` is the Ed25519 signature over `values[i]`, which
-/// the receiving node's validator checks against the key recoverable from
-/// `subkeys[i]`.
+/// F-009): `signatures[i]` covers the complete store element, including its
+/// key, subkey, value, expiration, and tier. The validator checks the signature
+/// against the key recoverable from `subkeys[i]`.
 ///
 /// Every element is signed, catalog subkeys included — uniform on the wire,
 /// and a future policy can tighten the catalog without a format change.
@@ -895,7 +895,30 @@ pub fn sign_records(
         .try_into_ed25519()
         .map_err(|_| anyhow::anyhow!("node identity key is not Ed25519"))?;
     for record in records {
-        record.signatures = record.values.iter().map(|v| signer.sign(v)).collect();
+        let mut signatures = Vec::with_capacity(record.values.len());
+        for (i, value) in record.values.iter().enumerate() {
+            let key = record
+                .keys
+                .get(i)
+                .context("record missing key for signature")?;
+            let subkey = record
+                .subkeys
+                .get(i)
+                .context("record missing subkey for signature")?;
+            let expiration = *record
+                .expiration_time
+                .get(i)
+                .context("record missing expiration for signature")?;
+            let in_cache = *record
+                .in_cache
+                .get(i)
+                .context("record missing tier for signature")?;
+            let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+                key, subkey, value, expiration, in_cache,
+            );
+            signatures.push(signer.sign(&payload));
+        }
+        record.signatures = signatures;
     }
     Ok(())
 }
@@ -1881,6 +1904,7 @@ mod tests {
         for exp in &mut withdrawn[0].expiration_time {
             *exp += 1.0;
         }
+        sign_records(&mut withdrawn, &keypair).unwrap();
         assert!(
             storage.handle_store(withdrawn[0].clone()).store_ok[0],
             "the tombstone must be accepted over the live record"
@@ -2327,8 +2351,11 @@ mod tests {
                 // as-is (peer subkeys by signature; the catalog subkey by
                 // exemption).
                 kwaai_hivemind_dht::validator::validate_element(
+                    &record.keys[i],
                     subkey,
                     &record.values[i],
+                    record.expiration_time[i],
+                    record.in_cache[i],
                     Some(signature),
                 )
                 .unwrap_or_else(|e| panic!("element {i} must validate: {e}"));
