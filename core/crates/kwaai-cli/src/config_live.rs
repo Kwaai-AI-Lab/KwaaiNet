@@ -373,3 +373,195 @@ classify_keys! {
         announce_online_without_shard, contribute,
     ],
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store over a config file in a fresh tempdir, started the way
+    /// `run-node` starts one: the file's config with `overrides` applied.
+    fn store_over(
+        file: &KwaaiNetConfig,
+        overrides: StartOverrides,
+    ) -> (tempfile::TempDir, PathBuf, ConfigStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        file.save_to(&path).expect("write config");
+        let mut running = file.clone();
+        overrides.apply_to(&mut running);
+        let store = ConfigStore::with_path(running, overrides, path.clone());
+        (dir, path, store)
+    }
+
+    #[test]
+    fn a_valid_reload_applies_to_new_snapshots_only() {
+        let (_dir, path, store) = store_over(&KwaaiNetConfig::default(), StartOverrides::default());
+        let in_flight = store.snapshot();
+
+        let edited = KwaaiNetConfig {
+            model: "org/Reloaded-Model".to_string(),
+            shard: crate::config::ShardConfig {
+                max_tokens: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        edited.save_to(&path).unwrap();
+
+        let report = store.reload().expect("valid file reloads");
+        let next = store.snapshot();
+        assert_eq!(next.model, "org/Reloaded-Model");
+        assert_eq!(next.shard.max_tokens(), 7);
+        assert!(report.applied.contains(&"model"), "{report:?}");
+        assert!(report.applied.contains(&"shard"), "{report:?}");
+        assert!(report.pending_restart.is_empty(), "{report:?}");
+
+        // A run that took its snapshot before the reload keeps it.
+        assert_eq!(in_flight.model, KwaaiNetConfig::default().model);
+        assert_eq!(
+            in_flight.shard.max_tokens(),
+            crate::config::DEFAULT_MAX_TOKENS
+        );
+    }
+
+    #[test]
+    fn restart_required_keys_are_held_and_reported() {
+        let (_dir, path, store) = store_over(&KwaaiNetConfig::default(), StartOverrides::default());
+        let running = store.snapshot();
+
+        let edited = KwaaiNetConfig {
+            port: running.port.wrapping_add(1),
+            initial_peers: vec!["/dns4/example.invalid/tcp/1/p2p/QmPeer".to_string()],
+            model: "org/Also-Changed".to_string(),
+            ..Default::default()
+        };
+        edited.save_to(&path).unwrap();
+
+        let report = store.reload().unwrap();
+        let next = store.snapshot();
+        assert_eq!(next.port, running.port, "port must wait for a restart");
+        assert_eq!(next.initial_peers, running.initial_peers);
+        assert!(report.pending_restart.contains(&"port"), "{report:?}");
+        assert!(
+            report.pending_restart.contains(&"initial_peers"),
+            "{report:?}"
+        );
+        // The reload-applied key in the same file still lands.
+        assert_eq!(next.model, "org/Also-Changed");
+    }
+
+    #[test]
+    fn start_flags_outrank_the_file_on_reload() {
+        let overrides = StartOverrides {
+            model: Some("org/Flag-Model".to_string()),
+            ..Default::default()
+        };
+        let (_dir, path, store) = store_over(&KwaaiNetConfig::default(), overrides);
+        let edited = KwaaiNetConfig {
+            model: "org/File-Model".to_string(),
+            ..Default::default()
+        };
+        edited.save_to(&path).unwrap();
+
+        store.reload().unwrap();
+        assert_eq!(store.snapshot().model, "org/Flag-Model");
+    }
+
+    #[test]
+    fn a_bad_file_is_rejected_and_the_snapshot_stays() {
+        let start = KwaaiNetConfig {
+            model: "org/Running-Model".to_string(),
+            ..Default::default()
+        };
+        let (_dir, path, store) = store_over(&start, StartOverrides::default());
+        let before = store.snapshot();
+
+        let bad = [
+            ("unparsable", "model: [half-writ"),
+            ("wrong type", "max_connections: lots\n"),
+            ("empty model", "model: ''\n"),
+            (
+                "bad KB name",
+                "rag_kbs:\n  '../escape':\n    embed_model: m\n",
+            ),
+            (
+                "bad tenant",
+                "rag_kbs:\n  kb:\n    embed_model: m\n    tenant_id: not-a-uuid\n",
+            ),
+        ];
+        for (what, text) in bad {
+            std::fs::write(&path, text).unwrap();
+            assert!(store.reload().is_err(), "{what} file must be rejected");
+            assert!(
+                Arc::ptr_eq(&before, &store.snapshot()),
+                "{what} file changed the snapshot"
+            );
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(store.reload().is_err(), "a missing file must be rejected");
+        assert!(Arc::ptr_eq(&before, &store.snapshot()));
+        assert!(!path.exists(), "reload must not create the file");
+        assert_eq!(store.snapshot().model, "org/Running-Model");
+    }
+
+    #[cfg(feature = "storage")]
+    #[test]
+    fn rag_reads_the_snapshot_after_the_file_is_corrupted() {
+        let tenant = uuid::Uuid::new_v4();
+        let mut start = KwaaiNetConfig::default();
+        start.set_rag_kb(
+            "kb1",
+            crate::config::RagConfig {
+                tenant_id: Some(tenant.to_string()),
+                storage_url: Some("local".to_string()),
+                ..Default::default()
+            },
+        );
+        let (_dir, path, store) = store_over(&start, StartOverrides::default());
+
+        std::fs::write(&path, "rag_kbs: [half-writ").unwrap();
+        assert!(store.reload().is_err());
+
+        let (rag, tid) = crate::rag_cmd::rag_config_from(&store.snapshot(), "kb1")
+            .expect("the KB is still in the snapshot");
+        assert_eq!(tid, tenant);
+        assert_eq!(rag.storage_url.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn a_persisted_update_never_overwrites_an_unreadable_file() {
+        let (_dir, path, store) = store_over(&KwaaiNetConfig::default(), StartOverrides::default());
+        let before = store.snapshot();
+        std::fs::write(&path, "model: [half-writ").unwrap();
+
+        assert!(store
+            .update_persisted(|c| c.announce_online_without_shard = true)
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "model: [half-writ");
+        assert!(Arc::ptr_eq(&before, &store.snapshot()));
+    }
+
+    #[test]
+    fn a_persisted_update_reaches_file_and_snapshot_but_not_the_flags() {
+        let overrides = StartOverrides {
+            port: Some(4242),
+            ..Default::default()
+        };
+        let (_dir, path, store) = store_over(&KwaaiNetConfig::default(), overrides);
+
+        store
+            .update_persisted(|c| c.announce_online_without_shard = true)
+            .unwrap();
+
+        let (on_disk, _) = KwaaiNetConfig::read_from(&path).unwrap();
+        assert!(on_disk.announce_online_without_shard);
+        assert_ne!(
+            on_disk.port, 4242,
+            "a CLI flag must never reach config.yaml"
+        );
+        let snap = store.snapshot();
+        assert!(snap.announce_online_without_shard);
+        assert_eq!(snap.port, 4242);
+    }
+}

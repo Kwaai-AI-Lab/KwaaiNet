@@ -5090,6 +5090,98 @@ mod tests {
         });
     }
 
+    /// A ShardRun on a live node uses the config snapshot, not the file: a
+    /// config.yaml corrupted after start-up must not fail the run, and the
+    /// run resolves the snapshot's model. Without peers the run still fails
+    /// later (no p2p daemon here); what matters is that it got past config and
+    /// says which model it resolved.
+    #[tokio::test]
+    async fn shard_run_after_a_corrupt_config_uses_the_snapshot() {
+        use futures::StreamExt as _;
+        use kwaai_rpc::v1::InferencePhase;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("create tempdir for fake HOME");
+        let _env = EnvGuard::set(tmp.path());
+
+        let cfg = KwaaiNetConfig {
+            model: "org/Snapshot-Model".to_string(),
+            ..Default::default()
+        };
+        cfg.save().expect("save config");
+        let port = ephemeral_port();
+        let handle = spawn_on_tcp_port(cfg, port);
+        let up = wait_for(Duration::from_secs(2), || tcp_accepting(port)).await;
+        assert!(up, "gRPC TCP listener never came up on 127.0.0.1:{port}");
+
+        // Half-written, as a crashed or concurrent writer leaves it.
+        std::fs::write(crate::config::config_file(), "model: [half-writ").unwrap();
+
+        let mut client = authed_client(port).await;
+        let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(4);
+        tx.send(ClientFrame {
+            id: 1,
+            body: Some(client_frame::Body::ShardRun(ShardRunRequest {
+                role: "user".to_string(),
+                content: "hello".to_string(),
+                model: None,
+                conversation_id: None,
+                events: true,
+                messages: vec![],
+                continue_final: false,
+            })),
+        })
+        .await
+        .expect("send shard_run frame");
+        let mut inbound = client
+            .session(ReceiverStream::new(rx))
+            .await
+            .expect("open Session")
+            .into_inner();
+
+        let mut resolved = None;
+        let mut error = None;
+        let collect = async {
+            while let Some(Ok(frame)) = inbound.next().await {
+                match frame.body {
+                    Some(server_frame::Body::InferenceEvent(e))
+                        if e.phase == InferencePhase::Resolved as i32 =>
+                    {
+                        resolved = Some(e.message)
+                    }
+                    Some(server_frame::Body::Error(e)) => {
+                        error = Some(e.message);
+                        break;
+                    }
+                    Some(server_frame::Body::Done(_)) => break,
+                    _ => {}
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(45), collect).await;
+
+        if let Some(e) = &error {
+            assert!(
+                !e.contains("parsing") && !e.contains("config.yaml"),
+                "the run read the corrupt file: {e}"
+            );
+        }
+        let resolved = resolved.expect("the run never resolved its model");
+        assert!(
+            resolved.starts_with("org/Snapshot-Model"),
+            "the run did not use the snapshot's model: {resolved:?}"
+        );
+
+        drop(inbound);
+        drop(tx);
+        drop(client);
+        drop(handle);
+        wait_for_close(port).await.unwrap_or_else(|last| {
+            panic!("TCP listener still {last:?} {LISTENER_CLOSE_BUDGET:?} after handle drop")
+        });
+    }
+
     /// The mirror of the above: with `events` unset the daemon must stay
     /// silent, since that is what keeps the flag worth having.
     #[tokio::test]
@@ -5477,6 +5569,51 @@ mod tests {
             assert!(
                 msg.contains("not initialised") && msg.contains("rag init"),
                 "message should tell the operator how to fix it, got {msg:?}"
+            );
+
+            drop(handle);
+        }
+
+        /// RAG ops on a live node read the KB registry from the config
+        /// snapshot: a config.yaml corrupted after start-up must not fail
+        /// them. Status still lists the KB; query gets past the config read
+        /// and fails only later, in storage (this KB's tenant was never
+        /// created), not on the file.
+        #[tokio::test]
+        async fn rag_ops_after_a_corrupt_config_use_the_snapshot() {
+            let _serial = TEST_LOCK.lock().await;
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let _env = EnvGuard::set(tmp.path());
+            save_local_kb(tmp.path(), None);
+            let (handle, port) = spawn_test_server().await;
+
+            std::fs::write(crate::config::config_file(), "rag_kbs: [half-writ").unwrap();
+
+            let bodies = round_trip(port, client_frame::Body::RagStatus(RagStatusRequest {})).await;
+            match bodies.first() {
+                Some(server_frame::Body::RagStatus(u)) => {
+                    let names: Vec<_> = u.kbs.iter().map(|k| k.name.as_str()).collect();
+                    assert_eq!(names, ["default"], "status lost the KB: {bodies:?}");
+                }
+                other => panic!("expected a RagStatus frame first, got {other:?}"),
+            }
+
+            let bodies = round_trip(
+                port,
+                client_frame::Body::RagQuery(RagQueryRequest {
+                    kb: "default".into(),
+                    text: "what is kwaainet".into(),
+                    top_k: 1,
+                    min_score: 0.0,
+                }),
+            )
+            .await;
+            let last = format!("{:?}", bodies.last());
+            assert!(
+                !last.contains("parsing")
+                    && !last.contains("config.yaml")
+                    && !last.contains("not initialised"),
+                "the query read the corrupt file: {last}"
             );
 
             drop(handle);
