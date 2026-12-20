@@ -158,6 +158,7 @@ fn storage_store_and_find() {
         expiration_time: vec![exp],
         in_cache: vec![false],
         peer: Some(node.clone()),
+        signatures: Vec::new(),
     };
     let store_res = storage.handle_store(store_req);
     assert_eq!(store_res.store_ok.len(), 1);
@@ -193,6 +194,7 @@ fn storage_rejects_expired_store() {
         expiration_time: vec![0.0], // epoch 0 — already expired
         in_cache: vec![false],
         peer: Some(node),
+        signatures: Vec::new(),
     };
     let res = storage.handle_store(store_req);
     assert!(!res.store_ok[0], "expired value must be rejected");
@@ -235,6 +237,7 @@ fn storage_cleanup_removes_expired() {
         expiration_time: vec![exp_future],
         in_cache: vec![false],
         peer: Some(node),
+        signatures: Vec::new(),
     };
     storage.handle_store(store_req);
     let (total_before, valid_before) = storage.stats();
@@ -282,6 +285,7 @@ fn storage_multi_key_batch() {
         expiration_time: vec![exp; n],
         in_cache: vec![false; n],
         peer: Some(node.clone()),
+        signatures: Vec::new(),
     };
     let store_res = storage.handle_store(store_req);
     assert!(store_res.store_ok.iter().all(|&ok| ok));
@@ -386,6 +390,7 @@ fn codec_store_roundtrip() {
         expiration_time: vec![exp],
         in_cache: vec![false],
         peer: Some(node),
+        signatures: Vec::new(),
     };
     let req = DHTRequest::Store(store_req);
     let bytes = req.encode().unwrap();
