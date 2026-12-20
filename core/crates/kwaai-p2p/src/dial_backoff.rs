@@ -27,8 +27,6 @@ use libp2p::Multiaddr;
 pub const SEEN_BASE: Duration = Duration::from_secs(30);
 /// First backoff for something we have never connected to: no evidence it exists.
 pub const UNSEEN_BASE: Duration = Duration::from_secs(2 * 60);
-/// Floor once a relay says the peer holds no reservation there.
-pub const GONE_FLOOR: Duration = Duration::from_secs(10 * 60);
 /// Ceiling on any backoff.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// Keys tracked at once, per map; a memory bound, oldest out.
@@ -323,15 +321,16 @@ fn evict_oldest<K: Hash + Eq + Clone>(map: &mut HashMap<K, Instant>) {
     }
 }
 
-/// The backoff after `failures` consecutive failures.
+/// The backoff after `failures` consecutive failures. A relay's "no reservation"
+/// sends a never-seen peer straight to the cap; a seen peer is likely restarting.
 pub fn backoff_for(failures: u32, seen: bool, gone: bool) -> Duration {
     let base = if seen { SEEN_BASE } else { UNSEEN_BASE };
     let doublings = failures.saturating_sub(1).min(16);
     let delay = base.saturating_mul(1 << doublings).min(MAX_BACKOFF);
-    match (gone, seen) {
-        (false, _) => delay,
-        (true, true) => delay.max(GONE_FLOOR),
-        (true, false) => MAX_BACKOFF,
+    if gone && !seen {
+        MAX_BACKOFF
+    } else {
+        delay
     }
 }
 
@@ -389,8 +388,9 @@ mod tests {
     }
 
     #[test]
-    fn gone_jumps_to_the_floor_or_straight_to_the_cap_when_never_seen() {
-        assert_eq!(backoff_for(1, true, true), GONE_FLOOR);
+    fn gone_doubles_like_any_failure_for_a_seen_peer_and_caps_a_never_seen_one() {
+        assert_eq!(backoff_for(1, true, true), SEEN_BASE);
+        assert_eq!(backoff_for(3, true, true), SEEN_BASE * 4);
         assert_eq!(backoff_for(1, false, true), MAX_BACKOFF);
     }
 
