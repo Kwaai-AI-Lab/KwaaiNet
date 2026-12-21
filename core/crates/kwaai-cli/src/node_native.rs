@@ -61,7 +61,7 @@ use crate::announce::{
 };
 use crate::config::KwaaiNetConfig;
 use crate::daemon::ShardManager;
-use crate::node::SigHup;
+use crate::node::{Shutdown, SigHup};
 
 /// Per-request budget on outbound unary calls.
 ///
@@ -424,6 +424,25 @@ impl NativeNode {
     }
 }
 
+/// `fut`'s output, or `None` when a SIGTERM or Ctrl-C comes first.
+async fn unless_stopped<F: std::future::Future>(
+    shutdown: &mut Shutdown,
+    fut: F,
+) -> Option<F::Output> {
+    tokio::select! {
+        out = fut => Some(out),
+        _ = shutdown.recv() => None,
+    }
+}
+
+/// A stop request interrupted startup: take the swarm down and return as the
+/// event loop's shutdown would, minus the unannounce.
+async fn stopped_during_startup(node: NativeNode) -> Result<Option<String>> {
+    info!("Shutdown signal received during startup");
+    node.shutdown().await;
+    Ok(None)
+}
+
 /// Run the node on the native stack: start everything, announce, then serve
 /// until a shutdown signal.
 ///
@@ -451,10 +470,21 @@ pub async fn run_native_node(
     public_name: &str,
     trust_attestations: Vec<String>,
     sighup: &mut SigHup,
+    shutdown: &mut Shutdown,
     grpc: &crate::grpc_server::GrpcServerHandle,
 ) -> Result<Option<String>> {
+    // Every slow startup step races `shutdown`, so a SIGTERM or Ctrl-C during
+    // startup stops the node at once rather than after the initial announce.
+    // There is no unannounce: it would dial the same peers the announce was
+    // still waiting on. A record the announce already delivered to some peers
+    // stays there until its 360 s TTL runs out.
     info!("[1/4] Starting the native p2p stack...");
-    let mut node = NativeNode::start(config, bootstrap_peers).await?;
+    let Some(started) = unless_stopped(shutdown, NativeNode::start(config, bootstrap_peers)).await
+    else {
+        info!("Shutdown signal received during startup");
+        return Ok(None);
+    };
+    let mut node = started?;
     let peer_id = node.peer_id;
 
     // Hand the swarm to the gRPC surface, which bound before the node existed
@@ -497,16 +527,24 @@ pub async fn run_native_node(
         if let Some(addr) = configured_announce_addr(config) {
             info!("  Announce addr: {addr} (declared)");
         }
-        let dl_bps = crate::node::measure_download_bps_for(&config.model).await;
+        let Some(dl_bps) = unless_stopped(
+            shutdown,
+            crate::node::measure_download_bps_for(&config.model),
+        )
+        .await
+        else {
+            return stopped_during_startup(node).await;
+        };
         let tps = crate::node::report_effective_tps(&config.model, dl_bps, using_relay);
         info!("  DHT prefix:  {}", prefix);
         info!("  Repository:  {}", repository);
         info!("  Using relay: {}", using_relay);
-        (
-            dl_bps,
-            tps,
-            crate::node::initial_vpk_info(config, public_name).await,
-        )
+        let Some(vpk_info) =
+            unless_stopped(shutdown, crate::node::initial_vpk_info(config, public_name)).await
+        else {
+            return stopped_during_startup(node).await;
+        };
+        (dl_bps, tps, vpk_info)
     };
 
     let ctx = AnnounceContext {
@@ -520,7 +558,15 @@ pub async fn run_native_node(
     // Derive whole-model readiness before the first announce, so a Mac that is
     // already serving comes up ONLINE instead of sitting at JOINING until the
     // first re-announce tick.
-    crate::ollama::refresh_whole_model_ready(config.ollama_port).await;
+    if unless_stopped(
+        shutdown,
+        crate::ollama::refresh_whole_model_ready(config.ollama_port),
+    )
+    .await
+    .is_none()
+    {
+        return stopped_during_startup(node).await;
+    }
     let (start_block, end_block) = announced_range(
         &config,
         ShardManager::shard_is_ready(),
@@ -540,8 +586,17 @@ pub async fn run_native_node(
     // ── Initial announcement ───────────────────────────────────────────────
     if config.announce_self {
         info!("[3/4] Announcing to DHT...");
-        if let Err(e) = node.announce(&ctx, &mut server_info, bootstrap_peers).await {
-            warn!("Initial announce failed: {e:#} — will retry at the 300 s tick");
+        match unless_stopped(
+            shutdown,
+            node.announce(&ctx, &mut server_info, bootstrap_peers),
+        )
+        .await
+        {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                warn!("Initial announce failed: {e:#} — will retry at the 300 s tick")
+            }
+            None => return stopped_during_startup(node).await,
         }
     }
 
@@ -748,7 +803,7 @@ pub async fn run_native_node(
                 write_peer_cache(&node.handle).await;
             }
 
-            _ = crate::node::shutdown_signal() => {
+            _ = shutdown.recv() => {
                 info!("Shutdown signal received");
                 break;
             }
