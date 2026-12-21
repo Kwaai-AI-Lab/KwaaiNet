@@ -34,7 +34,9 @@ pub use credential::{
     binding_vc, fiduciary_pledge_vc, peer_endorsement_vc, summit_attendee_vc, CredentialProof,
     CredentialSubject, KwaaiCredentialType, VerifiableCredential,
 };
-pub use did::{did_to_peer_id, p256_spki_to_did, peer_id_to_did, verification_method};
+pub use did::{
+    did_to_peer_id, p256_point_to_did, p256_spki_to_did, peer_id_to_did, verification_method,
+};
 pub use storage::CredentialStore;
 pub use trust_score::TrustScore;
 pub use verify::{sign_credential_bytes, verify, VerificationResult};

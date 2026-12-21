@@ -111,8 +111,37 @@ pub fn p256_spki_to_did(spki_bytes: &[u8]) -> Result<String, anyhow::Error> {
             uncompressed[0]
         ));
     }
-    let x = &uncompressed[1..33];
-    let y_lsb = uncompressed[64];
+    Ok(did_from_p256_tail(&uncompressed[1..]))
+}
+
+/// Derive a `did:key:` DID from a raw 65-byte uncompressed P-256 point
+/// (`0x04 || x || y`) (finding F-014).
+///
+/// This is the COSE-path twin of [`p256_spki_to_did`]: the summit server
+/// must derive a registrant's DID from the *verified* passkey COSE key
+/// rather than from client-asserted SPKI bytes, and the COSE form of a
+/// P-256 key is exactly this point. Both paths produce identical DIDs
+/// for the same key (pinned by tests).
+pub fn p256_point_to_did(point: &[u8]) -> Result<String, anyhow::Error> {
+    if point.len() != 65 {
+        return Err(anyhow::anyhow!(
+            "P-256 point must be 65 bytes (0x04 || x || y), got {}",
+            point.len()
+        ));
+    }
+    if point[0] != 0x04 {
+        return Err(anyhow::anyhow!(
+            "P-256 point must be uncompressed (0x04 prefix), got 0x{:02x}",
+            point[0]
+        ));
+    }
+    Ok(did_from_p256_tail(&point[1..]))
+}
+
+/// Shared tail of both derivation paths: compress the point and encode it.
+fn did_from_p256_tail(x_y: &[u8]) -> String {
+    let x = &x_y[..32];
+    let y_lsb = x_y[63]; // x (32) || y (32); the LSB of y is the last byte
 
     // Compress: 0x02 if y is even, 0x03 if y is odd
     let prefix = if y_lsb & 1 == 0 { 0x02u8 } else { 0x03u8 };
@@ -126,14 +155,119 @@ pub fn p256_spki_to_did(spki_bytes: &[u8]) -> Result<String, anyhow::Error> {
     multikey.extend_from_slice(&compressed);
 
     // Base58btc encode and prepend multibase 'z' prefix
-    Ok(format!(
-        "did:key:z{}",
-        bs58::encode(&multikey).into_string()
-    ))
+    format!("did:key:z{}", bs58::encode(&multikey).into_string())
 }
 
 #[cfg(test)]
 mod tests {
+
+    // ── F-014: point-based DID derivation ─────────────────────────────────
+
+    /// A P-256 point whose x is even/odd to cover both compression bits.
+    fn test_point(y_odd: bool) -> Vec<u8> {
+        let mut point = vec![0x04];
+        point.extend_from_slice(&[0x11u8; 32]); // x
+        let y = if y_odd { [0x37u8; 32] } else { [0x36u8; 32] };
+        point.extend_from_slice(&y);
+        point
+    }
+
+    /// One row of the point-derivation table.
+    struct PointCase {
+        description: &'static str,
+        point: Vec<u8>,
+        expect_ok: bool,
+    }
+
+    fn point_cases() -> Vec<PointCase> {
+        vec![
+            // Positive: both parities of y (the compression bit is derived
+            // from y's least-significant bit).
+            PointCase {
+                description: "uncompressed point, y even",
+                point: test_point(false),
+                expect_ok: true,
+            },
+            PointCase {
+                description: "uncompressed point, y odd",
+                point: test_point(true),
+                expect_ok: true,
+            },
+            // Negative: compressed or wrong-prefix forms.
+            PointCase {
+                description: "compressed form (0x02 prefix)",
+                point: {
+                    let mut p = test_point(false);
+                    p[0] = 0x02;
+                    p
+                },
+                expect_ok: false,
+            },
+            PointCase {
+                description: "odd-compressed form (0x03 prefix)",
+                point: {
+                    let mut p = test_point(true);
+                    p[0] = 0x03;
+                    p
+                },
+                expect_ok: false,
+            },
+            // Boundary: length.
+            PointCase {
+                description: "one byte short",
+                point: test_point(false)[..64].to_vec(),
+                expect_ok: false,
+            },
+            PointCase {
+                description: "one byte long",
+                point: {
+                    let mut p = test_point(false);
+                    p.push(0);
+                    p
+                },
+                expect_ok: false,
+            },
+            // Corner.
+            PointCase {
+                description: "empty",
+                point: vec![],
+                expect_ok: false,
+            },
+            PointCase {
+                description: "prefix only",
+                point: vec![0x04],
+                expect_ok: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn p256_point_did_table() {
+        for case in point_cases() {
+            let got = p256_point_to_did(&case.point);
+            assert_eq!(
+                got.is_ok(),
+                case.expect_ok,
+                "{}: {:?}",
+                case.description,
+                got.err()
+            );
+        }
+    }
+
+    /// The SPKI path and the point path must derive the SAME DID for the
+    /// same key — the summit server switches between them.
+    #[test]
+    fn point_and_spki_paths_agree() {
+        let point = test_point(false);
+        let mut spki = vec![0u8; 26]; // envelope; the SPKI path reads the tail
+        spki.extend_from_slice(&point);
+
+        let via_point = p256_point_to_did(&point).expect("point path");
+        let via_spki = p256_spki_to_did(&spki).expect("spki path");
+        assert_eq!(via_point, via_spki);
+    }
+
     use super::*;
 
     #[test]

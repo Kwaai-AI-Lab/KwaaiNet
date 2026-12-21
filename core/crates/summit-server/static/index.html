@@ -526,7 +526,6 @@ async function startRegistration() {
           },
           type: cred.type,
         },
-        public_key_spki_b64: b64url.encode(spkiBytes),
       })
     });
     if (!completeRes.ok) throw new Error(await completeRes.text());
