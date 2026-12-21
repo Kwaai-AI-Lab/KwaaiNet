@@ -244,3 +244,37 @@ pub async fn get_session(pool: &Pool, token: Uuid) -> Result<Option<(Uuid, Strin
         .await?;
     Ok(opt.map(|r| (r.get(0), r.get(1))))
 }
+
+// ---------------------------------------------------------------------------
+// Reaping (finding F-017)
+// ---------------------------------------------------------------------------
+
+/// Delete expired pending challenges and sessions. The `take_*` queries
+/// already refuse expired rows, but nothing ever deleted them — an
+/// abandoned begin (and every expired session) lived on in its table
+/// forever. Runs on a timer from `main`.
+///
+/// Returns rows removed:
+/// `(pending_registrations, pending_authentications, sessions)`.
+pub async fn reap_expired(pool: &Pool) -> Result<(u64, u64, u64)> {
+    let client = pool.get().await.context("reap_expired: pool")?;
+    let registrations = client
+        .execute(
+            "DELETE FROM pending_registrations WHERE expires_at <= NOW()",
+            &[],
+        )
+        .await
+        .context("reap_expired: pending_registrations")?;
+    let authentications = client
+        .execute(
+            "DELETE FROM pending_authentications WHERE expires_at <= NOW()",
+            &[],
+        )
+        .await
+        .context("reap_expired: pending_authentications")?;
+    let sessions = client
+        .execute("DELETE FROM sessions WHERE expires_at <= NOW()", &[])
+        .await
+        .context("reap_expired: sessions")?;
+    Ok((registrations, authentications, sessions))
+}

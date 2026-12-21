@@ -49,9 +49,36 @@ async fn main() -> Result<()> {
 
     let webauthn = Arc::new(state::build_webauthn(&cfg)?);
     let signing_key = state::build_signing_key(&cfg.signing_key_hex)?;
-    let shared = Arc::new(state::AppState::new(webauthn, pool, signing_key));
+    let shared = Arc::new(state::AppState::new(
+        webauthn,
+        pool.clone(),
+        signing_key,
+        std::time::Duration::from_secs(cfg.begin_window_secs),
+        cfg.begin_max,
+    ));
 
     tracing::info!("Issuer DID: {}", shared.issuer_did);
+
+    // Reap expired pending challenges and sessions on a timer (F-017):
+    // the take_* queries refuse expired rows but nothing deleted them.
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10 * 60));
+        loop {
+            interval.tick().await;
+            match db::reap_expired(&pool).await {
+                Ok((0, 0, 0)) => {}
+                Ok((registrations, authentications, sessions)) => {
+                    tracing::info!(
+                        registrations = registrations,
+                        authentications = authentications,
+                        sessions = sessions,
+                        "reaped expired pending rows and sessions"
+                    );
+                }
+                Err(e) => tracing::warn!("reaping expired rows failed: {e:#}"),
+            }
+        }
+    });
 
     let api = Router::new()
         .route("/register/begin", post(routes::register_begin))
@@ -76,7 +103,13 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
     tracing::info!("Listening on {}", cfg.bind_addr);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        // ConnectInfo feeds the begin-endpoint rate limiters (F-017) with
+        // the client IP.
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

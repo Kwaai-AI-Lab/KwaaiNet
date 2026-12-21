@@ -1,7 +1,7 @@
 //! Axum route handlers for WebAuthn registration, authentication, and VC operations.
 
 use axum::{
-    extract::{Query, State},
+    extract::{ConnectInfo, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -28,12 +28,103 @@ impl<E: Into<anyhow::Error>> From<E> for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        // The anyhow chain (DB errors, internal paths) is for the log; the
+        // client gets generic text (finding F-017).
         tracing::error!("{:#}", self.0);
-        (StatusCode::INTERNAL_SERVER_ERROR, self.0.to_string()).into_response()
+        (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
     }
 }
 
-type ApiResult<T> = Result<Json<T>, AppError>;
+/// Handler error: either an internal failure (logged in full, answered
+/// generically) or a deliberate, user-facing `ClientError`. `ClientError`
+/// conversions are explicit at each call site (`.map_err(ApiError::Client)`)
+/// so a user-visible message can never appear by accident.
+pub enum ApiError {
+    Internal(anyhow::Error),
+    Client(ClientError),
+}
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        Self::Internal(e.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            ApiError::Client(e) => e.into_response(),
+            ApiError::Internal(e) => AppError(e).into_response(),
+        }
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+// ---------------------------------------------------------------------------
+// Errors and auth extraction (finding F-017)
+// ---------------------------------------------------------------------------
+
+/// A deliberate, user-facing error: carries its own status and text to the
+/// client (never an anyhow chain).
+#[derive(Debug)]
+pub struct ClientError(pub StatusCode, pub String);
+
+impl IntoResponse for ClientError {
+    fn into_response(self) -> Response {
+        (self.0, self.1).into_response()
+    }
+}
+
+/// Extract the session token from an `Authorization: Bearer <uuid>` header
+/// (finding F-017 — the token used to travel as a query parameter, where
+/// URLs log and history it).
+///
+/// The scheme is matched case-insensitively per RFC 7235; anything else is
+/// refused with a 401 and a message that says what was expected.
+pub fn bearer_token(headers: &axum::http::HeaderMap) -> Result<Uuid, ClientError> {
+    let unauthorized = |what: &str| ClientError(StatusCode::UNAUTHORIZED, what.to_string());
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .ok_or_else(|| unauthorized("Missing Authorization: Bearer <session token> header"))?;
+    let value = value
+        .to_str()
+        .map_err(|_| unauthorized("Authorization header is not valid text"))?;
+    let mut parts = value.split_whitespace();
+    let scheme = parts
+        .next()
+        .ok_or_else(|| unauthorized("Authorization header must be `Bearer <session token>`"))?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(unauthorized(
+            "Authorization scheme must be `Bearer <session token>`",
+        ));
+    }
+    let token = parts
+        .next()
+        .ok_or_else(|| unauthorized("Authorization header must carry a Bearer session token"))?;
+    Uuid::parse_str(token).map_err(|_| unauthorized("Bearer session token is not a valid UUID"))
+}
+
+/// Rate-limit glue shared by the two begin endpoints: spend one slot from
+/// this IP's budget or refuse with 429 and the endpoint's own message. The
+/// lock is held only for the window arithmetic, never across an await.
+fn begin_check(
+    limiter: &std::sync::Mutex<crate::state::BeginRateLimiter>,
+    ip: std::net::IpAddr,
+    refused: &'static str,
+) -> Result<(), ClientError> {
+    let mut guard = limiter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.check(ip, std::time::Instant::now()) {
+        Ok(())
+    } else {
+        Err(ClientError(
+            StatusCode::TOO_MANY_REQUESTS,
+            refused.to_string(),
+        ))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Registration — begin
@@ -53,8 +144,16 @@ pub struct RegisterBeginResponse {
 
 pub async fn register_begin(
     State(state): State<SharedState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Json(req): Json<RegisterBeginRequest>,
 ) -> ApiResult<RegisterBeginResponse> {
+    begin_check(
+        &state.register_limiter,
+        addr.ip(),
+        "Too many registration attempts from this address; wait a minute and try again",
+    )
+    .map_err(ApiError::Client)?;
+
     let user_id = Uuid::new_v4();
     let display_name = if req.display_name.is_empty() {
         "Summit Attendee".to_string()
@@ -171,13 +270,19 @@ pub struct AuthBeginResponse {
 
 pub async fn auth_begin(
     State(state): State<SharedState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Json(req): Json<AuthBeginRequest>,
 ) -> ApiResult<AuthBeginResponse> {
+    begin_check(
+        &state.auth_limiter,
+        addr.ip(),
+        "Too many sign-in attempts from this address; wait a minute and try again",
+    )
+    .map_err(ApiError::Client)?;
+
     let rows = db::get_passkeys_for_did(&state.db, &req.did).await?;
     if rows.is_empty() {
-        return Err(AppError(anyhow::anyhow!(
-            "No passkeys found for this identity"
-        )));
+        return Err(anyhow::anyhow!("No passkeys found for this identity").into());
     }
 
     let passkeys: Vec<Passkey> = rows
@@ -231,9 +336,7 @@ pub async fn auth_complete(
 
     let rows = db::get_passkeys_for_did(&state.db, &req.did).await?;
     if rows.is_empty() {
-        return Err(AppError(anyhow::anyhow!(
-            "No passkeys found for this identity"
-        )));
+        return Err(anyhow::anyhow!("No passkeys found for this identity").into());
     }
 
     let (user_id, _) = rows[0];
@@ -268,11 +371,6 @@ pub async fn auth_complete(
 // Credentials — fetch for authenticated user
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-pub struct SessionQuery {
-    pub token: Uuid,
-}
-
 #[derive(Serialize)]
 pub struct CredentialsResponse {
     pub did: String,
@@ -280,11 +378,14 @@ pub struct CredentialsResponse {
     pub tier: String,
 }
 
+/// The session token arrives in the `Authorization: Bearer` header (finding
+/// F-017 — it used to be a query parameter, which URLs log and history).
 pub async fn get_credentials(
     State(state): State<SharedState>,
-    Query(q): Query<SessionQuery>,
+    headers: axum::http::HeaderMap,
 ) -> ApiResult<CredentialsResponse> {
-    let (_user_id, passkey_did) = db::get_session(&state.db, q.token)
+    let token = bearer_token(&headers).map_err(ApiError::Client)?;
+    let (_user_id, passkey_did) = db::get_session(&state.db, token)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Invalid or expired session"))?;
 
@@ -325,9 +426,7 @@ pub async fn bind_node(
         .ok_or_else(|| anyhow::anyhow!("Invalid or expired session"))?;
 
     if !req.node_did.starts_with("did:peer:") {
-        return Err(AppError(anyhow::anyhow!(
-            "node_did must be a did:peer: identifier"
-        )));
+        return Err(anyhow::anyhow!("node_did must be a did:peer: identifier").into());
     }
 
     let binding_vc = vc_issuer::issue_binding_vc(
@@ -365,4 +464,154 @@ fn compute_tier(vc_strings: &[String]) -> String {
         .filter_map(|s| serde_json::from_str(s).ok())
         .collect();
     TrustScore::from_credentials(&vcs).tier_label().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Tests — F-017: error bodies and bearer extraction
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod f017_tests {
+    use super::*;
+
+    /// `AppError`'s body must be generic — the anyhow chain (including DB
+    /// error text) is for the log, not the client.
+    #[tokio::test]
+    async fn app_error_bodies_do_not_leak_internal_chains() {
+        let err = AppError(
+            anyhow::anyhow!("db: password authentication failed")
+                .context("inserting the pending registration"),
+        );
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("password"),
+            "the body must not leak the chain: {text:?}"
+        );
+        assert!(
+            !text.contains("inserting"),
+            "the body must not leak the chain: {text:?}"
+        );
+    }
+
+    /// `ClientError` carries exactly its deliberate text and status.
+    #[tokio::test]
+    async fn client_errors_carry_their_text() {
+        let response = ClientError(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or expired session".into(),
+        )
+        .into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("Invalid or expired session"), "{text:?}");
+    }
+
+    /// The begin-endpoint glue: within budget it allows, over budget it
+    /// refuses with 429 and the endpoint's own message.
+    #[test]
+    fn begin_check_refuses_with_429_once_the_window_is_spent() {
+        let limiter = std::sync::Mutex::new(crate::state::BeginRateLimiter::new(
+            std::time::Duration::from_secs(60),
+            2,
+        ));
+        let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        let refused = "Too many attempts from this address";
+
+        // Positive: within budget.
+        for _ in 0..2 {
+            begin_check(&limiter, ip, refused).expect("within budget");
+        }
+        // Negative: over budget — 429 with exactly the deliberate message.
+        let err = begin_check(&limiter, ip, refused).expect_err("over budget");
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.1, refused);
+    }
+
+    /// One row of the bearer-token table.
+    struct BearerCase {
+        description: &'static str,
+        header: Option<(&'static str, String)>,
+        expect: Result<(), &'static str>,
+    }
+
+    fn bearer_cases() -> Vec<BearerCase> {
+        let valid = "5f0d3d1c-7b2c-4a3d-9e0f-1a2b3c4d5e6f";
+        vec![
+            // Positive.
+            BearerCase {
+                description: "a valid bearer token",
+                header: Some(("authorization", format!("Bearer {valid}"))),
+                expect: Ok(()),
+            },
+            // Negative.
+            BearerCase {
+                description: "missing header",
+                header: None,
+                expect: Err("Authorization"),
+            },
+            BearerCase {
+                description: "wrong scheme",
+                header: Some(("authorization", format!("Basic {valid}"))),
+                expect: Err("Bearer"),
+            },
+            BearerCase {
+                description: "not a UUID",
+                header: Some(("authorization", "Bearer not-a-uuid".to_string())),
+                expect: Err("token"),
+            },
+            // Boundary: the scheme is case-insensitive per RFC 7235.
+            BearerCase {
+                description: "lowercase scheme",
+                header: Some(("authorization", format!("bearer {valid}"))),
+                expect: Ok(()),
+            },
+            // Corner.
+            BearerCase {
+                description: "scheme with no token",
+                header: Some(("authorization", "Bearer".to_string())),
+                expect: Err("token"),
+            },
+            BearerCase {
+                description: "empty header value",
+                header: Some(("authorization", "".to_string())),
+                expect: Err("Bearer"),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn bearer_token_table() {
+        for case in bearer_cases() {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some((name, value)) = case.header {
+                headers.insert(
+                    axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            let got = bearer_token(&headers);
+            let label = case.description;
+            match case.expect {
+                Ok(()) => {
+                    assert!(got.is_ok(), "{label}: was refused: {got:?}");
+                }
+                Err(fragment) => {
+                    let err = got.err().unwrap_or_else(|| panic!("{label}: was allowed"));
+                    assert!(
+                        err.1.contains(fragment),
+                        "{label}: {:?} lacks {fragment:?}",
+                        err.1
+                    );
+                }
+            }
+        }
+    }
 }
