@@ -74,8 +74,12 @@ service only on its status page or a reproduction, never on a probe alone.
 
 **4. Code is ground truth; docs are not.** Check claims against the code, never
 against a neighbouring document. Docs drift both ways, and understating what
-ships misleads as much as overstating it.
-- *Earned:* #188 copied a README's wrong claim into a new page.
+ships misleads as much as overstating it. That includes PR descriptions and our
+own plans.
+- *Earned:* #188 copied a README's wrong claim into a new page. The release
+  signing plan (#389) took the update backoff from #234's description ("no retry
+  for at least 900s"); the code doubles it up to 6 h and starts it on any failed
+  install, which the plan's design depended on (12-20).
 
 **5. Summaries come last, derived from the list.** No "all" or "N/N" until every
 item has its own verdict. Keep a visible corrections ledger when retracting.
@@ -99,11 +103,14 @@ and restarts. Take them from the live source (DHT, `gh`, `git rev-parse`, the
 running process) at the time. To tell builds apart, use a string unique to the
 new code, checked against both the old and the new binary first. Before
 switching a node's build, know which features the new one lacks: the binary
-decides what the node offers.
+decides what the node offers. Re-check it before each test run, not only at
+setup.
 - *Earned:* build instructions carried a stale peer ID from an older brief (12-12).
   A hand-off said all nodes ran a test build; one had been restarted on the
   release within the hour (12-13). Updating the Mac to the release silently
   removed the GUI's microphone, because the release has no `voice` feature (12-16).
+  Between two test runs the Mac's test node was replaced by the release binary,
+  most likely started by the GUI (12-19).
 
 **8. Before timing anything, control the environment.**
 - Links are direct, not relayed.
@@ -137,13 +144,18 @@ feature is actually reached: which node, which flag, which client. Then plan the
 test.
 Know where the state under test lives before you break something, and fit
 the test inside the timeouts it depends on. Keep time-critical steps where
-the session controls them, not relayed through a person.
+the session controls them, not relayed through a person. If the change only acts
+under a condition (relayed links, NAT, a full cache), make the test create that
+condition, and in the first minutes count the log lines or counters that prove
+the new code ran: zero means stop and redesign, not run longer.
 - *Earned:* 12-11 planned a test on a node that never runs the code. 12-12 found
   first that no CLI sends the field under test, and wrote a client. 12-13: a
   relayed restart took longer than the cache's idle limit, so the test measured
   expiry instead. Restarting the whole node would also have wiped the client's
   cache, which lives in the daemon; restarting only the shard child isolated
-  the failure.
+  the failure. Four test runs of #278 on the live network never saw a relayed
+  link, so its code never ran; an isolated test network behind NAT answered
+  #281 in an evening (12-19).
 
 **12. Stop and ask when the approved plan stops fitting.** A second unapproved
 change on the Principal's machines is worse than a pause.
@@ -165,6 +177,11 @@ state missing, and with process-group signals. Anything touching start-up is
 tested from an empty home directory. (Mechanics in CLAUDE.md.)
 
 **15. Every bug fix comes with a regression test** that fails on the old code.
+A counter, hook or event handler is tested through the path production takes,
+not by calling it directly.
+- *Earned:* #281's "dials skipped" counter passed a unit test that fed it the
+  error by hand; in the real swarm that error never arrives, and only a test
+  driving a real `Swarm` showed it would always read 0, before merge (12-20).
 
 **16. Respect the hardware.** Check the memory budget before loading on small
 machines. One model-loading process at a time. Watch memory during long runs.
@@ -194,7 +211,9 @@ message.
 **21. Private stays private.** Some material must never be public: a private
 manuscript and its knowledge base, credentials, people's details. That covers the
 repo, its history, PRs, issues, crates and artifacts. Check before every commit
-to a public repository. (Specifics are in private memory.)
+to a public repository. A name found only in commit author metadata, and not on
+the person's profile, stays out of public text; use their handle.
+(Specifics are in private memory.)
 
 **22. Use the network as designed.** Reach remote nodes over the p2p relay; never
 ask for IPs or hostnames. Diagnose over p2p before reaching for SSH.
