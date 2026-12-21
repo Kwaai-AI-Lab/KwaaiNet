@@ -303,6 +303,13 @@ pub struct DialStats {
     circuit: BTreeMap<DialFailure, u64>,
     punches_ok: u64,
     punches_failed: u64,
+    /// kad dials the kad wrapper refused before they reached the network.
+    walk_skipped: BTreeMap<&'static str, u64>,
+    /// Routed backoff windows opened, and those a connection ended early.
+    routed_windows: u64,
+    routed_cleared: u64,
+    /// Routed requests failed without a dial because their peer's window was spent.
+    routed_suppressed: HashMap<PeerId, u64>,
 }
 
 impl DialStats {
@@ -320,6 +327,29 @@ impl DialStats {
             };
             *bucket.entry(why).or_default() += 1;
         }
+    }
+
+    /// Add the kad wrapper's refusals, which never reach `dial_failed`: the
+    /// swarm reports a dial denied before it started to the behaviours only.
+    pub fn walk_skips(&mut self, skips: BTreeMap<&'static str, u64>) {
+        for (why, n) in skips {
+            *self.walk_skipped.entry(why).or_default() += n;
+        }
+    }
+
+    /// A routed failure opened a new backoff window for a peer.
+    pub fn routed_window_opened(&mut self) {
+        self.routed_windows += 1;
+    }
+
+    /// A connection to a peer ended its routed backoff window early.
+    pub fn routed_window_cleared(&mut self) {
+        self.routed_cleared += 1;
+    }
+
+    /// A routed request to `peer` failed without a dial: its window was spent.
+    pub fn routed_suppressed(&mut self, peer: PeerId) {
+        *self.routed_suppressed.entry(peer).or_default() += 1;
     }
 
     /// Whether this is `peer`'s first failed punch in the window, the one worth an INFO line.
@@ -341,14 +371,29 @@ impl DialStats {
         let fmt = |m: &BTreeMap<DialFailure, u64>| {
             fmt_counts(&m.iter().map(|(k, v)| (k.label().to_string(), *v)).collect())
         };
-        format!(
-            "dials failed={} circuit-addrs={} direct-addrs={} | hole punches ok={} failed={}",
+        let skipped: BTreeMap<String, u64> = s
+            .walk_skipped
+            .iter()
+            .map(|(k, v)| (k.to_string(), *v))
+            .collect();
+        let suppressed: u64 = s.routed_suppressed.values().sum();
+        let mut line = format!(
+            "dials failed={} circuit-addrs={} direct-addrs={} | hole punches ok={} failed={} \
+             | kad walk dials skipped={} | routed backoff opened={} cleared-by-connection={} suppressed={}",
             s.dials_failed,
             fmt(&s.circuit),
             fmt(&s.direct),
             s.punches_ok,
             s.punches_failed,
-        )
+            fmt_counts(&skipped),
+            s.routed_windows,
+            s.routed_cleared,
+            suppressed,
+        );
+        if suppressed > 0 {
+            line.push_str(&format!(" ({})", fmt_top(&s.routed_suppressed)));
+        }
+        line
     }
 }
 
@@ -410,6 +455,43 @@ mod tests {
         assert!(
             stats.take().contains("dials failed=0"),
             "take resets the window"
+        );
+    }
+
+    #[test]
+    fn kad_refusals_are_skips_and_routed_backoff_is_counted() {
+        use libp2p::swarm::ConnectionDenied;
+        let p = PeerId::random();
+        let mut stats = DialStats::default();
+        stats.walk_skips(BTreeMap::from([("in-backoff", 2), ("only-circuits", 1)]));
+        // A local denial that does surface as a dial error is a failed dial.
+        stats.dial_failed(&DialError::Denied {
+            cause: ConnectionDenied::new(std::io::Error::other("connection limit")),
+        });
+        stats.routed_window_opened();
+        stats.routed_window_opened();
+        stats.routed_window_cleared();
+        stats.routed_suppressed(p);
+        stats.routed_suppressed(p);
+        let line = stats.take();
+        assert!(
+            line.contains("dials failed=1 circuit-addrs=0 direct-addrs=1 (denied-locally:1)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("kad walk dials skipped=3 (in-backoff:2 only-circuits:1)"),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "routed backoff opened=2 cleared-by-connection=1 suppressed=2 ({p}:2)"
+            )),
+            "{line}"
+        );
+        let idle = stats.take();
+        assert!(
+            idle.ends_with("kad walk dials skipped=0 | routed backoff opened=0 cleared-by-connection=0 suppressed=0"),
+            "{idle}"
         );
     }
 
