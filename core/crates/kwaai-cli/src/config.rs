@@ -128,6 +128,14 @@ pub struct KwaaiNetConfig {
     #[serde(default = "default_log_level")]
     pub log_level: String,
 
+    /// Issuer DIDs this node trusts for Verifiable Credentials (finding
+    /// F-016). A VC's signature proves only that its *self-named* key
+    /// signed it; trust comes from this pin list. Empty by default —
+    /// default-deny — so importing a VC requires pinning its issuer first
+    /// (or an explicit --allow-untrusted-issuer at import time).
+    #[serde(default)]
+    pub trusted_vc_issuers: Vec<String>,
+
     /// Inference API base URL used by RAG chat/query when no per-KB value is set.
     /// Point this at a remote kwaainet node (port 8080) or Ollama instance (port 11434)
     /// to offload LLM calls while keeping retrieval local.
@@ -1049,6 +1057,7 @@ impl Default for KwaaiNetConfig {
             grpc_port: None,
             use_gpu: true,
             log_level: default_log_level(),
+            trusted_vc_issuers: Vec::new(),
             inference_url: default_inference_url(),
             public_name: Some(format!(
                 "{}-{}-{}",

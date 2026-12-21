@@ -40,6 +40,54 @@ pub fn did_to_peer_id(did: &str) -> Option<PeerId> {
         .and_then(|base58| base58.parse().ok())
 }
 
+/// Construct a `did:key:` DID from a raw 32-byte Ed25519 public key
+/// (finding F-016).
+///
+/// This is the issuer-DID shape the summit server uses (`state.rs →
+/// AppState::new` builds exactly this): the multicodec prefix for
+/// `ed25519-pub` (`0xed 0x01`) followed by the key, base58btc-encoded with
+/// the multibase `z` prefix.
+pub fn ed25519_key_to_did_key(key: &[u8; 32]) -> String {
+    let mut multikey = vec![0xed_u8, 0x01_u8];
+    multikey.extend_from_slice(key);
+    format!("did:key:z{}", bs58::encode(&multikey).into_string())
+}
+
+/// Extract the raw 32-byte Ed25519 public key from a `did:key:z…` DID whose
+/// multicodec is `ed25519-pub` (finding F-016).
+///
+/// This is the issuer shape the summit server uses; without it, genuine
+/// summit VCs cannot be verified while self-minted `did:peer` ones can —
+/// the exact inversion of the trust the VC system is meant to carry.
+///
+/// Returns `None` for any other multicodec (e.g. X25519's `0xec 0x01`),
+/// non-base58btc input, or a payload that is not exactly
+/// `0xed 0x01` + 32 bytes.
+pub fn did_key_ed25519_bytes(did: &str) -> Option<[u8; 32]> {
+    let encoded = did.strip_prefix("did:key:z")?;
+    let decoded = bs58::decode(encoded).into_vec().ok()?;
+    if decoded.len() != 2 + 32 || decoded[0] != 0xed || decoded[1] != 0x01 {
+        return None;
+    }
+    decoded[2..34].try_into().ok()
+}
+
+/// Resolve a DID of either supported form to its raw Ed25519 public key
+/// (finding F-016).
+///
+/// Both spellings of the *same* key — `did:key:z…` (issuer-issued, the
+/// summit shape) and `did:peer:…` (node-issued, a PeerId embedding the key)
+/// — resolve to the same 32 bytes. Signature verification, issuer pinning
+/// and issuer-field agreement all compare keys, so a DID's spelling cannot
+/// change what it is trusted for.
+pub fn ed25519_key_of_did(did: &str) -> Option<[u8; 32]> {
+    if let Some(key) = did_key_ed25519_bytes(did) {
+        return Some(key);
+    }
+    let peer_id = did_to_peer_id(did)?;
+    extract_ed25519_bytes(&peer_id)
+}
+
 /// Returns `true` if the given DID string corresponds to the given `PeerId`
 pub fn did_matches_peer(did: &str, peer_id: &PeerId) -> bool {
     did_to_peer_id(did).map(|p| p == *peer_id).unwrap_or(false)
@@ -163,5 +211,91 @@ mod tests {
         let peer_id = keypair.public().to_peer_id();
         let key_bytes = extract_ed25519_bytes(&peer_id).expect("should extract Ed25519 bytes");
         assert_eq!(key_bytes.len(), 32);
+    }
+
+    // ── F-016: did:key parsing ─────────────────────────────────────────────
+
+    fn did_key_case_table() -> Vec<(&'static str, String, Option<[u8; 32]>)> {
+        let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+        vec![
+            // Positive: the construction round-trips.
+            (
+                "round-trips a constructed did:key",
+                ed25519_key_to_did_key(&key),
+                Some(key),
+            ),
+            (
+                "an arbitrary second key round-trips",
+                ed25519_key_to_did_key(&[7u8; 32]),
+                Some([7u8; 32]),
+            ),
+            // Negative: wrong multicodec (X25519 is 0xec 0x01, not 0xed 0x01).
+            (
+                "wrong multicodec (X25519)",
+                format!(
+                    "did:key:z{}",
+                    bs58::encode(
+                        [0xec_u8, 0x01]
+                            .iter()
+                            .chain(key.iter())
+                            .copied()
+                            .collect::<Vec<u8>>()
+                    )
+                    .into_string()
+                ),
+                None,
+            ),
+            // Negative: not base58btc.
+            ("bad base58 alphabet", "did:key:z0OIl".to_string(), None),
+            // Corner forms.
+            ("no z multibase prefix", "did:key:ed01".to_string(), None),
+            (
+                "payload shorter than a key",
+                format!(
+                    "did:key:z{}",
+                    bs58::encode([0xed_u8, 0x01, 0x02]).into_string()
+                ),
+                None,
+            ),
+            (
+                "did:peer form is not a did:key",
+                format!(
+                    "did:peer:{}",
+                    bs58::encode(
+                        [0xed_u8, 0x01]
+                            .iter()
+                            .chain(key.iter())
+                            .copied()
+                            .collect::<Vec<u8>>()
+                    )
+                    .into_string()
+                ),
+                None,
+            ),
+            ("empty string", String::new(), None),
+            ("bare did:key: prefix", "did:key:z".to_string(), None),
+        ]
+    }
+
+    #[test]
+    fn did_key_ed25519_table() {
+        for (description, did, expected) in did_key_case_table() {
+            assert_eq!(
+                did_key_ed25519_bytes(&did),
+                expected,
+                "{description} ({did})"
+            );
+        }
+    }
+
+    /// The construction must byte-for-byte match what the summit server
+    /// builds, or summit-issued VCs will not resolve.
+    #[test]
+    fn did_key_construction_matches_the_summit_server() {
+        let key: [u8; 32] = core::array::from_fn(|i| (i * 7) as u8);
+        let mut multikey = vec![0xed_u8, 0x01_u8];
+        multikey.extend_from_slice(&key);
+        let summit_style = format!("did:key:z{}", bs58::encode(&multikey).into_string());
+        assert_eq!(ed25519_key_to_did_key(&key), summit_style);
     }
 }

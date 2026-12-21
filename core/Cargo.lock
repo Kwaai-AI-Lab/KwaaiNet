@@ -3194,9 +3194,11 @@ dependencies = [
  "chrono",
  "dirs",
  "ed25519-dalek",
+ "indexmap 2.14.0",
  "libp2p",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tracing",
 ]

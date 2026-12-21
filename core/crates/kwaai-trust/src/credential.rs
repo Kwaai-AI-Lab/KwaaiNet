@@ -12,8 +12,8 @@
 //! - `PeerEndorsementVC`  — Phase 4 (EigenTrust endorsements)
 
 use chrono::{DateTime, Utc};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// W3C Verifiable Credentials context URLs
 pub const VC_CONTEXT_V1: &str = "https://www.w3.org/2018/credentials/v1";
@@ -90,14 +90,18 @@ pub struct CredentialSubject {
     pub id: String,
     /// Credential-specific claims (event name, pledge hash, observed uptime, etc.)
     #[serde(flatten)]
-    pub claims: HashMap<String, serde_json::Value>,
+    // Signing serializes the VC without its proof. Preserve the claim order
+    // from the signed JSON across store/load cycles; HashMap randomized it,
+    // making valid stored signatures fail unpredictably. IndexMap also keeps
+    // already-issued credentials verifiable in their original field order.
+    pub claims: IndexMap<String, serde_json::Value>,
 }
 
 impl CredentialSubject {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
-            claims: HashMap::new(),
+            claims: IndexMap::new(),
         }
     }
 
