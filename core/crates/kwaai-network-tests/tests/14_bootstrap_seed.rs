@@ -95,6 +95,8 @@ impl Seed {
         let mut tasks = vec![service_task];
 
         let storage = DHTStorage::new(peer_id);
+        // Enforce, whatever the default: these records must pass as signed.
+        storage.set_validation_mode(kwaai_hivemind_dht::validator::ValidationMode::Enforce);
         tasks.push(
             dht_service::spawn_dht_service(handle.clone(), storage.clone())
                 .await
@@ -126,6 +128,7 @@ impl Seed {
 struct Client {
     handle: NetworkHandle,
     peer_id: PeerId,
+    keypair: libp2p::identity::Keypair,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -134,10 +137,12 @@ impl Client {
         let keypair = libp2p::identity::Keypair::generate_ed25519();
         let peer_id = keypair.public().to_peer_id();
         let (handle, service_task) =
-            NetworkService::spawn(NetworkConfig::for_tests(), keypair).expect("service starts");
+            NetworkService::spawn(NetworkConfig::for_tests(), keypair.clone())
+                .expect("service starts");
         Self {
             handle,
             peer_id,
+            keypair,
             tasks: vec![service_task],
         }
     }
@@ -188,9 +193,14 @@ fn dht_id(raw_key: &str) -> Vec<u8> {
 }
 
 /// One block record in the shape `announce::build_announce_records` produces.
-fn block_record(peer_id: PeerId, prefix: &str, block: i32, value: &[u8]) -> StoreRequest {
+fn block_record(
+    keypair: &libp2p::identity::Keypair,
+    prefix: &str,
+    block: i32,
+    value: &[u8],
+) -> StoreRequest {
     record_with_expiration(
-        peer_id,
+        keypair,
         prefix,
         block,
         value,
@@ -199,13 +209,14 @@ fn block_record(peer_id: PeerId, prefix: &str, block: i32, value: &[u8]) -> Stor
 }
 
 fn record_with_expiration(
-    peer_id: PeerId,
+    keypair: &libp2p::identity::Keypair,
     prefix: &str,
     block: i32,
     value: &[u8],
     expiration: f64,
 ) -> StoreRequest {
-    StoreRequest {
+    let peer_id = keypair.public().to_peer_id();
+    let mut record = StoreRequest {
         auth: Some(RequestAuthInfo::new()),
         keys: vec![dht_id(&format!("{prefix}.{block}"))],
         subkeys: vec![rmp_serde::to_vec(&peer_id.to_base58()).expect("msgpack subkey")],
@@ -213,7 +224,19 @@ fn record_with_expiration(
         expiration_time: vec![expiration],
         in_cache: vec![false],
         peer: Some(NodeInfo::from_peer_id(peer_id)),
-    }
+        signatures: Vec::new(),
+    };
+    let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+        &record.keys[0],
+        &record.subkeys[0],
+        &record.values[0],
+        expiration,
+        false,
+    );
+    record
+        .signatures
+        .push(keypair.sign(&payload).expect("sign record"));
+    record
 }
 
 async fn store_on_seed(
@@ -289,7 +312,7 @@ async fn a_client_stores_and_finds_a_subkeyed_record_on_the_seed() {
 
     let prefix = "Qwen/Qwen3-8B-hf";
     let value = b"an Ext(64) ServerInfo would live here".to_vec();
-    let record = block_record(client.peer_id, prefix, 0, &value);
+    let record = block_record(&client.keypair, prefix, 0, &value);
 
     let stored = store_on_seed(&client.handle, seed.peer_id, &record).await;
     assert_eq!(
@@ -345,7 +368,7 @@ async fn the_seed_announces_nothing_of_its_own() {
     // And the storage backing those answers is genuinely empty, not merely
     // missing the keys guessed above.
     let prefix = "Qwen/Qwen3-8B-hf";
-    let record = block_record(client.peer_id, prefix, 3, b"client record");
+    let record = block_record(&client.keypair, prefix, 3, b"client record");
     assert!(
         store_on_seed(&client.handle, seed.peer_id, &record)
             .await
@@ -400,7 +423,7 @@ async fn a_later_expiration_replaces_and_a_store_never_deletes() {
         store_on_seed(
             &client.handle,
             seed.peer_id,
-            &record_with_expiration(client.peer_id, prefix, 1, &alive, base),
+            &record_with_expiration(&client.keypair, prefix, 1, &alive, base),
         )
         .await
         .store_ok[0]
@@ -412,7 +435,7 @@ async fn a_later_expiration_replaces_and_a_store_never_deletes() {
         store_on_seed(
             &client.handle,
             seed.peer_id,
-            &record_with_expiration(client.peer_id, prefix, 1, &tombstone, base + 60.0),
+            &record_with_expiration(&client.keypair, prefix, 1, &tombstone, base + 60.0),
         )
         .await
         .store_ok[0],
@@ -430,7 +453,7 @@ async fn a_later_expiration_replaces_and_a_store_never_deletes() {
     store_on_seed(
         &client.handle,
         seed.peer_id,
-        &record_with_expiration(client.peer_id, prefix, 1, &stale, base - 60.0),
+        &record_with_expiration(&client.keypair, prefix, 1, &stale, base - 60.0),
     )
     .await;
     let (got, _) = dict_entry(
@@ -468,7 +491,7 @@ async fn the_seed_serves_many_peers_under_one_key() {
 
     let prefix = "Qwen/Qwen3-8B-hf";
     for (client, value) in [(&alice, b"alice".to_vec()), (&bob, b"bob".to_vec())] {
-        let record = block_record(client.peer_id, prefix, 2, &value);
+        let record = block_record(&client.keypair, prefix, 2, &value);
         assert!(
             store_on_seed(&client.handle, seed.peer_id, &record)
                 .await

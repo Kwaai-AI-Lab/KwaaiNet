@@ -117,6 +117,9 @@ pub struct NativeNode {
     /// Block range of the last announce that reached the DHT, so a shrink can
     /// tombstone the blocks it no longer refreshes.
     announced_blocks: Option<(i32, i32)>,
+    /// The record-validator refusals last reported, so the announce tick
+    /// logs only when they grow.
+    reported_refusals: u64,
 }
 
 impl NativeNode {
@@ -309,6 +312,7 @@ impl NativeNode {
             require_global_ips,
             dials_quic,
             announced_blocks: None,
+            reported_refusals: 0,
         })
     }
 
@@ -371,6 +375,9 @@ impl NativeNode {
             None => vec![],
         };
         records.extend(build_announce_records(ctx, server_info)?);
+        // F-009: sign before the local store too — our own validator checks
+        // these like anyone else's, and refuses unsigned ones once enforcing.
+        crate::announce::sign_records(&mut records, &self.identity)?;
         for record in &records {
             self.storage.handle_store(record.clone());
         }
@@ -384,6 +391,11 @@ impl NativeNode {
         } else {
             warn!("❌ Announcement failed — node will not appear on map");
         }
+        let counts = self.storage.validation_counts();
+        if let Some(line) = validation_report(counts, self.reported_refusals) {
+            info!("{line}");
+            self.reported_refusals = counts.total();
+        }
         Ok(timings)
     }
 
@@ -395,13 +407,17 @@ impl NativeNode {
         server_info: &DHTServerInfo,
         bootstrap_peers: &[String],
     ) {
-        let records = match build_unannounce_records(ctx, server_info) {
+        let mut records = match build_unannounce_records(ctx, server_info) {
             Ok(r) => r,
             Err(e) => {
                 warn!("Unannounce: failed to build records: {e}");
                 return;
             }
         };
+        // F-009: tombstones are peer-keyed records like any other.
+        if let Err(e) = crate::announce::sign_records(&mut records, &self.identity) {
+            warn!("Unannounce: could not sign records: {e}");
+        }
         for record in &records {
             self.storage.handle_store(record.clone());
         }
@@ -422,6 +438,24 @@ impl NativeNode {
             task.abort();
         }
     }
+}
+
+/// The announce tick's line on DHT records the validator refused (F-009),
+/// when there are more than the `last_total` already reported. Until
+/// signatures are enforced these were stored anyway; the counts are what
+/// decides when enforcing is safe.
+fn validation_report(
+    counts: kwaai_hivemind_dht::ValidationCounts,
+    last_total: u64,
+) -> Option<String> {
+    if counts.total() <= last_total {
+        return None;
+    }
+    Some(format!(
+        "DHT records failing signature checks since start: {} unsigned, {} bad signature, \
+         {} peer-entry overwrites",
+        counts.unsigned, counts.invalid, counts.overwrite
+    ))
 }
 
 /// Run the node on the native stack: start everything, announce, then serve
@@ -1145,6 +1179,62 @@ mod tests {
 
         node.shutdown().await;
         std::env::remove_var("KWAAINET_SOCKET");
+    }
+
+    #[test]
+    fn validation_report_table() {
+        use kwaai_hivemind_dht::ValidationCounts;
+        struct Case {
+            description: &'static str,
+            counts: ValidationCounts,
+            last_total: u64,
+            expected: Option<&'static str>,
+        }
+        let some = ValidationCounts {
+            unsigned: 3,
+            invalid: 1,
+            overwrite: 2,
+        };
+        let cases = [
+            Case {
+                description: "nothing refused: silent",
+                counts: ValidationCounts::default(),
+                last_total: 0,
+                expected: None,
+            },
+            Case {
+                description: "first refusals: reported",
+                counts: some,
+                last_total: 0,
+                expected: Some(
+                    "DHT records failing signature checks since start: 3 unsigned, \
+                     1 bad signature, 2 peer-entry overwrites",
+                ),
+            },
+            Case {
+                description: "no change since the last report: silent",
+                counts: some,
+                last_total: 6,
+                expected: None,
+            },
+            Case {
+                description: "one more since the last report: reported",
+                counts: some,
+                last_total: 5,
+                expected: Some(
+                    "DHT records failing signature checks since start: 3 unsigned, \
+                     1 bad signature, 2 peer-entry overwrites",
+                ),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                validation_report(case.counts, case.last_total).as_deref(),
+                case.expected,
+                "{}",
+                case.description
+            );
+        }
     }
 
     /// `public_ip` is a bare IP, so the multiaddr prefix has to be chosen from

@@ -6353,6 +6353,7 @@ mod tests {
             expiration_time: vec![exp; n],
             in_cache: vec![false; n],
             peer: None,
+            signatures: vec![],
         });
         assert!(ok.store_ok.iter().all(|ok| *ok), "fixture stores must land");
     }

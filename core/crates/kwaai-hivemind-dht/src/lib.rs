@@ -16,6 +16,7 @@ pub mod error;
 pub mod protocol;
 pub mod server;
 pub mod storage;
+pub mod validator;
 pub mod value;
 pub mod wire;
 
@@ -25,7 +26,9 @@ pub use protocol::{
     dht_id_from_peer_id, AccessToken, FindResult, NodeInfo, RequestAuthInfo, ResponseAuthInfo,
     ResultType,
 };
-pub use server::{DHTStorage, LocalRecord, RoutingPeer, IS_DICTIONARY, IS_REGULAR_VALUE};
+pub use server::{
+    DHTStorage, LocalRecord, RoutingPeer, ValidationCounts, IS_DICTIONARY, IS_REGULAR_VALUE,
+};
 pub use storage::{
     parse_dictionary, serialize_dictionary, EntrySummary, LocalStorage, ParsedDictionary, Stored,
 };

@@ -147,6 +147,7 @@ async fn subkeyed_store_is_found_back_as_a_dictionary() {
         expiration_time: vec![future()],
         in_cache: vec![false],
         peer: Some(NodeInfo::from_peer_id(fx.client.peer_id())),
+        signatures: Vec::new(),
     };
 
     let bytes = fx
@@ -333,6 +334,7 @@ async fn removing_the_service_makes_calls_fail_cleanly() {
         expiration_time: vec![future()],
         in_cache: vec![false],
         peer: None,
+        signatures: Vec::new(),
     };
 
     fx.call(PROTOCOL_STORE, store.encode_to_vec())

@@ -171,7 +171,8 @@ async fn stores_and_updates_a_record_on_the_live_bootstraps() {
         request_timeout: Duration::from_secs(30),
         ..NetworkConfig::default()
     };
-    let (handle, task) = NetworkService::spawn(config, keypair).expect("swarm should start");
+    let (handle, task) =
+        NetworkService::spawn(config, keypair.clone()).expect("swarm should start");
 
     // ── Connect to both bootstraps ──────────────────────────────────────────
     let mut bootstraps = Vec::new();
@@ -216,7 +217,7 @@ async fn stores_and_updates_a_record_on_the_live_bootstraps() {
     println!("  subkey:     {} bytes", subkey.len());
     println!("  expiration: {expiration:.3} (now + {TEST_TTL_SECS}s)");
 
-    let store = StoreRequest {
+    let mut store = StoreRequest {
         auth: Some(RequestAuthInfo::new()),
         keys: vec![key.clone()],
         subkeys: vec![subkey.clone()],
@@ -224,7 +225,14 @@ async fn stores_and_updates_a_record_on_the_live_bootstraps() {
         expiration_time: vec![expiration],
         in_cache: vec![false],
         peer: Some(NodeInfo::from_peer_id(local)),
+        signatures: Vec::new(),
     };
+    let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+        &key, &subkey, &value, expiration, false,
+    );
+    store
+        .signatures
+        .push(keypair.sign(&payload).expect("sign record"));
 
     // ── 1. STORE to bootstrap #1 ────────────────────────────────────────────
     println!("\n[1] storing to {writer}");
@@ -321,7 +329,7 @@ async fn stores_and_updates_a_record_on_the_live_bootstraps() {
     println!("\n[3] storing a tombstone under the same subkey");
     println!("  expiration: {tombstone_expiration:.3} (strictly greater than {expiration:.3})");
 
-    let withdraw = StoreRequest {
+    let mut withdraw = StoreRequest {
         auth: Some(RequestAuthInfo::new()),
         keys: vec![key.clone()],
         subkeys: vec![subkey.clone()],
@@ -329,7 +337,18 @@ async fn stores_and_updates_a_record_on_the_live_bootstraps() {
         expiration_time: vec![tombstone_expiration],
         in_cache: vec![false],
         peer: Some(NodeInfo::from_peer_id(local)),
+        signatures: Vec::new(),
     };
+    let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+        &key,
+        &subkey,
+        &tombstone,
+        tombstone_expiration,
+        false,
+    );
+    withdraw
+        .signatures
+        .push(keypair.sign(&payload).expect("sign tombstone"));
     let (bytes, _) = timed_call(
         &handle,
         writer,
