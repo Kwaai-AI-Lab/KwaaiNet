@@ -195,23 +195,7 @@ impl ControlServer {
             #[cfg(unix)]
             {
                 let path = PathBuf::from(path);
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
-                }
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let listener = tokio::net::UnixListener::bind(&path).map_err(Error::Io)?;
-                // F-011: 0600 no matter the ambient umask — the pattern
-                // auth.rs set and the gRPC socket follows. Under umask 0
-                // (containers, some service managers) an unguarded socket
-                // would let any local user dial the unauthenticated control
-                // surface.
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                        .map_err(Error::Io)?;
-                }
+                let listener = bind_unix_private(&path, |_| {}).map_err(Error::Io)?;
                 return Ok(Listener::Unix { listener, path });
             }
             #[cfg(not(unix))]
@@ -275,7 +259,7 @@ impl ControlServer {
             Listener::Unix { path, .. } => Ok(format!("/unix/{}", path.display())),
             Listener::Tcp(l) => {
                 let a = l.local_addr().map_err(Error::Io)?;
-                Ok(format!("/ip4/{}/tcp/{}", a.ip(), a.port()))
+                Ok(tcp_multiaddr(a))
             }
         }
     }
@@ -331,6 +315,78 @@ impl Drop for Listener {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// The control address of a TCP listener, in the form `bind_listener` takes.
+/// An IPv6 listener must say `/ip6/`, or the address does not parse back.
+fn tcp_multiaddr(a: std::net::SocketAddr) -> String {
+    let family = if a.is_ipv6() { "ip6" } else { "ip4" };
+    format!("/{family}/{}/tcp/{}", a.ip(), a.port())
+}
+
+/// Bind a Unix control socket at `path` that is never reachable with a mode
+/// wider than 0600, whatever the ambient umask (finding F-011).
+///
+/// Binding at `path` and then `chmod`ing it leaves a window, under umask 0
+/// (containers, some service managers), in which any local user can connect
+/// to the unauthenticated control surface. Setting the umask around the bind
+/// is process-wide, so it is unsafe in a multithreaded runtime. Instead the
+/// socket is bound inside a fresh 0700 directory beside `path`, set to 0600
+/// there, and only then renamed into place. `rename(2)` is atomic and
+/// replaces whatever socket is at `path` — a stale one from an earlier run,
+/// or a live one, as `remove_file` + bind did before.
+///
+/// `after_bind` runs between the bind and the rename, with the private
+/// directory. It exists so a test can check what an attacker could reach
+/// during the window the old code left open.
+#[cfg(unix)]
+fn bind_unix_private(
+    path: &std::path::Path,
+    after_bind: impl FnOnce(&std::path::Path),
+) -> std::io::Result<tokio::net::UnixListener> {
+    // Errors name the path the operator configured, not the staging one.
+    bind_unix_staged(path, after_bind)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+#[cfg(unix)]
+fn bind_unix_staged(
+    path: &std::path::Path,
+    after_bind: impl FnOnce(&std::path::Path),
+) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    /// Removes the private directory and anything left in it, on every exit.
+    struct PrivateDir(PathBuf);
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent)?;
+
+    // An unpredictable name, so another user cannot pre-create it in a shared
+    // directory such as /tmp. `create` fails rather than reuse an existing
+    // entry, and does not follow a symlink. Kept short because the staged
+    // path must fit sun_path (104 bytes on macOS, 108 on Linux): `.kwXXXXXXXX/s`
+    // is shorter than the default `kwaai-p2pd.sock`.
+    let name = format!(".kw{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let dir = PrivateDir(parent.join(name));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir.0)?;
+    // The umask can only have removed bits from 0700; restore the owner's.
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))?;
+
+    let staged = dir.0.join("s");
+    let listener = tokio::net::UnixListener::bind(&staged)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+    after_bind(&dir.0);
+    std::fs::rename(&staged, path)?;
+    Ok(listener)
 }
 
 // ============================================================================
@@ -1923,6 +1979,168 @@ mod f011_tests {
         assert_eq!(mode, 0o600, "the control socket must be 0600, not {mode:o}");
     }
 
+    /// Sets the process umask for the life of the guard. The umask is
+    /// process-wide, so tests running meanwhile create files with wider
+    /// modes; none of them checks a mode.
+    #[cfg(unix)]
+    struct Umask(libc::mode_t);
+    #[cfg(unix)]
+    impl Umask {
+        fn set(mask: libc::mode_t) -> Self {
+            // SAFETY: umask(2) cannot fail and touches no memory.
+            Self(unsafe { libc::umask(mask) })
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for Umask {
+        fn drop(&mut self) {
+            // SAFETY: as above.
+            unsafe { libc::umask(self.0) };
+        }
+    }
+
+    /// What is at the socket path before the bind.
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum Before {
+        Nothing,
+        StaleSocket,
+        MissingParent,
+        Directory,
+    }
+
+    #[cfg(unix)]
+    struct UnixBindCase {
+        description: &'static str,
+        before: Before,
+        /// Ok(()) for a bind that succeeds with a 0600 socket.
+        expected: std::result::Result<(), ()>,
+    }
+
+    /// F-011 under umask 0: the socket path must never hold a socket wider
+    /// than 0600, including in the window between bind and chmod.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bind_never_exposes_a_wide_socket() {
+        use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+
+        let cases = [
+            UnixBindCase {
+                description: "fresh directory",
+                before: Before::Nothing,
+                expected: Ok(()),
+            },
+            UnixBindCase {
+                description: "a stale socket from an earlier run is replaced",
+                before: Before::StaleSocket,
+                expected: Ok(()),
+            },
+            UnixBindCase {
+                description: "a missing parent directory is created",
+                before: Before::MissingParent,
+                expected: Ok(()),
+            },
+            UnixBindCase {
+                description: "a directory at the socket path is refused",
+                before: Before::Directory,
+                expected: Err(()),
+            },
+        ];
+
+        let _umask = Umask::set(0);
+        for case in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let parent = match case.before {
+                Before::MissingParent => tmp.path().join("missing/run"),
+                _ => tmp.path().to_path_buf(),
+            };
+            let path = parent.join("ctl.sock");
+            let _stale = match case.before {
+                Before::StaleSocket => Some(std::os::unix::net::UnixListener::bind(&path).unwrap()),
+                Before::Directory => {
+                    std::fs::create_dir(&path).unwrap();
+                    None
+                }
+                Before::Nothing | Before::MissingParent => None,
+            };
+
+            // What a local attacker could reach mid-bind. At `path`: nothing
+            // new (a stale socket under umask 0 is 0777, but nobody listens
+            // on it). The staged socket must sit in a 0700 directory and
+            // already be 0600.
+            let mode = |p: &std::path::Path| {
+                std::fs::symlink_metadata(p)
+                    .ok()
+                    .map(|m| (m.file_type().is_socket(), m.permissions().mode() & 0o777))
+            };
+            let mut window = None;
+            let mut private = None;
+            let got = bind_unix_private(&path, |dir| {
+                window = mode(&path);
+                private = Some((mode(dir), mode(&dir.join("s"))));
+            });
+            assert_eq!(
+                private,
+                Some((Some((false, 0o700)), Some((true, 0o600)))),
+                "{}: (private dir, staged socket) mid-bind",
+                case.description
+            );
+
+            match (&got, case.expected) {
+                (Ok(_), Ok(())) => {
+                    let m = std::fs::symlink_metadata(&path).unwrap();
+                    assert!(
+                        m.file_type().is_socket(),
+                        "{}: not a socket",
+                        case.description
+                    );
+                    assert_eq!(
+                        m.permissions().mode() & 0o777,
+                        0o600,
+                        "{}: final mode",
+                        case.description
+                    );
+                    std::os::unix::net::UnixStream::connect(&path).unwrap_or_else(|e| {
+                        panic!(
+                            "{}: cannot connect to the new socket: {e}",
+                            case.description
+                        )
+                    });
+                }
+                (Err(_), Err(())) => {}
+                (got, expected) => panic!(
+                    "{}: expected {expected:?}, got {:?}",
+                    case.description,
+                    got.as_ref().map(|_| ())
+                ),
+            }
+            match case.before {
+                Before::Nothing | Before::MissingParent => assert_eq!(
+                    window, None,
+                    "{}: the socket path existed before it was 0600",
+                    case.description
+                ),
+                Before::StaleSocket => assert_eq!(
+                    window,
+                    Some((true, 0o777)),
+                    "{}: only the stale socket may be visible mid-bind",
+                    case.description
+                ),
+                Before::Directory => {}
+            }
+            let leftovers: Vec<_> = std::fs::read_dir(&parent)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".kw"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "{}: private directory left behind",
+                case.description
+            );
+        }
+    }
+
     /// A wildcard TCP bind must be refused — the socket carries no auth.
     #[tokio::test]
     async fn non_loopback_tcp_control_bind_is_refused() {
@@ -1947,6 +2165,42 @@ mod f011_tests {
                 ControlServer::bind_listener(addr).await.is_err(),
                 "invalid control address was accepted: {addr}"
             );
+        }
+    }
+
+    /// `local_addr` must hand back an address `bind_listener` accepts.
+    #[tokio::test]
+    async fn tcp_local_addr_round_trips() {
+        struct Case {
+            description: &'static str,
+            addr: &'static str,
+            expected: &'static str,
+        }
+        let cases = [
+            Case {
+                description: "IPv4 loopback",
+                addr: "127.0.0.1:5005",
+                expected: "/ip4/127.0.0.1/tcp/5005",
+            },
+            Case {
+                description: "IPv6 loopback says ip6",
+                addr: "[::1]:5005",
+                expected: "/ip6/::1/tcp/5005",
+            },
+            Case {
+                description: "port 0 boundary",
+                addr: "127.0.0.1:0",
+                expected: "/ip4/127.0.0.1/tcp/0",
+            },
+        ];
+        for case in cases {
+            let got = tcp_multiaddr(case.addr.parse().unwrap());
+            assert_eq!(got, case.expected, "{}", case.description);
+            // Bind on port 0: the row's port may be taken.
+            let rebind = got.rsplit_once('/').unwrap().0.to_string() + "/0";
+            ControlServer::bind_listener(&rebind)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {rebind} does not bind: {e}", case.description));
         }
     }
 
