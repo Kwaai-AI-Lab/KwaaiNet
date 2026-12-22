@@ -6947,6 +6947,73 @@ fn extract_focused_sentences(text: &str, entities: &[(String, Vec<String>)]) -> 
         .join(". ")
 }
 
+/// The error for a `--pull` the endpoint answered with a non-2xx status.
+///
+/// F-012: a node's peer proxies refuse `/api/pull` with 403, so a pull through
+/// `p2p://` or `mux://` is expected to fail; the message says what to do
+/// instead rather than leaving the user with a bare status.
+fn pull_refused_message(status: u16, body: &str, model: &str, url: &str) -> String {
+    let body = body.trim();
+    let via_peer = url.starts_with("p2p://") || url.starts_with("mux://");
+    if status == 403 && via_peer {
+        format!(
+            "{url} does not allow model pulls from peers ({body}).\n  \
+             Its operator can run: ollama pull {model}"
+        )
+    } else {
+        format!("pull of '{model}' on {url} failed: HTTP {status}: {body}")
+    }
+}
+
+/// Ollama's NDJSON pull progress, fed chunk by chunk.
+///
+/// A line can arrive split across chunks, so partial lines are carried over.
+/// Ollama reports a failed pull in-stream under HTTP 200 (`{"error": …}`), and
+/// a successful one ends with `{"status": "success"}`; a stream that ends
+/// without it did not finish the pull.
+#[derive(Default)]
+struct PullStream {
+    partial: Vec<u8>,
+    succeeded: bool,
+}
+
+impl PullStream {
+    /// The complete lines in `chunk`, or the error Ollama reported.
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<serde_json::Value>, String> {
+        self.partial.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        while let Some(pos) = self.partial.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=pos).collect();
+            out.extend(self.line(&line)?);
+        }
+        Ok(out)
+    }
+
+    /// End of stream: the last unterminated line, or an error if the pull
+    /// failed or never reported success.
+    fn finish(&mut self) -> Result<Vec<serde_json::Value>, String> {
+        let rest = std::mem::take(&mut self.partial);
+        let out: Vec<_> = self.line(&rest)?.into_iter().collect();
+        if !self.succeeded {
+            return Err("ended before Ollama reported success".to_string());
+        }
+        Ok(out)
+    }
+
+    fn line(&mut self, line: &[u8]) -> Result<Option<serde_json::Value>, String> {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line.trim_ascii()) else {
+            return Ok(None);
+        };
+        if let Some(err) = v["error"].as_str() {
+            return Err(format!("failed: {err}"));
+        }
+        if v["status"].as_str() == Some("success") {
+            self.succeeded = true;
+        }
+        Ok(Some(v))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 async fn cmd_extract_relations(
@@ -6967,6 +7034,8 @@ async fn cmd_extract_relations(
 
     print_box_header("Graph: Extract Family Relations");
 
+    // The URL as given, for messages that must name the remote node.
+    let requested_url = inference_url;
     // Resolve p2p:// or mux:// URLs to local TCP proxies (same as dream/eval).
     let mut _proxy_handles: Vec<tokio::task::JoinHandle<()>> = vec![];
     let inference_url: String = if inference_url.starts_with("p2p://")
@@ -7014,34 +7083,51 @@ async fn cmd_extract_relations(
             .send()
             .await
             .context("sending pull request")?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!(pull_refused_message(
+                status,
+                &body,
+                model_to_pull,
+                requested_url
+            ));
+        }
 
         let mut last_pct = 0u64;
-        while let Some(chunk) = resp.chunk().await? {
-            // Ollama streams NDJSON lines during a pull
-            for line in chunk.split(|&b| b == b'\n') {
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) {
-                    let status = v["status"].as_str().unwrap_or("");
-                    if let (Some(completed), Some(total)) =
-                        (v["completed"].as_u64(), v["total"].as_u64())
-                    {
-                        let pct = (completed * 100).checked_div(total).unwrap_or(0);
-                        if pct != last_pct || pct == 100 {
-                            let gb_done = completed as f64 / 1e9;
-                            let gb_total = total as f64 / 1e9;
-                            print!("\r  [{pct:3}%]  {gb_done:.1}/{gb_total:.1} GB  {status}      ");
-                            let _ = std::io::Write::flush(&mut std::io::stdout());
-                            last_pct = pct;
-                        }
-                    } else if !status.is_empty() {
-                        println!("\r  {status}");
+        let mut stream = PullStream::default();
+        let fail = |e: String| anyhow::anyhow!("pull of '{model_to_pull}' on {requested_url} {e}");
+        loop {
+            let (lines, done) = match resp.chunk().await? {
+                Some(chunk) => (stream.push(&chunk), false),
+                None => (stream.finish(), true),
+            };
+            let lines = lines.map_err(|e| {
+                println!();
+                fail(e)
+            })?;
+            for v in lines {
+                let status = v["status"].as_str().unwrap_or("");
+                if let (Some(completed), Some(total)) =
+                    (v["completed"].as_u64(), v["total"].as_u64())
+                {
+                    let pct = (completed * 100).checked_div(total).unwrap_or(0);
+                    if pct != last_pct || pct == 100 {
+                        let gb_done = completed as f64 / 1e9;
+                        let gb_total = total as f64 / 1e9;
+                        print!("\r  [{pct:3}%]  {gb_done:.1}/{gb_total:.1} GB  {status}      ");
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        last_pct = pct;
                     }
+                } else if !status.is_empty() {
+                    println!("\r  {status}");
                 }
             }
+            if done {
+                break;
+            }
         }
-        println!("\n  ✅ Pull complete: '{model_to_pull}' is now available on {inference_url}");
+        println!("\n  ✅ Pull complete: '{model_to_pull}' is now available on {requested_url}");
         return Ok(());
     }
 
@@ -11455,5 +11541,172 @@ mod vocabulary_report_tests {
             !warn.1.contains("Publication"),
             "a kept type is not reported: {warn:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pull_refused_tests {
+    use super::pull_refused_message;
+
+    struct Case {
+        description: &'static str,
+        status: u16,
+        body: &'static str,
+        url: &'static str,
+        /// Substrings the message must contain.
+        expected: &'static [&'static str],
+    }
+
+    /// F-012: `rag extract-relations --pull` through a peer is refused with
+    /// 403; the user must get an error that says so and what to do instead.
+    #[test]
+    fn pull_refused_message_table() {
+        let cases = [
+            Case {
+                description: "peer proxy refuses the pull",
+                status: 403,
+                body: "POST /api/pull is not a peer-callable endpoint on this node",
+                url: "p2p://12D3KooWPeer",
+                expected: &[
+                    "p2p://12D3KooWPeer does not allow model pulls from peers",
+                    "not a peer-callable endpoint",
+                    "ollama pull llama3.1:8b",
+                ],
+            },
+            Case {
+                description: "403 with an empty body",
+                status: 403,
+                body: "",
+                url: "p2p://12D3KooWPeer",
+                expected: &["does not allow model pulls", "ollama pull llama3.1:8b"],
+            },
+            Case {
+                description: "403 from a plain http:// endpoint gets no peer advice",
+                status: 403,
+                body: "forbidden by auth proxy",
+                url: "http://gpu-box:11434",
+                expected: &["HTTP 403: forbidden by auth proxy"],
+            },
+            Case {
+                description: "upstream unavailable is reported with its status",
+                status: 503,
+                body: "upstream: connection refused\n",
+                url: "p2p://12D3KooWPeer",
+                expected: &["HTTP 503: upstream: connection refused"],
+            },
+            Case {
+                description: "boundary: 300 is not success",
+                status: 300,
+                body: "",
+                url: "p2p://12D3KooWPeer",
+                expected: &["HTTP 300"],
+            },
+        ];
+        for case in cases {
+            let got = pull_refused_message(case.status, case.body, "llama3.1:8b", case.url);
+            for want in case.expected {
+                assert!(
+                    got.contains(want),
+                    "{}: {want:?} not in {got:?}",
+                    case.description
+                );
+            }
+            if case.status != 403 || case.url.starts_with("http") {
+                assert!(
+                    !got.contains("ollama pull"),
+                    "{}: {got:?}",
+                    case.description
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pull_stream_tests {
+    use super::PullStream;
+
+    struct Case {
+        description: &'static str,
+        chunks: &'static [&'static str],
+        /// Ok(statuses seen, in order) or Err(substring of the error).
+        expected: Result<&'static [&'static str], &'static str>,
+    }
+
+    fn run(chunks: &[&str]) -> Result<Vec<String>, String> {
+        let mut stream = PullStream::default();
+        let mut seen = Vec::new();
+        for chunk in chunks {
+            seen.extend(stream.push(chunk.as_bytes())?);
+        }
+        seen.extend(stream.finish()?);
+        Ok(seen
+            .iter()
+            .map(|v| v["status"].as_str().unwrap_or("").to_string())
+            .collect())
+    }
+
+    /// `--pull` must report success only when Ollama did, however the
+    /// NDJSON stream is split into chunks.
+    #[test]
+    fn pull_stream_table() {
+        let cases = [
+            Case {
+                description: "one line per chunk, ends in success",
+                chunks: &[
+                    "{\"status\":\"pulling manifest\"}\n",
+                    "{\"status\":\"success\"}\n",
+                ],
+                expected: Ok(&["pulling manifest", "success"]),
+            },
+            Case {
+                description: "a line split across chunks",
+                chunks: &[
+                    "{\"status\":\"pull",
+                    "ing manifest\"}\n{\"sta",
+                    "tus\":\"success\"}\n",
+                ],
+                expected: Ok(&["pulling manifest", "success"]),
+            },
+            Case {
+                description: "boundary: final line without a newline",
+                chunks: &["{\"status\":\"success\"}"],
+                expected: Ok(&["success"]),
+            },
+            Case {
+                description: "blank and CRLF lines are skipped",
+                chunks: &["\r\n\n{\"status\":\"success\"}\r\n"],
+                expected: Ok(&["success"]),
+            },
+            Case {
+                description: "an error line is reported",
+                chunks: &["{\"error\":\"pull model manifest: file does not exist\"}\n"],
+                expected: Err("failed: pull model manifest: file does not exist"),
+            },
+            Case {
+                description: "an error line split across chunks is still reported",
+                chunks: &["{\"err", "or\":\"disk full\"}\n"],
+                expected: Err("failed: disk full"),
+            },
+            Case {
+                description: "a stream that ends without success fails",
+                chunks: &["{\"status\":\"pulling manifest\"}\n"],
+                expected: Err("ended before Ollama reported success"),
+            },
+            Case {
+                description: "corner: an empty stream fails",
+                chunks: &[],
+                expected: Err("ended before Ollama reported success"),
+            },
+        ];
+        for case in cases {
+            match (run(case.chunks), case.expected) {
+                (Ok(got), Ok(want)) => assert_eq!(got, want, "{}", case.description),
+                (Err(got), Err(want)) => {
+                    assert!(got.contains(want), "{}: {got:?}", case.description)
+                }
+                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.description),
+            }
+        }
     }
 }

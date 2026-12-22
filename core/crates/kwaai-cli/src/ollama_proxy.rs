@@ -72,13 +72,22 @@ pub(crate) enum ProxyTarget {
 }
 
 /// The exact `(METHOD, path)` pairs a remote peer may ask the Ollama
-/// handler to perform. Anything that installs, deletes, moves or inspects
-/// models is deliberately absent.
+/// handler to perform: inference, plus the two read-only listings the mesh
+/// uses. Anything that installs, deletes, copies or creates models
+/// (`/api/pull`, `/api/delete`, `/api/copy`, `/api/create`, `/api/push`) is
+/// deliberately absent.
 const OLLAMA_ALLOWED: &[(&str, &str)] = &[
     ("GET", "/api/tags"),
+    // `ollama.rs → resident_models`: `rag chat` warms a `p2p://` peer's
+    // model when it is not already loaded.
+    ("GET", "/api/ps"),
     ("POST", "/api/generate"),
     ("POST", "/api/chat"),
     ("POST", "/api/embed"),
+    // Ollama's OpenAI-compatible route: kwaai-rag's reranker, judge, HyDE,
+    // summary, query-understanding and dream calls all use it when a
+    // `p2p://` inference URL falls back to this proxy.
+    ("POST", "/v1/chat/completions"),
 ];
 
 /// The exact `(METHOD, path)` pairs a remote peer may ask the shard-proxy
@@ -194,12 +203,9 @@ pub fn make_ollama_proxy_handler(
                 .send()
                 .await;
 
-            // Pull and generate/chat can run for many minutes — use a generous timeout.
-            let body_timeout_secs = if req.path.contains("/api/pull") {
-                7200
-            } else {
-                600
-            };
+            // Generate/chat can run for many minutes — use a generous timeout.
+            // (`/api/pull` had two hours; F-012 refuses it above.)
+            let body_timeout_secs = 600;
 
             let (status, body) = match result {
                 Ok(r) => {
@@ -630,6 +636,7 @@ fn status_text(code: u16) -> &'static str {
     match code {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Unknown",
@@ -891,6 +898,21 @@ mod tests {
                 expected: Ok("POST"),
             },
             AllowlistCase {
+                description: "Ollama: resident models (rag chat warm-up via p2p://)",
+                target: Ollama,
+                method: "GET",
+                path: "/api/ps",
+                expected: Ok("GET"),
+            },
+            AllowlistCase {
+                description:
+                    "Ollama: OpenAI-compatible chat (kwaai-rag reranker, judge, HyDE, ...)",
+                target: Ollama,
+                method: "POST",
+                path: "/v1/chat/completions",
+                expected: Ok("POST"),
+            },
+            AllowlistCase {
                 description: "Shard: model listing",
                 target: Shard,
                 method: "GET",
@@ -977,9 +999,16 @@ mod tests {
             },
             // ── Cross-target confusion ─────────────────────────────────────
             AllowlistCase {
-                description: "shard route asked of the Ollama handler",
+                description: "shard-only route asked of the Ollama handler",
                 target: Ollama,
                 method: "POST",
+                path: "/v1/completions",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "Ollama: OpenAI-compatible route with the wrong method",
+                target: Ollama,
+                method: "GET",
                 path: "/v1/chat/completions",
                 expected: Err("not a peer-callable endpoint"),
             },
@@ -1181,7 +1210,10 @@ mod tests {
             method: "POST".to_string(),
             path: "/api/pull".to_string(),
             body: br#"{"name":"attacker-model"}"#.to_vec(),
-            lease_id: None,
+            // An unknown lease keeps the test hermetic: if the check ever
+            // regressed, the lease gate would answer 409 before any request
+            // reached a developer's real Ollama.
+            lease_id: Some(424242),
         };
         let reply = handler(rmp_serde::to_vec_named(&req).unwrap())
             .await
