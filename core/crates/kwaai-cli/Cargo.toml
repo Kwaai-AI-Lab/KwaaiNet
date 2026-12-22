@@ -98,8 +98,9 @@ kwaai-trust = { workspace = true }
 kwaai-storage = { workspace = true, optional = true }
 kwaai-rag = { workspace = true, optional = true, features = ["pdf"] }
 uuid = { workspace = true, optional = true }
-# Where `rag_ingest` spools an uploaded document for the parsers, which read files.
-tempfile = { version = "3", optional = true }
+# Where `rag_ingest` spools an uploaded document for the parsers, which read
+# files, and the updater's private work directory beside the install.
+tempfile = "3"
 
 # Trust graph dependencies
 dirs = { workspace = true }
@@ -156,7 +157,7 @@ storage = ["kwaai-storage", "uuid"]
 # Listen on and dial IPv6. On by default; off makes the `ipv6` config key read
 # as `false` whatever it says.
 ipv6 = ["kwaai-p2p/ipv6", "kwaai-p2p-daemon/ipv6"]
-rag = ["kwaai-rag", "uuid", "dep:tempfile"]
+rag = ["kwaai-rag", "uuid"]
 # Bootstrap-grade build: also serve the legacy /ipfs/kad/1.0.0 so peers that
 # predate /kwaai/kad/1.0.0 are not cut off during the migration. Needs the
 # patched libp2p-kad, which `[patch.crates-io]` cannot carry into a published

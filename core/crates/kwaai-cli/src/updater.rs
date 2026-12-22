@@ -356,24 +356,19 @@ impl UpdateChecker {
         let triple = current_target_triple();
         println!("  Downloading kwaainet v{version} ({triple})…");
         let url = cpu_archive_url(version, &triple);
-        let archive = std::env::temp_dir().join("kwaainet-update.tar.xz");
-        self.download_to(&url, &archive).await?;
+        let work = UpdateWorkDir::new(&install_dir)?;
+        self.download_to(&url, &work.archive()).await?;
 
-        // Extracted beside the install, not in /tmp: the start check runs the
-        // new binary, and /tmp is often mounted noexec.
-        let tmp = install_dir.join(".kwaainet-extract");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp)?;
+        let tmp = work.extract_dir()?;
         let installed = async {
             ensure_not_cancelled(&CANCEL_UPDATE)?;
-            extract_archive_flat(&archive, &tmp, cpu_archive_allow)?;
+            extract_archive_flat(&work.archive(), &tmp, cpu_archive_allow)?;
             binary_starts(&tmp.join("kwaainet"), &install_dir).await?;
             ensure_not_cancelled(&CANCEL_UPDATE)?;
             install_extracted(&tmp, &install_dir)
         }
         .await;
-        let _ = std::fs::remove_file(&archive);
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop(work);
         installed?;
 
         // macOS 26+ kills unsigned binaries even after quarantine removal.
@@ -481,15 +476,10 @@ impl UpdateChecker {
             );
         }
 
-        let archive = std::env::temp_dir().join("kwaainet-cuda-update.tar.xz");
-        self.download_to(archive_url, &archive).await?;
-
-        // Extracted beside the install, not in /tmp: the start check runs the new
-        // binary, and /tmp is often mounted noexec. `$ORIGIN` is then also on the
-        // filesystem the binary will run from.
-        let tmp = install_dir.join(".kwaainet-cuda-extract");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp)?;
+        // `$ORIGIN` is then on the filesystem the binary will run from.
+        let work = UpdateWorkDir::new(install_dir)?;
+        self.download_to(archive_url, &work.archive()).await?;
+        let tmp = work.extract_dir()?;
 
         // In-process extraction (finding F-003): no system `tar`, and the
         // same flatten + allowlist + regular-files-only policy as the CPU
@@ -498,7 +488,7 @@ impl UpdateChecker {
         // flattened away, so the binary and libraries land in `tmp` itself.
         let installed = async {
             ensure_not_cancelled(&CANCEL_UPDATE)?;
-            extract_archive_flat(&archive, &tmp, cuda_archive_allow)?;
+            extract_archive_flat(&work.archive(), &tmp, cuda_archive_allow)?;
             // The libraries it brings are found beside it (RPATH $ORIGIN); a lean
             // binary finds the ones already installed, as it will once moved there.
             binary_starts(&tmp.join("kwaainet"), install_dir).await?;
@@ -506,8 +496,7 @@ impl UpdateChecker {
             install_extracted(&tmp, install_dir)
         }
         .await;
-        let _ = std::fs::remove_file(&archive);
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop(work);
         installed?;
         println!("  CUDA binary installed to {}.", install_dir.display());
         Ok(())
@@ -754,10 +743,7 @@ fn linux_install_dir() -> Result<std::path::PathBuf> {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .or_else(|| dirs::home_dir().map(|h| h.join(".cargo/bin")))
         .context("Cannot determine install directory")?;
-    if std::fs::metadata(&candidate)
-        .map(|m| !m.permissions().readonly())
-        .unwrap_or(false)
-    {
+    if dir_is_writable(&candidate) {
         return Ok(candidate);
     }
     let fallback = dirs::home_dir()
@@ -772,6 +758,102 @@ fn linux_install_dir() -> Result<std::path::PathBuf> {
     }
     std::fs::create_dir_all(&fallback)?;
     Ok(fallback)
+}
+
+/// Can this process create a file in `dir`? Tried, not read from the mode
+/// bits: `Permissions::readonly()` is true only when *no* write bit is set,
+/// so a root-owned 0755 `/usr/local/bin` looked writable to a normal user.
+#[cfg(unix)]
+fn dir_is_writable(dir: &std::path::Path) -> bool {
+    tempfile::Builder::new()
+        .prefix(".kwaainet-write-test-")
+        .tempfile_in(dir)
+        .is_ok()
+}
+
+/// A private directory beside the install for one update: the download, the
+/// decompressed tar and the extracted files all live in it, and it is removed
+/// on drop, installed or not.
+///
+/// Not the shared `/tmp` (finding F-002): a fixed name there let another
+/// local user pre-create the file and swap the decompressed tar between
+/// writing it and reading it back, and the CUDA tar is several GB, which is
+/// RAM where `/tmp` is tmpfs. Not a fixed name beside the install either:
+/// it is 0700 under a random name. Beside the install is
+/// also where the start check can run the new binary (`/tmp` is often
+/// noexec), and where the final rename stays on one filesystem.
+#[cfg(unix)]
+struct UpdateWorkDir(tempfile::TempDir);
+
+/// A work directory is removed when its update ends, but not when the update
+/// is killed outright (SIGKILL at systemd's stop timeout, power loss), and a
+/// CUDA one holds gigabytes. One this old is from such an update: no update
+/// runs for a day, so a live one's directory is never removed under it.
+#[cfg(unix)]
+const STALE_WORK_DIR: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove `.kwaainet-update-*` directories in `install_dir` last modified
+/// more than `max_age` ago. Symlinks and other entries are left alone.
+#[cfg(unix)]
+fn remove_stale_work_dirs(install_dir: &std::path::Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(install_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".kwaainet-update-")
+        {
+            continue;
+        }
+        // `DirEntry::metadata` does not follow symlinks.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let stale = meta.is_dir()
+            && meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > max_age);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+impl UpdateWorkDir {
+    fn new(install_dir: &std::path::Path) -> Result<Self> {
+        // Earlier versions extracted into these fixed names; never reused now.
+        for legacy in [".kwaainet-extract", ".kwaainet-cuda-extract"] {
+            let _ = std::fs::remove_dir_all(install_dir.join(legacy));
+        }
+        remove_stale_work_dirs(install_dir, STALE_WORK_DIR);
+        use std::os::unix::fs::PermissionsExt as _;
+        // tempfile gives directories the default mode (0755 under umask 022);
+        // ask for 0700, which the umask can only narrow.
+        let dir = tempfile::Builder::new()
+            .prefix(".kwaainet-update-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(install_dir)
+            .with_context(|| format!("Creating a work directory in {}", install_dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    /// Where the downloaded `.tar.xz` goes; `extract_archive_flat` writes the
+    /// decompressed tar beside it, so inside this directory too.
+    fn archive(&self) -> std::path::PathBuf {
+        self.0.path().join("update.tar.xz")
+    }
+
+    /// An empty directory for the extracted files.
+    fn extract_dir(&self) -> Result<std::path::PathBuf> {
+        let dir = self.0.path().join("x");
+        std::fs::create_dir(&dir)?;
+        Ok(dir)
+    }
 }
 
 /// `LD_LIBRARY_PATH` with `lib_dir` searched before what was already there.
@@ -791,7 +873,6 @@ fn lib_search_path(
 /// and `kwaainet` last, so an interrupted install never leaves a new binary
 /// without the libraries it needs.
 #[cfg(unix)]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn install_extracted(extracted: &std::path::Path, install_dir: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut entries = std::fs::read_dir(extracted)
@@ -801,14 +882,22 @@ fn install_extracted(extracted: &std::path::Path, install_dir: &std::path::Path)
     for entry in entries {
         let name = entry.file_name();
         let dest = install_dir.join(&name);
+        let name_str = name.to_string_lossy();
         // Write to a temp file then rename atomically to avoid ETXTBSY
         // (Linux won't let you overwrite a binary that is currently executing).
-        let tmp_dest = install_dir.join(format!(".{}.tmp", name.to_string_lossy()));
-        std::fs::copy(entry.path(), &tmp_dest)
-            .with_context(|| format!("Installing {} (staging)", name.to_string_lossy()))?;
-        let name_str = name.to_string_lossy();
+        // A random name, so two overlapping updates (the node's auto-update
+        // and a manual `kwaainet update`) never write into one staging file,
+        // and it is removed again if anything below fails.
+        let staged = tempfile::Builder::new()
+            .prefix(&format!(".{name_str}."))
+            .suffix(".tmp")
+            .tempfile_in(install_dir)
+            .with_context(|| format!("Installing {name_str} (staging)"))?;
+        // `fs::copy` also gives the staged file the source's permission bits.
+        std::fs::copy(entry.path(), staged.path())
+            .with_context(|| format!("Installing {name_str} (staging)"))?;
         if name_str == "kwaainet" {
-            std::fs::set_permissions(&tmp_dest, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o755))?;
         }
         // Unlink the destination first so rename() succeeds even when `dest`
         // is the currently-executing binary (some Linux kernels return ETXTBSY
@@ -816,14 +905,18 @@ fn install_extracted(extracted: &std::path::Path, install_dir: &std::path::Path)
         // inode stays alive until the process exits). The same holds for a
         // library the running binary has mapped.
         let _ = std::fs::remove_file(&dest);
-        std::fs::rename(&tmp_dest, &dest).with_context(|| {
-            format!(
-                "Installing {} ({} -> {})",
-                name_str,
-                tmp_dest.display(),
-                dest.display()
-            )
-        })?;
+        let tmp_dest = staged.path().to_path_buf();
+        staged
+            .persist(&dest)
+            .map_err(|e| e.error)
+            .with_context(|| {
+                format!(
+                    "Installing {} ({} -> {})",
+                    name_str,
+                    tmp_dest.display(),
+                    dest.display()
+                )
+            })?;
     }
     Ok(())
 }
@@ -1074,7 +1167,11 @@ pub fn packaged_install() -> Option<&'static str> {
 /// machine that also has the .deb cannot misfire.
 #[cfg(unix)]
 fn detect_packaged_install() -> Option<&'static str> {
-    if !is_packaged_exe_path(&current_exe_path()?) {
+    let exe = current_exe_path()?;
+    if is_homebrew_exe(&exe) {
+        return Some("brew");
+    }
+    if !is_packaged_exe_path(&exe) {
         return None;
     }
     parse_marker(&std::fs::read_to_string("/usr/lib/kwaainet/packaged").ok()?)
@@ -1088,6 +1185,25 @@ fn detect_packaged_install() -> Option<&'static str> {
 #[cfg_attr(not(unix), allow(dead_code))]
 fn is_packaged_exe_path(exe: &std::path::Path) -> bool {
     exe == std::path::Path::new("/usr/bin/kwaainet")
+}
+
+/// `bin/kwaainet` in Homebrew's prefix is a symlink into the Cellar, so the
+/// path is resolved before it is matched.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_homebrew_exe(exe: &std::path::Path) -> bool {
+    let real = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    is_homebrew_exe_path(&real)
+}
+
+/// A binary inside Homebrew's versioned keg (`…/Cellar/kwaainet/<ver>/bin/`),
+/// on macOS or Linuxbrew. A self-update would write into that keg behind
+/// Homebrew's back, so `brew upgrade` does it instead.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_homebrew_exe_path(exe: &std::path::Path) -> bool {
+    let parts: Vec<_> = exe.components().map(|c| c.as_os_str()).collect();
+    parts
+        .windows(2)
+        .any(|w| w[0] == "Cellar" && w[1] == "kwaainet")
 }
 
 /// Case-sensitive: anything but `deb`/`rpm` is not a package we know.
@@ -1143,6 +1259,7 @@ fn packaged_upgrade_command_for(packaged: Option<&str>, version: &str) -> Option
         "rpm" => Some(format!(
             "sudo rpm -U <the .rpm for v{version} from {RELEASE_PAGE}/v{version}>"
         )),
+        "brew" => Some("brew upgrade kwaainet".to_string()),
         _ => None,
     }
 }
@@ -1168,6 +1285,7 @@ pub fn packaged_remove_command() -> Option<&'static str> {
     match packaged_install()? {
         "deb" => Some("sudo apt remove kwaainet"),
         "rpm" => Some("sudo dnf remove kwaainet"),
+        "brew" => Some("brew uninstall kwaainet"),
         _ => None,
     }
 }
@@ -1280,6 +1398,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn dot_files(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_binary_is_installed_after_its_libraries() {
         let dir = tempfile::tempdir().unwrap();
@@ -1298,9 +1425,19 @@ mod tests {
             "old",
             "the new binary went in without its library"
         );
+        assert_eq!(
+            dot_files(&install),
+            Vec::<String>::new(),
+            "staging left after a failure"
+        );
 
         std::fs::remove_dir_all(install.join("libcublas.so.12")).unwrap();
         install_extracted(&extracted, &install).unwrap();
+        assert_eq!(
+            dot_files(&install),
+            Vec::<String>::new(),
+            "staging left after an install"
+        );
         assert_eq!(
             std::fs::read_to_string(install.join("kwaainet")).unwrap(),
             "new"
@@ -2190,5 +2327,393 @@ mod tests {
         let xz = dir.path().join("kwaainet.tar.xz");
         std::fs::write(&xz, b"this is not an xz stream").unwrap();
         extract_archive_flat(&xz, &dir.path().join("x"), |_| true).unwrap_err();
+    }
+
+    /// Running as root (or with CAP_DAC_OVERRIDE) makes every directory
+    /// writable, so rows that expect a refusal cannot be checked. Probed
+    /// rather than read from the uid, which is what a capability ignores.
+    #[cfg(unix)]
+    fn is_root() -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writes = std::fs::write(dir.path().join("probe"), b"").is_ok();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        writes
+    }
+
+    /// F-002: the download, the decompressed tar and the extracted files live
+    /// in a private (0700, random-named) directory beside the install, never
+    /// at a fixed name in the shared `/tmp`, and nothing is left behind.
+    #[cfg(unix)]
+    #[test]
+    fn update_work_dir_is_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let install = tempfile::tempdir().unwrap();
+        for legacy in [".kwaainet-extract", ".kwaainet-cuda-extract"] {
+            std::fs::create_dir(install.path().join(legacy)).unwrap();
+        }
+
+        let work = UpdateWorkDir::new(install.path()).unwrap();
+        let root = work.0.path().to_path_buf();
+        let archive = work.archive();
+        let extract = work.extract_dir().unwrap();
+        let second = UpdateWorkDir::new(install.path()).unwrap();
+
+        struct Row {
+            description: &'static str,
+            got: bool,
+            expected: bool,
+        }
+        let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+        let rows = [
+            Row {
+                description: "the work directory is beside the install",
+                got: root.parent() == Some(install.path()),
+                expected: true,
+            },
+            Row {
+                description: "the work directory is 0700",
+                got: mode == 0o700,
+                expected: true,
+            },
+            Row {
+                description: "the archive is inside the work directory",
+                got: archive.parent() == Some(root.as_path()),
+                expected: true,
+            },
+            Row {
+                description: "the decompressed tar lands inside it too",
+                got: archive.with_extension("tar").parent() == Some(root.as_path()),
+                expected: true,
+            },
+            Row {
+                description: "the extract directory starts empty",
+                got: std::fs::read_dir(&extract).unwrap().next().is_none(),
+                expected: true,
+            },
+            Row {
+                description: "two updates get different names",
+                got: second.0.path() != root,
+                expected: true,
+            },
+            Row {
+                description: "legacy fixed-name extract directories are removed",
+                got: install.path().join(".kwaainet-extract").exists()
+                    || install.path().join(".kwaainet-cuda-extract").exists(),
+                expected: false,
+            },
+        ];
+        for row in rows {
+            assert_eq!(row.got, row.expected, "{}", row.description);
+        }
+
+        std::fs::write(&archive, b"download").unwrap();
+        std::fs::write(extract.join("kwaainet"), b"binary").unwrap();
+        drop(work);
+        drop(second);
+        let left: Vec<_> = std::fs::read_dir(install.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "left behind after drop: {left:?}");
+    }
+
+    /// The work directory cannot be made in an install directory we cannot
+    /// write; that is an error, not a fallback to `/tmp`.
+    #[cfg(unix)]
+    #[test]
+    fn update_work_dir_in_an_unwritable_dir_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if is_root() {
+            return;
+        }
+        let install = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(install.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let got = UpdateWorkDir::new(install.path());
+        std::fs::set_permissions(install.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(got.is_err());
+    }
+
+    /// Writability is tried, not read from the mode bits: a 0755 directory
+    /// owned by someone else is not ours to write.
+    #[cfg(unix)]
+    #[test]
+    fn dir_is_writable_table() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        let writable = base.path().join("writable");
+        std::fs::create_dir(&writable).unwrap();
+        let read_only = base.path().join("read-only");
+        std::fs::create_dir(&read_only).unwrap();
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let file = base.path().join("a-file");
+        std::fs::write(&file, b"").unwrap();
+
+        struct Case {
+            description: &'static str,
+            dir: PathBuf,
+            expected: bool,
+            /// Root writes anywhere; skip the row then.
+            needs_non_root: bool,
+        }
+        let cases = [
+            Case {
+                description: "a directory we own",
+                dir: writable.clone(),
+                expected: true,
+                needs_non_root: false,
+            },
+            Case {
+                description: "0555, whose mode bits say read-only",
+                dir: read_only.clone(),
+                expected: false,
+                needs_non_root: true,
+            },
+            Case {
+                description: "root-owned 0755 /usr/bin (readonly() said writable)",
+                dir: PathBuf::from("/usr/bin"),
+                expected: false,
+                needs_non_root: true,
+            },
+            Case {
+                description: "a missing directory",
+                dir: base.path().join("missing"),
+                expected: false,
+                needs_non_root: false,
+            },
+            Case {
+                description: "a file, not a directory",
+                dir: file.clone(),
+                expected: false,
+                needs_non_root: false,
+            },
+        ];
+        for case in cases {
+            if case.needs_non_root && is_root() {
+                continue;
+            }
+            if !case.dir.exists() && case.description.contains("/usr/bin") {
+                continue; // NixOS and minimal containers may lack it
+            }
+            assert_eq!(
+                dir_is_writable(&case.dir),
+                case.expected,
+                "{}",
+                case.description
+            );
+        }
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&writable).unwrap().collect();
+        assert!(left.is_empty(), "the probe file was left behind");
+    }
+
+    #[test]
+    fn homebrew_exe_path_table() {
+        struct Case {
+            description: &'static str,
+            path: &'static str,
+            expected: bool,
+        }
+        let cases = [
+            Case {
+                description: "Apple Silicon keg",
+                path: "/opt/homebrew/Cellar/kwaainet/0.7.7/bin/kwaainet",
+                expected: true,
+            },
+            Case {
+                description: "Intel macOS keg",
+                path: "/usr/local/Cellar/kwaainet/0.7.7/bin/kwaainet",
+                expected: true,
+            },
+            Case {
+                description: "Linuxbrew keg",
+                path: "/home/linuxbrew/.linuxbrew/Cellar/kwaainet/0.7.7/bin/kwaainet",
+                expected: true,
+            },
+            Case {
+                description: "the unresolved bin/ symlink (detection canonicalizes first)",
+                path: "/opt/homebrew/bin/kwaainet",
+                expected: false,
+            },
+            Case {
+                description: "another formula's keg",
+                path: "/opt/homebrew/Cellar/other/1.0/bin/kwaainet",
+                expected: false,
+            },
+            Case {
+                description: "a look-alike directory name",
+                path: "/home/u/Cellar-kwaainet/bin/kwaainet",
+                expected: false,
+            },
+            Case {
+                description: "case matters: cellar",
+                path: "/opt/homebrew/cellar/kwaainet/0.7.7/bin/kwaainet",
+                expected: false,
+            },
+            Case {
+                description: "a tarball install",
+                path: "/home/u/.cargo/bin/kwaainet",
+                expected: false,
+            },
+            Case {
+                description: "the .deb install",
+                path: "/usr/bin/kwaainet",
+                expected: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                is_homebrew_exe_path(std::path::Path::new(case.path)),
+                case.expected,
+                "{}",
+                case.description
+            );
+        }
+    }
+
+    /// A Homebrew install is upgraded and removed by brew, never in place.
+    #[test]
+    fn homebrew_install_defers_to_brew() {
+        for check in [false, true] {
+            assert_eq!(
+                next_step(Some("brew"), check, "0.7.8"),
+                NextStep::PackageManager("brew upgrade kwaainet".to_string()),
+                "check={check}"
+            );
+        }
+        assert!(update_hint(Some("brew"), "0.7.8").contains("for the upgrade command"));
+    }
+
+    /// A work directory left by a killed update is removed by the next one,
+    /// once it is old enough that no live update can own it.
+    #[cfg(unix)]
+    #[test]
+    fn stale_work_dirs_table() {
+        let install = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let age = |path: &std::path::Path, by: std::time::Duration| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - by)
+                .unwrap();
+        };
+        let p = |name: &str| install.path().join(name);
+        std::fs::create_dir(p(".kwaainet-update-old")).unwrap();
+        std::fs::write(p(".kwaainet-update-old").join("update.tar.xz"), b"x").unwrap();
+        age(&p(".kwaainet-update-old"), 2 * day);
+        std::fs::create_dir(p(".kwaainet-update-live")).unwrap();
+        age(&p(".kwaainet-update-live"), day / 2);
+        std::fs::create_dir(p(".other-old")).unwrap();
+        age(&p(".other-old"), 2 * day);
+        std::fs::write(p(".kwaainet-update-file"), b"x").unwrap();
+        age(&p(".kwaainet-update-file"), 2 * day);
+        let target = outside.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        age(&target, 2 * day);
+        std::os::unix::fs::symlink(&target, p(".kwaainet-update-link")).unwrap();
+
+        remove_stale_work_dirs(install.path(), day);
+
+        struct Row {
+            description: &'static str,
+            got: bool,
+            expected: bool,
+        }
+        let rows = [
+            Row {
+                description: "an old work directory is removed",
+                got: p(".kwaainet-update-old").exists(),
+                expected: false,
+            },
+            Row {
+                description: "a recent work directory is kept",
+                got: p(".kwaainet-update-live").exists(),
+                expected: true,
+            },
+            Row {
+                description: "an old directory with another name is kept",
+                got: p(".other-old").exists(),
+                expected: true,
+            },
+            Row {
+                description: "an old file with the prefix is kept",
+                got: p(".kwaainet-update-file").exists(),
+                expected: true,
+            },
+            Row {
+                description: "a symlink with the prefix is kept",
+                got: p(".kwaainet-update-link").symlink_metadata().is_ok(),
+                expected: true,
+            },
+            Row {
+                description: "the symlink's old target is not touched",
+                got: target.exists(),
+                expected: true,
+            },
+        ];
+        for row in rows {
+            assert_eq!(row.got, row.expected, "{}", row.description);
+        }
+
+        // `UpdateWorkDir::new` runs the sweep.
+        age(&p(".kwaainet-update-live"), 2 * day);
+        let _work = UpdateWorkDir::new(install.path()).unwrap();
+        assert!(
+            !p(".kwaainet-update-live").exists(),
+            "UpdateWorkDir::new left a stale work directory"
+        );
+    }
+
+    /// Detection resolves Homebrew's `bin/` symlink into the Cellar.
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_symlink_is_resolved() {
+        let prefix = tempfile::tempdir().unwrap();
+        let keg_bin = prefix.path().join("Cellar/kwaainet/0.7.7/bin");
+        std::fs::create_dir_all(&keg_bin).unwrap();
+        std::fs::write(keg_bin.join("kwaainet"), b"").unwrap();
+        std::fs::create_dir(prefix.path().join("bin")).unwrap();
+        let link = prefix.path().join("bin/kwaainet");
+        std::os::unix::fs::symlink(keg_bin.join("kwaainet"), &link).unwrap();
+        let plain = prefix.path().join("bin/other");
+        std::fs::write(&plain, b"").unwrap();
+
+        struct Case {
+            description: &'static str,
+            path: std::path::PathBuf,
+            expected: bool,
+        }
+        let cases = [
+            Case {
+                description: "bin/ symlink into the keg",
+                path: link,
+                expected: true,
+            },
+            Case {
+                description: "the keg binary itself",
+                path: keg_bin.join("kwaainet"),
+                expected: true,
+            },
+            Case {
+                description: "a plain file outside the Cellar",
+                path: plain,
+                expected: false,
+            },
+            Case {
+                description: "a path that does not exist",
+                path: prefix.path().join("missing"),
+                expected: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                is_homebrew_exe(&case.path),
+                case.expected,
+                "{}",
+                case.description
+            );
+        }
     }
 }

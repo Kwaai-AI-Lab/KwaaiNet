@@ -879,7 +879,7 @@ async fn main() -> Result<()> {
                         updater::next_step(updater::packaged_install(), args.check, &info.version);
                     if let updater::NextStep::PackageManager(cmd) = step {
                         print_info(
-                            "This kwaainet came from a system package, so it is upgraded there:",
+                            "This kwaainet came from a package manager, so it is upgraded there:",
                         );
                         println!("    {cmd}");
                     } else if step == updater::NextStep::CheckOnly {
