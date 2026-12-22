@@ -14,6 +14,8 @@ use futures::future::BoxFuture;
 use kwaai_p2p_daemon::P2PClient;
 use tracing::{debug, info, warn};
 
+use crate::peer_rpc::PeerRpc;
+
 use super::wire::*;
 use crate::block_rpc::{
     run_inference_request, InferenceRequest, InferenceResponse, LoadedShard, PayloadType,
@@ -39,7 +41,9 @@ pub trait Unary: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Vec<u8>>>;
 }
 
-impl Unary for P2PClient {
+/// Every [`PeerRpc`] is a [`Unary`]: the node's own handle in the daemon, the
+/// socket client in the `shard serve` child.
+impl<P: PeerRpc> Unary for P {
     fn call<'a>(
         &'a self,
         peer: &'a [u8],
@@ -47,9 +51,8 @@ impl Unary for P2PClient {
         data: Vec<u8>,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            self.call_unary_handler(peer, proto, &data)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e:#}"))
+            let peer = PeerId::from_bytes(peer).context("invalid peer id")?;
+            self.call_unary(&peer, proto, &data).await
         })
     }
 }

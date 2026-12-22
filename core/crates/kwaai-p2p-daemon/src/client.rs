@@ -108,6 +108,15 @@ impl P2PClient {
         })
     }
 
+    /// The control-socket address this client was connected with.
+    ///
+    /// For a caller that needs a second, independent connection to the *same*
+    /// daemon — one whose lifetime owns a set of unary handlers — rather than
+    /// working the address out again from the environment.
+    pub fn daemon_addr(&self) -> &str {
+        &self.daemon_addr
+    }
+
     async fn connect_stream(addr: &str) -> Result<DaemonStream> {
         // Parse multiaddr to get the actual address
         // For simplicity, we'll support:

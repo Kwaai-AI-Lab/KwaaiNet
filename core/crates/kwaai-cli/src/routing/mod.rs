@@ -9,9 +9,9 @@ mod star;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use crate::peer_rpc::PeerRpc;
 use anyhow::Result;
 use kwaai_inference::kv::{KvExpect, KvState};
-use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 
 use self::forward_chain::ChainOriginator;
@@ -54,10 +54,10 @@ pub enum Router {
 impl Router {
     /// A chain the node cannot set up degrades to star with a warning rather
     /// than failing the run.
-    pub async fn open(mode: RouteMode, our_peer_id: &PeerId) -> Self {
+    pub async fn open<P: PeerRpc>(mode: RouteMode, rpc: &P, our_peer_id: &PeerId) -> Self {
         match mode {
             RouteMode::Star => Self::Star,
-            RouteMode::Chain => match ChainOriginator::open(our_peer_id).await {
+            RouteMode::Chain => match ChainOriginator::open(rpc, our_peer_id).await {
                 Ok(o) => Self::Chain(o),
                 Err(e) => {
                     print_warning(&format!("forward chain unavailable ({e:#}) — using star"));
@@ -81,9 +81,9 @@ impl Router {
     /// Run one token step. Same contract as [`forward_through_chain`]; a
     /// forward chain carries decode steps only.
     #[allow(clippy::too_many_arguments)]
-    pub async fn forward(
+    pub async fn forward<P: PeerRpc>(
         &mut self,
-        client: &mut P2PClient,
+        client: &mut P,
         chain: &[BlockServerEntry],
         total_blocks: usize,
         session_id: u64,
@@ -117,9 +117,9 @@ impl Router {
     /// [`Router::forward`], attaching `kv.expect` per hop and collecting each
     /// hop's reported state into `kv.reported`. A step expecting state goes star.
     #[allow(clippy::too_many_arguments)]
-    pub async fn forward_kv(
+    pub async fn forward_kv<P: PeerRpc>(
         &mut self,
-        client: &mut P2PClient,
+        client: &mut P,
         chain: &[BlockServerEntry],
         total_blocks: usize,
         session_id: u64,

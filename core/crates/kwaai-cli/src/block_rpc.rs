@@ -28,7 +28,6 @@ use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use kwaai_inference::kv::{KvState, KvStep};
 use kwaai_inference::TransformerShard;
-use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -369,12 +368,11 @@ pub fn bytes_to_token_ids(bytes: &[u8]) -> Result<Vec<u32>> {
 /// `peer_id_bytes` should be obtained via `peer.to_bytes()` from a `libp2p::PeerId`.
 /// Transient stream errors ("stream reset", "early eof", "connection closed") are
 /// retried up to 2 times with 200 ms / 400 ms back-off before returning failure.
-pub async fn call_block_forward(
-    client: &P2PClient,
+pub async fn call_block_forward<P: crate::peer_rpc::PeerRpc + ?Sized>(
+    client: &P,
     peer_id: &PeerId,
     request: &InferenceRequest,
 ) -> Result<InferenceResponse> {
-    let peer_bytes = peer_id.to_bytes();
     let req_bytes = rmp_serde::to_vec_named(request).context("serialise InferenceRequest")?;
 
     debug!(
@@ -400,7 +398,7 @@ pub async fn call_block_forward(
         }
 
         let resp_bytes = match client
-            .call_unary_handler(&peer_bytes, INFERENCE_PROTO, &req_bytes)
+            .call_unary(peer_id, INFERENCE_PROTO, &req_bytes)
             .await
         {
             Ok(b) => b,
@@ -438,7 +436,7 @@ pub async fn call_block_forward(
 // ── Server handler factory ────────────────────────────────────────────────────
 
 /// Build a unary handler function suitable for
-/// [`P2PClient::add_unary_handler`] that dispatches incoming activation
+/// [`kwaai_p2p_daemon::P2PClient::add_unary_handler`] that dispatches incoming activation
 /// tensors through the local shard.
 ///
 /// Accepts a [`ShardCell`] instead of a bare `Arc<TransformerShard>`.

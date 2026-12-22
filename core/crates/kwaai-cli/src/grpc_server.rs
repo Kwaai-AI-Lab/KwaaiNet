@@ -372,6 +372,7 @@ impl KwaaiNet for KwaaiNetService {
                             id,
                             req,
                             conversations.clone(),
+                            net_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -383,6 +384,7 @@ impl KwaaiNet for KwaaiNetService {
                             id,
                             req,
                             cfg.clone(),
+                            net_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -394,6 +396,7 @@ impl KwaaiNet for KwaaiNetService {
                             id,
                             req,
                             cfg.clone(),
+                            net_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -718,6 +721,10 @@ fn cache_report_to_proto(
 /// grep the human message). Falls back to `Internal` for genuinely
 /// unknown failures.
 fn classify_shard_error(msg: &str) -> ErrorCode {
+    // The node's swarm handle is not attached yet: retryable.
+    if msg.contains(P2P_STARTING) {
+        return ErrorCode::Unavailable;
+    }
     // 30s-wait timeout exhausted without any peer announcing the model.
     if msg.contains("no peers serving model") {
         return ErrorCode::NoPeersForModel;
@@ -2080,6 +2087,7 @@ async fn spawn_session_shard_run(
     id: u64,
     req: ShardRunRequest,
     conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2096,6 +2104,15 @@ async fn spawn_session_shard_run(
             return;
         }
     };
+
+    // The run drives this node's own swarm directly. The slot fills as the
+    // node starts; an empty one fails the run after its Resolved event, where
+    // an unreachable daemon socket used to.
+    let handle = net
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!(P2P_STARTING));
 
     // Register the cancel channel up-front so a Cancel arriving immediately
     // after this frame still finds an entry to fire.
@@ -2120,7 +2137,7 @@ async fn spawn_session_shard_run(
     tokio::spawn(async move {
         use futures::StreamExt as _;
 
-        let mut stream = Box::pin(crate::shard_cmd::run_streaming(opts));
+        let mut stream = Box::pin(crate::shard_cmd::run_streaming(handle, opts));
 
         loop {
             tokio::select! {
@@ -2217,6 +2234,27 @@ async fn spawn_session_shard_run(
     });
 }
 
+/// What a p2p-backed op answers while the node's handle slot is still empty.
+const P2P_STARTING: &str = "p2p node is still starting; retry shortly";
+
+/// The node handle, our peer id and the bootstrap set a discovery round
+/// needs, or `None` while the node is still starting.
+///
+/// Direct calls on the daemon's own swarm: nothing here dials the control
+/// socket, so the round is neither framed nor sent back to this process.
+async fn discovery_target(
+    net: &RwLock<Option<NetworkHandle>>,
+    cfg: &KwaaiNetConfig,
+) -> Option<(NetworkHandle, libp2p::PeerId, Vec<String>)> {
+    let handle = net.read().await.clone()?;
+    let our_peer_id = handle.peer_id();
+    Some((
+        handle,
+        our_peer_id,
+        crate::shard_cmd::discovery_bootstrap_peers(cfg),
+    ))
+}
+
 /// Refresh cadence for block-coverage subscriptions when the client
 /// doesn't ask for a specific interval. Mirrors the map's DHT crawler.
 const DEFAULT_COVERAGE_INTERVAL_SECS: u64 = 5;
@@ -2272,6 +2310,7 @@ async fn spawn_session_block_coverage(
     id: u64,
     req: BlockCoverageRequest,
     cfg: Arc<KwaaiNetConfig>,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2299,11 +2338,10 @@ async fn spawn_session_block_coverage(
             DEFAULT_COVERAGE_INTERVAL_SECS
         };
 
-        // The gRPC server binds before p2pd is up during daemon startup,
-        // so the p2pd connection is (re)established lazily: a one-shot
+        // The gRPC server binds before the p2p node is up during daemon
+        // startup, so the node's handle is picked up lazily: a one-shot
         // fetch fails fast, a subscription just retries next tick.
-        let mut discovery: Option<(kwaai_p2p_daemon::P2PClient, libp2p::PeerId, Vec<String>)> =
-            None;
+        let mut discovery: Option<(NetworkHandle, libp2p::PeerId, Vec<String>)> = None;
 
         // Identity of the last snapshot actually sent, and when it went
         // out — together these drive the change/heartbeat decision below.
@@ -2312,20 +2350,16 @@ async fn spawn_session_block_coverage(
 
         loop {
             if discovery.is_none() {
-                match crate::shard_cmd::connect_for_discovery(&cfg).await {
-                    Ok(conn) => discovery = Some(conn),
-                    Err(e) if !req.subscribe => {
+                match discovery_target(&net, &cfg).await {
+                    Some(target) => discovery = Some(target),
+                    None if !req.subscribe => {
                         let _ = out_tx
-                            .send(Ok(error_frame(
-                                id,
-                                ErrorCode::Unavailable,
-                                &format!("{e:#}"),
-                            )))
+                            .send(Ok(error_frame(id, ErrorCode::Unavailable, P2P_STARTING)))
                             .await;
                         break;
                     }
-                    Err(e) => {
-                        tracing::debug!(id, "block coverage: p2pd not reachable yet: {e:#}");
+                    None => {
+                        tracing::debug!(id, "block coverage: p2p node not up yet");
                     }
                 }
             }
@@ -2530,6 +2564,7 @@ async fn spawn_session_storage_discovery(
     id: u64,
     req: StorageDiscoveryRequest,
     cfg: Arc<KwaaiNetConfig>,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2548,11 +2583,10 @@ async fn spawn_session_storage_discovery(
             DEFAULT_STORAGE_INTERVAL_SECS
         };
 
-        // As with block coverage, the gRPC server binds before p2pd is
-        // up, so the connection is established lazily: a one-shot fails
+        // As with block coverage, the gRPC server binds before the p2p
+        // node is up, so its handle is picked up lazily: a one-shot fails
         // fast, a subscription retries on the next tick.
-        let mut discovery: Option<(kwaai_p2p_daemon::P2PClient, libp2p::PeerId, Vec<String>)> =
-            None;
+        let mut discovery: Option<(NetworkHandle, libp2p::PeerId, Vec<String>)> = None;
 
         // Identity of the last resolved snapshot actually sent, and when
         // it went out — together these drive the change/heartbeat
@@ -2563,20 +2597,16 @@ async fn spawn_session_storage_discovery(
 
         loop {
             if discovery.is_none() {
-                match crate::shard_cmd::connect_for_discovery(&cfg).await {
-                    Ok(conn) => discovery = Some(conn),
-                    Err(e) if !req.subscribe => {
+                match discovery_target(&net, &cfg).await {
+                    Some(target) => discovery = Some(target),
+                    None if !req.subscribe => {
                         let _ = out_tx
-                            .send(Ok(error_frame(
-                                id,
-                                ErrorCode::Unavailable,
-                                &format!("{e:#}"),
-                            )))
+                            .send(Ok(error_frame(id, ErrorCode::Unavailable, P2P_STARTING)))
                             .await;
                         break;
                     }
-                    Err(e) => {
-                        tracing::debug!(id, "storage discovery: p2pd not reachable yet: {e:#}");
+                    None => {
+                        tracing::debug!(id, "storage discovery: p2p node not up yet");
                     }
                 }
             }
@@ -2660,8 +2690,8 @@ async fn spawn_session_storage_discovery(
                         }
                     }
                     Err(e) => {
-                        // The p2pd handle may be stale (daemon restarted);
-                        // drop it so the next tick reconnects.
+                        // Drop the handle so the next tick picks it up
+                        // afresh from the slot.
                         client_died = true;
                         if !req.subscribe {
                             let _ = out_tx
@@ -2762,7 +2792,7 @@ fn build_storage_peers(
 /// then costs about one timeout rather than one per unreachable node,
 /// which matters because unreachable nodes are the common case on a
 /// NAT-heavy network.
-async fn probe_storage_peers(client: &kwaai_p2p_daemon::P2PClient, peers: &mut [StoragePeer]) {
+async fn probe_storage_peers<P: crate::peer_rpc::PeerRpc>(client: &P, peers: &mut [StoragePeer]) {
     let probes = peers.iter().map(|peer| {
         let parsed = peer.peer_id.parse::<libp2p::PeerId>();
         async move {
