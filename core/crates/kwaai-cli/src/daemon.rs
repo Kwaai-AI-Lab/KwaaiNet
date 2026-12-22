@@ -40,6 +40,10 @@ pub struct DaemonManager {
     pub status_file: PathBuf,
 }
 
+/// How long `kwaainet stop` waits after SIGTERM before it kills the node.
+/// The node's own shutdown budgets (`node_native`) are asserted to fit in it.
+pub(crate) const NODE_STOP_GRACE: Duration = Duration::from_secs(10);
+
 impl DaemonManager {
     pub fn new() -> Self {
         let run = run_dir();
@@ -218,12 +222,13 @@ impl DaemonManager {
     // Stop
     // -----------------------------------------------------------------------
 
-    /// SIGTERM, up to 10 s for the node's own shutdown (DHT unannounce, its
-    /// children), then SIGKILL. On Windows a hard kill: see [`stop_pid`].
+    /// SIGTERM, up to [`NODE_STOP_GRACE`] for the node's own shutdown (DHT
+    /// unannounce, its children), then SIGKILL. On Windows a hard kill: see
+    /// [`stop_pid`].
     pub fn stop_process(&self) -> Result<()> {
         let pid = self.read_pid().context("No daemon is running")?;
         info!("Stopping daemon PID {}", pid);
-        stop_pid(pid, Duration::from_secs(10));
+        stop_pid(pid, NODE_STOP_GRACE);
         self.remove_pid();
         Ok(())
     }

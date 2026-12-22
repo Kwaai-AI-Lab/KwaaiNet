@@ -71,9 +71,10 @@ use crate::node::SigHup;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long shutdown may take, from the end of the event loop, before it stops
-/// waiting for an update that is past its download. `kwaainet stop` kills the node 10 s after
-/// SIGTERM.
+/// waiting for an update that is past its download. `kwaainet stop` kills the
+/// node [`crate::daemon::NODE_STOP_GRACE`] after SIGTERM.
 const UPDATE_STOP_GRACE: Duration = Duration::from_secs(8);
+const _: () = assert!(UPDATE_STOP_GRACE.as_secs() < crate::daemon::NODE_STOP_GRACE.as_secs());
 
 /// How long shutdown spends retracting this node's records.
 ///
@@ -438,6 +439,30 @@ impl NativeNode {
     }
 }
 
+/// Retract this node's records, giving up after `grace`; returns whether the
+/// retraction finished.
+///
+/// Dropping the unannounce on timeout strands nothing: it writes the
+/// tombstones into our own storage before `deliver`, and holds no lock or
+/// half-written state across its awaits.
+async fn unannounce_within(
+    node: &NativeNode,
+    ctx: &AnnounceContext<'_>,
+    server_info: &DHTServerInfo,
+    bootstrap_peers: &[String],
+    grace: Duration,
+) -> bool {
+    let unannounce = node.unannounce(ctx, server_info, bootstrap_peers);
+    let finished = tokio::time::timeout(grace, unannounce).await.is_ok();
+    if !finished {
+        warn!(
+            "Unannounce did not finish within {} s; the records will expire on their own",
+            grace.as_secs()
+        );
+    }
+    finished
+}
+
 /// Run the node on the native stack: start everything, announce, then serve
 /// until a shutdown signal.
 ///
@@ -785,16 +810,7 @@ pub async fn run_native_node(
     // nothing to retract.
     if config.announce_self {
         info!("Unannouncing from DHT...");
-        let unannounce = node.unannounce(&ctx, &server_info, bootstrap_peers);
-        if tokio::time::timeout(UNANNOUNCE_GRACE, unannounce)
-            .await
-            .is_err()
-        {
-            warn!(
-                "Unannounce did not finish within {} s; the records will expire on their own",
-                UNANNOUNCE_GRACE.as_secs()
-            );
-        }
+        unannounce_within(&node, &ctx, &server_info, bootstrap_peers, UNANNOUNCE_GRACE).await;
     }
     node.shutdown().await;
 
@@ -1082,6 +1098,25 @@ mod tests {
         ]
     }
 
+    /// `KWAAINET_SOCKET` is process-global and each node binds a control socket
+    /// from it, so the tests that start a node take turns.
+    static NODE_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Point the control socket into `home` for a node started in a test.
+    fn set_test_socket(home: &std::path::Path) {
+        // `control_socket_addr` wraps a path in `/unix/…` only on POSIX; on
+        // Windows the variable must already be a multiaddr, and a Unix one
+        // cannot bind there. Port 0 keeps parallel test binaries from
+        // colliding.
+        #[cfg(unix)]
+        std::env::set_var("KWAAINET_SOCKET", home.join("node.sock"));
+        #[cfg(not(unix))]
+        {
+            let _ = home;
+            std::env::set_var("KWAAINET_SOCKET", "/ip4/127.0.0.1/tcp/0");
+        }
+    }
+
     /// Nothing is findable in a node's own storage under any key it would have
     /// announced.
     fn storage_has_nothing_under(storage: &DHTStorage, keys: &[String]) -> bool {
@@ -1125,16 +1160,10 @@ mod tests {
         // ── announce_self = true: an ordinary node still publishes ──────────
         // Without this half, the assertions above would pass just as happily
         // against an announce path that was broken outright.
+        let _env = NODE_ENV.lock().await;
         let home = tempfile::tempdir().expect("tmpdir");
         let config = seed_like_config(true, home.path());
-        // `control_socket_addr` wraps a path in `/unix/…` only on POSIX; on
-        // Windows the variable must already be a multiaddr, and a Unix one
-        // cannot bind there. Port 0 keeps parallel test binaries from
-        // colliding.
-        #[cfg(unix)]
-        std::env::set_var("KWAAINET_SOCKET", home.path().join("node.sock"));
-        #[cfg(not(unix))]
-        std::env::set_var("KWAAINET_SOCKET", "/ip4/127.0.0.1/tcp/0");
+        set_test_socket(home.path());
         kwaai_p2p::identity::generate_keypair(config.identity_key.as_ref().unwrap())
             .expect("the fixture key must generate");
 
@@ -1167,6 +1196,93 @@ mod tests {
             !storage_has_nothing_under(&node.storage, &announced_keys(&config)),
             "an announcing node must write its own records into its storage"
         );
+
+        node.shutdown().await;
+        std::env::remove_var("KWAAINET_SOCKET");
+    }
+
+    /// #377: a bootstrap peer that accepts TCP and never speaks stalls
+    /// `deliver` for a request timeout per record. Shutdown's unannounce must
+    /// give up at its grace, not wait that out, and the tombstones must still
+    /// be in the node's own storage.
+    ///
+    /// The peer is a plain loopback listener: nothing leaves the machine.
+    #[tokio::test]
+    async fn unannounce_gives_up_at_its_grace_against_a_silent_peer() {
+        // Accept and hold every connection, never writing a byte.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let silent_port = silent.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in silent.incoming().flatten() {
+                held.push(conn);
+            }
+        });
+        let silent_peer = format!("/ip4/127.0.0.1/tcp/{silent_port}/p2p/{}", PeerId::random());
+        let bootstrap_peers = vec![silent_peer];
+
+        let _env = NODE_ENV.lock().await;
+        let home = tempfile::tempdir().expect("tmpdir");
+        let config = seed_like_config(true, home.path());
+        set_test_socket(home.path());
+        kwaai_p2p::identity::generate_keypair(config.identity_key.as_ref().unwrap())
+            .expect("the fixture key must generate");
+        let node = NativeNode::start(&config, &bootstrap_peers)
+            .await
+            .expect("the node must start");
+
+        let prefix = config.effective_dht_prefix();
+        let ctx = AnnounceContext {
+            peer_id: node.peer_id,
+            prefix: &prefix,
+            repository: "https://huggingface.co/Qwen/Qwen3-8B",
+            total_blocks: 32,
+        };
+        let server_info = DHTServerInfo::new(
+            config.start_block() as i32,
+            config.effective_end_block() as i32,
+            "node-under-test",
+            false,
+            0.0,
+            Vec::new(),
+            None,
+            node.peer_id.to_base58(),
+        );
+        assert!(
+            storage_has_nothing_under(&node.storage, &announced_keys(&config)),
+            "the node's storage must start empty for the tombstone check to mean anything"
+        );
+
+        let grace = Duration::from_secs(1);
+        let started = std::time::Instant::now();
+        let finished = unannounce_within(&node, &ctx, &server_info, &bootstrap_peers, grace).await;
+        let took = started.elapsed();
+
+        struct Row {
+            description: &'static str,
+            got: bool,
+            expected: bool,
+        }
+        let rows = [
+            Row {
+                description: "the silent peer kept deliver from finishing",
+                got: finished,
+                expected: false,
+            },
+            Row {
+                description: "it gave up within a second of its grace",
+                got: took < grace + Duration::from_secs(1),
+                expected: true,
+            },
+            Row {
+                description: "the tombstones are in the node's own storage",
+                got: storage_has_nothing_under(&node.storage, &announced_keys(&config)),
+                expected: false,
+            },
+        ];
+        for row in rows {
+            assert_eq!(row.got, row.expected, "{} (took {took:?})", row.description);
+        }
 
         node.shutdown().await;
         std::env::remove_var("KWAAINET_SOCKET");
