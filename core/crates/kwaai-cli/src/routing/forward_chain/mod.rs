@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::peer_rpc::{CallerHandler, PeerRpc, UnaryRegistration};
 use anyhow::{anyhow, Context, Result};
-use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 use tokio::sync::oneshot;
 
@@ -27,8 +27,7 @@ use crate::block_rpc::{InferenceRequest, InferenceResponse, ResponseType};
 use crate::display::print_warning;
 use crate::reputation::ReputationStore;
 use crate::shard_cmd::{
-    daemon_socket, emit_progress, BlockServerEntry, InferenceProgress, ProgressPhase, ProgressSink,
-    TokenContext,
+    emit_progress, BlockServerEntry, InferenceProgress, ProgressPhase, ProgressSink, TokenContext,
 };
 
 /// How long one hop of a decode step may take before the originator stops
@@ -46,10 +45,10 @@ struct Waiting {
 
 type Pending = Arc<Mutex<HashMap<u64, Waiting>>>;
 
-/// One run's forward-chain state. Its own daemon connection owns the return
-/// handler, so dropping this releases it.
+/// One run's forward-chain state. It owns the registration of the run's
+/// return handler, so dropping this releases it.
 pub struct ChainOriginator {
-    _returns: P2PClient,
+    _returns: UnaryRegistration,
     return_proto: String,
     origin: Vec<u8>,
     nonce: [u8; 16],
@@ -62,10 +61,10 @@ pub struct ChainOriginator {
 }
 
 impl ChainOriginator {
-    pub async fn open(origin: &PeerId) -> Result<Self> {
-        let client = P2PClient::connect(&daemon_socket())
-            .await
-            .context("connect forward-chain return client")?;
+    /// Serve this run's `/kwaai/inference-result/1.0.0/<tag>` return protocol
+    /// on `rpc`'s node — directly on the swarm in the daemon, on a dedicated
+    /// control-socket connection from another process.
+    pub async fn open<P: PeerRpc>(rpc: &P, origin: &PeerId) -> Result<Self> {
         let pending = Pending::default();
         let mut tag = [0u8; 8];
         let mut nonce = [0u8; 16];
@@ -73,25 +72,18 @@ impl ChainOriginator {
         getrandom::getrandom(&mut nonce).context("forward-chain nonce")?;
         let return_proto = result_proto(u64::from_le_bytes(tag));
         let p = pending.clone();
-        client
-            .add_unary_handler_with_caller(
-                &return_proto,
-                move |caller: Vec<u8>, data: Vec<u8>| {
-                    let ack = accept_result(&p, &nonce, &caller, &data);
-                    async move {
-                        rmp_serde::to_vec_named(&ack).map_err(|e| {
-                            kwaai_p2p_daemon::error::Error::Protocol(format!(
-                                "serialise ChainAck: {e}"
-                            ))
-                        })
-                    }
-                },
-                false,
-            )
+        let handler: CallerHandler = Arc::new(move |caller: Vec<u8>, data: Vec<u8>| {
+            let ack = accept_result(&p, &nonce, &caller, &data);
+            Box::pin(async move {
+                rmp_serde::to_vec_named(&ack).map_err(|e| format!("serialise ChainAck: {e}"))
+            })
+        });
+        let returns = rpc
+            .serve_unary_with_caller(&return_proto, handler)
             .await
             .context("register forward-chain return handler")?;
         Ok(Self {
-            _returns: client,
+            _returns: returns,
             return_proto,
             origin: origin.to_bytes(),
             nonce,
@@ -111,9 +103,9 @@ impl ChainOriginator {
 
     /// One decode step as a forward chain along `chain`, the pinned path.
     #[allow(clippy::too_many_arguments)]
-    pub async fn step(
+    pub async fn step<P: PeerRpc>(
         &mut self,
-        client: &mut P2PClient,
+        client: &mut P,
         chain: &[BlockServerEntry],
         total_blocks: usize,
         session_id: u64,

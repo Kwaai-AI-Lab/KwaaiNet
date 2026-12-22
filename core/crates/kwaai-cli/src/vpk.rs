@@ -10,6 +10,7 @@
 use anyhow::{Context, Result};
 use std::time::Duration;
 
+use crate::peer_rpc::PeerRpc;
 use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
 use kwaai_p2p::NetworkConfig;
 use kwaai_p2p_daemon::P2PClient;
@@ -527,8 +528,8 @@ pub const VPK_NODES_DHT_KEY: &str = "_kwaai.vpk.nodes";
 /// Individual bootstrap failures are skipped rather than propagated:
 /// one unreachable bootstrap should not blank out a registry the other
 /// can still answer for.
-pub async fn discover_nodes(
-    client: &mut P2PClient,
+pub async fn discover_nodes<P: PeerRpc>(
+    client: &mut P,
     our_peer_id: &PeerId,
     bootstrap_peers: &[String],
 ) -> Result<Vec<VpkNodeEntry>> {
@@ -565,7 +566,7 @@ pub async fn discover_nodes(
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         let resp_bytes = match client
-            .call_unary_handler(&bp.to_bytes(), "DHTProtocol.rpc_find", &req_bytes)
+            .call_unary(&bp, "DHTProtocol.rpc_find", &req_bytes)
             .await
         {
             Ok(b) => b,
