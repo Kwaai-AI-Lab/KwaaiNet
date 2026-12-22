@@ -25,6 +25,7 @@
 
 pub mod credential;
 pub mod did;
+pub mod node_binding;
 pub mod storage;
 pub mod trust_score;
 pub mod verify;
@@ -34,12 +35,7 @@ pub use credential::{
     binding_vc, fiduciary_pledge_vc, peer_endorsement_vc, summit_attendee_vc, CredentialProof,
     CredentialSubject, KwaaiCredentialType, VerifiableCredential,
 };
-pub use did::{
-    did_to_peer_id, extract_ed25519_bytes, p256_spki_to_did, peer_id_to_did, verification_method,
-};
-// Re-exported so consumers (e.g. summit-server) can construct the PeerId and
-// Keypair types these functions take without depending on all of libp2p.
-pub use libp2p::{identity::Keypair, PeerId};
+pub use did::{did_to_peer_id, p256_spki_to_did, peer_id_to_did, verification_method};
 pub use storage::CredentialStore;
 pub use trust_score::TrustScore;
 pub use verify::{sign_credential_bytes, verify, VerificationResult};

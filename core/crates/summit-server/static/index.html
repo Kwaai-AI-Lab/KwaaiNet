@@ -432,8 +432,10 @@
       <div id="bind-step-2" style="display:none">
         <p>Prove you control this node. On the node, run:</p>
         <code style="color:var(--muted); font-size:13px; background:var(--surface); padding:10px 14px; border-radius:var(--r-sm); display:block; margin-bottom:12px; white-space:pre-wrap; word-break:break-all">
-          kwaainet identity sign-binding <span id="bind-challenge-b64"></span>
+          kwaainet identity sign-binding <span id="bind-request-b64"></span>
         </code>
+        <p>It shows the account the node will be bound to. Check it is yours:</p>
+        <code id="bind-account-did" style="color:var(--muted); font-size:13px; background:var(--surface); padding:10px 14px; border-radius:var(--r-sm); display:block; margin-bottom:12px; word-break:break-all"></code>
         <p>Paste the signature it prints:</p>
         <input type="text" id="bind-signature-input"
           placeholder="base64 signature"
@@ -697,7 +699,8 @@ async function bindNode() {
     const out = await res.json();
 
     _bindChallengeId = out.challenge_id;
-    document.getElementById('bind-challenge-b64').textContent = out.challenge_b64;
+    document.getElementById('bind-request-b64').textContent = out.request_b64;
+    document.getElementById('bind-account-did').textContent = out.account_did;
     document.getElementById('bind-step-1').style.display = 'none';
     document.getElementById('bind-step-2').style.display = 'block';
   } catch (err) {
@@ -738,7 +741,14 @@ async function completeBind() {
     setTier('bound-tier-badge', 'bound-tier-label', 'Known');
     showScreen('bound');
   } catch (err) {
-    showError('error-bind-2', err.message || String(err));
+    // The server spends the challenge on every attempt, so a retry needs a
+    // new one: back to step 1, keeping the node DID.
+    _bindChallengeId = null;
+    document.getElementById('bind-signature-input').value = '';
+    document.getElementById('bind-step-2').style.display = 'none';
+    document.getElementById('bind-step-1').style.display = 'block';
+    showError('error-bind', (err.message || String(err)) +
+      ' — press Start binding for a new request, and sign that one.');
   } finally {
     btn.disabled = false;
     btn.textContent = 'Complete binding';
