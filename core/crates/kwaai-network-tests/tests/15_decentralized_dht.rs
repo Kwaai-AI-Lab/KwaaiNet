@@ -79,6 +79,8 @@ impl Node {
         let mut tasks = vec![service_task];
 
         let storage = DHTStorage::new(peer_id);
+        // Enforce, whatever the default: these records must pass as signed.
+        storage.set_validation_mode(kwaai_hivemind_dht::validator::ValidationMode::Enforce);
         tasks.push(
             dht_service::spawn_dht_service(handle.clone(), storage)
                 .await
