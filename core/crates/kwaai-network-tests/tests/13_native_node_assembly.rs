@@ -105,6 +105,8 @@ impl AssembledNode {
 
         // DHT serving — bootstrap-grade, as `-b` gave the p2pd path.
         let storage = DHTStorage::new(peer_id);
+        // Enforce, whatever the default: these records must pass as signed.
+        storage.set_validation_mode(kwaai_hivemind_dht::validator::ValidationMode::Enforce);
         tasks.push(
             dht_service::spawn_dht_service(handle.clone(), storage.clone())
                 .await

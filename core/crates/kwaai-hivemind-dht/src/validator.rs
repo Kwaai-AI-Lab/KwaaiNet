@@ -30,29 +30,63 @@
 //!
 //! # Rollout
 //!
-//! Validation is on by default; `KWAAI_DHT_REQUIRE_SIGNED_RECORDS=0` opts a
-//! mixed-version fleet out during the upgrade window (unsigned records then
-//! store, as before). Old peers' unsigned stores are rejected by upgraded
-//! nodes — the records are 360 s TTL, so the map self-heals as the fleet
-//! converges.
+//! Two releases. In this one every node signs, and every node validates but
+//! only **logs and counts** what it would refuse ([`ValidationMode::Log`]):
+//! the fleet takes about a day to auto-update, and refusing in the same
+//! release would drop every not-yet-upgraded node's announcements, and those
+//! of nodes with auto-update off for good. The node reports the counts, and
+//! the next release enforces once they show the fleet is signing — a change
+//! of [`validation_mode_from`]'s default. Until then
+//! `KWAAI_DHT_REQUIRE_SIGNED_RECORDS=1` enforces on one node.
 //!
 //! [`NATIVE_P2P_SECURITY.md` §2.1`]: ../..docs/NATIVE_P2P_SECURITY.md
 
-/// Whether the env var opts this node out of record validation.
-/// Pure parse of the variable's value, so the table can test it directly.
-pub fn validation_required_from(var: Option<&str>) -> bool {
-    !matches!(var, Some("0") | Some("false") | Some("no"))
+/// What a node does with a store element the validator refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationMode {
+    /// Store it as before, and count it: the default during the rollout.
+    Log,
+    /// Refuse it.
+    Enforce,
 }
 
-/// Whether this node requires signed records. The kill-switch for a
-/// mixed-version fleet: `KWAAI_DHT_REQUIRE_SIGNED_RECORDS=0` restores the
-/// old accept-anything behavior during an upgrade window.
-pub fn validation_required() -> bool {
-    validation_required_from(
+/// The mode the env var asks for. Pure parse of the variable's value, so the
+/// table can test it directly. Anything but an explicit yes stays
+/// [`ValidationMode::Log`].
+pub fn validation_mode_from(var: Option<&str>) -> ValidationMode {
+    match var {
+        Some("1") | Some("true") | Some("yes") => ValidationMode::Enforce,
+        _ => ValidationMode::Log,
+    }
+}
+
+/// This node's mode: `KWAAI_DHT_REQUIRE_SIGNED_RECORDS=1` enforces.
+pub fn validation_mode() -> ValidationMode {
+    validation_mode_from(
         std::env::var("KWAAI_DHT_REQUIRE_SIGNED_RECORDS")
             .ok()
             .as_deref(),
     )
+}
+
+/// Why the validator refused a store element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// A peer subkey with no signature: what a node from before signing
+    /// sends. The count that has to reach zero before enforcing.
+    Unsigned,
+    /// A signature that is malformed or does not verify, or a peer subkey
+    /// with no usable key.
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Rejection::Unsigned => f.write_str("record rejected: unsigned (peer subkey)"),
+            Rejection::Invalid(why) => write!(f, "record rejected: {why}"),
+        }
+    }
 }
 
 /// Validate one store element (finding F-009).
@@ -71,7 +105,7 @@ pub fn validate_element(
     expiration: f64,
     in_cache: bool,
     signature: Option<&[u8]>,
-) -> Result<(), String> {
+) -> Result<(), Rejection> {
     // Only a msgpack *string* can name a peer; announce subkeys are
     // `msgpack(peer_id_base58)`. Anything else is a catalog or opaque
     // subkey — no identity to bind to.
@@ -82,24 +116,25 @@ pub fn validate_element(
         return Ok(());
     };
     // The subkey names a peer: the record must be signed by that peer.
-    let node_key = extract_ed25519_bytes(&peer_id).ok_or_else(|| {
-        "record rejected: subkey names a peer whose Ed25519 key cannot be recovered".to_string()
-    })?;
+    let node_key = extract_ed25519_bytes(&peer_id).ok_or(Rejection::Invalid(
+        "subkey names a peer whose Ed25519 key cannot be recovered",
+    ))?;
     let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&node_key)
-        .map_err(|_| "record rejected: subkey names an unusable Ed25519 key".to_string())?;
+        .map_err(|_| Rejection::Invalid("subkey names an unusable Ed25519 key"))?;
     let signature = match signature.filter(|s| !s.is_empty()) {
         Some(sig) => sig,
-        None => return Err("record rejected: unsigned (peer subkey)".to_string()),
+        None => return Err(Rejection::Unsigned),
     };
     let signature = ed25519_dalek::Signature::from_slice(signature)
-        .map_err(|_| "record rejected: signature is malformed".to_string())?;
-    use ed25519_dalek::Verifier as _;
+        .map_err(|_| Rejection::Invalid("signature is malformed"))?;
+    // `verify_strict` also refuses small-order keys and non-canonical
+    // signatures, which plain `verify` lets through.
     verifying_key
-        .verify(
+        .verify_strict(
             &signed_record_payload(key, subkey, value, expiration, in_cache),
             &signature,
         )
-        .map_err(|_| "record rejected: signature does not verify".to_string())
+        .map_err(|_| Rejection::Invalid("signature does not verify"))
 }
 
 /// Domain-separated, unambiguous bytes signed for one peer-keyed STORE
@@ -134,22 +169,27 @@ pub fn peer_subkey(subkey: &[u8]) -> bool {
         .is_some()
 }
 
-/// Extract the raw 32-byte Ed25519 public key from a libp2p PeerId.
+/// The raw 32-byte Ed25519 public key a libp2p PeerId carries.
+///
+/// An Ed25519 PeerId is an identity multihash of the protobuf-encoded public
+/// key, so the key is decoded from the digest rather than searched for in
+/// the bytes. Any other PeerId (a SHA-256 multihash, as RSA keys use) has no
+/// key in it: `None`.
 ///
 /// Twin of `kwaai_trust::extract_ed25519_bytes` — kept local so the DHT
 /// crate does not pull kwaai-trust's dependency tree; the two must not
 /// drift (both are covered by their crates' tables).
 pub fn extract_ed25519_bytes(peer_id: &libp2p::PeerId) -> Option<[u8; 32]> {
-    let bytes = peer_id.to_bytes();
-    // An Ed25519 PeerId is an identity multihash of
-    // protobuf{ key_type=Ed25519(0x08 0x01), data(0x12) len 32(0x20) }.
-    for i in 0..bytes.len().saturating_sub(35) {
-        if bytes[i] == 0x08 && bytes[i + 1] == 0x01 && bytes[i + 2] == 0x12 && bytes[i + 3] == 0x20
-        {
-            return bytes[i + 4..i + 36].try_into().ok();
-        }
+    const IDENTITY_MULTIHASH: u64 = 0x00;
+    let mh: &libp2p::multihash::Multihash<64> = peer_id.as_ref();
+    if mh.code() != IDENTITY_MULTIHASH {
+        return None;
     }
-    None
+    let key = libp2p::identity::PublicKey::try_decode_protobuf(mh.digest())
+        .ok()?
+        .try_into_ed25519()
+        .ok()?;
+    Some(key.to_bytes())
 }
 
 #[cfg(test)]
@@ -158,57 +198,68 @@ mod tests {
 
     // ── the kill-switch parse ────────────────────────────────────────────
 
-    /// One row of the kill-switch table.
+    /// One row of the mode table.
     struct SwitchCase {
         description: &'static str,
         var: Option<&'static str>,
-        expect: bool,
+        expect: ValidationMode,
     }
 
     #[test]
-    fn validation_required_from_table() {
+    fn validation_mode_from_table() {
+        use ValidationMode::{Enforce, Log};
         let cases = vec![
-            // Positive: validation is the default in every unset/garbage case.
+            // The rollout default: log only.
             SwitchCase {
                 description: "unset",
                 var: None,
-                expect: true,
-            },
-            SwitchCase {
-                description: "explicit 1",
-                var: Some("1"),
-                expect: true,
-            },
-            SwitchCase {
-                description: "garbage value",
-                var: Some("yes please"),
-                expect: true,
+                expect: Log,
             },
             SwitchCase {
                 description: "empty string",
                 var: Some(""),
-                expect: true,
+                expect: Log,
             },
-            // Negative: the documented opt-outs.
             SwitchCase {
                 description: "0",
                 var: Some("0"),
-                expect: false,
+                expect: Log,
             },
             SwitchCase {
                 description: "false",
                 var: Some("false"),
-                expect: false,
+                expect: Log,
             },
             SwitchCase {
-                description: "no",
-                var: Some("no"),
-                expect: false,
+                description: "garbage stays log-only",
+                var: Some("yes please"),
+                expect: Log,
+            },
+            SwitchCase {
+                description: "case matters: TRUE",
+                var: Some("TRUE"),
+                expect: Log,
+            },
+            // The documented opt-ins.
+            SwitchCase {
+                description: "1",
+                var: Some("1"),
+                expect: Enforce,
+            },
+            SwitchCase {
+                description: "true",
+                var: Some("true"),
+                expect: Enforce,
+            },
+            SwitchCase {
+                description: "yes",
+                var: Some("yes"),
+                expect: Enforce,
             },
         ];
         for case in cases {
             assert_eq!(
-                validation_required_from(case.var),
+                validation_mode_from(case.var),
                 case.expect,
                 "{}",
                 case.description
@@ -367,13 +418,70 @@ mod tests {
                     assert!(got.is_ok(), "{label}: was refused: {got:?}");
                 }
                 Err(fragment) => {
-                    let err = got.err().unwrap_or_else(|| panic!("{label}: was allowed"));
+                    let err = got
+                        .err()
+                        .unwrap_or_else(|| panic!("{label}: was allowed"))
+                        .to_string();
                     assert!(
                         err.contains(fragment),
                         "{label}: {err:?} lacks {fragment:?}"
                     );
                 }
             }
+        }
+    }
+
+    /// The key comes out of an Ed25519 PeerId, and out of nothing else.
+    #[test]
+    fn extract_ed25519_bytes_table() {
+        let node = libp2p::identity::Keypair::generate_ed25519();
+        let node_key = node.public().try_into_ed25519().unwrap().to_bytes();
+
+        // An identity multihash whose protobuf names another key type
+        // (secp256k1, 2) but whose data starts with the Ed25519 header
+        // `08 01 12 20`: a byte scan finds a "key" in it; decoding does not.
+        let mut lookalike_pb = vec![0x08, 0x02, 0x12, 38, 0x08, 0x01, 0x12, 0x20];
+        lookalike_pb.extend_from_slice(&[0x44; 34]);
+        let mut lookalike = vec![0x00, lookalike_pb.len() as u8];
+        lookalike.extend_from_slice(&lookalike_pb);
+
+        let mut sha256 = vec![0x12u8, 0x20];
+        sha256.extend_from_slice(&[0x33u8; 32]);
+
+        struct Case {
+            description: &'static str,
+            peer: libp2p::PeerId,
+            expected: Option<[u8; 32]>,
+        }
+        let cases = [
+            Case {
+                description: "Ed25519 PeerId: its own key",
+                peer: node.public().to_peer_id(),
+                expected: Some(node_key),
+            },
+            Case {
+                description: "SHA-256 multihash (RSA-style): no key in it",
+                peer: libp2p::PeerId::from_bytes(&sha256).unwrap(),
+                expected: None,
+            },
+            Case {
+                description: "another key type containing the Ed25519 header",
+                peer: libp2p::PeerId::from_bytes(&lookalike).unwrap(),
+                expected: None,
+            },
+            Case {
+                description: "random PeerId (SHA-256 of random bytes)",
+                peer: libp2p::PeerId::random(),
+                expected: None,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                extract_ed25519_bytes(&case.peer),
+                case.expected,
+                "{}",
+                case.description
+            );
         }
     }
 
@@ -384,14 +492,52 @@ mod tests {
         let value = b"server-info";
         let signature = sign_with(&node, &subkey, value);
 
-        for (key, tag, exp, in_cache) in [
-            (&b"other-key"[..], &subkey[..], TEST_EXP, false),
-            (TEST_KEY, &subkey[..], TEST_EXP + 1.0, false),
-            (TEST_KEY, &subkey[..], TEST_EXP, true),
+        let other_subkey = peer_subkey(&libp2p::PeerId::random());
+        for (description, key, tag, val, exp, in_cache) in [
+            (
+                "another key",
+                &b"other-key"[..],
+                &subkey[..],
+                &value[..],
+                TEST_EXP,
+                false,
+            ),
+            (
+                "another subkey",
+                TEST_KEY,
+                &other_subkey[..],
+                &value[..],
+                TEST_EXP,
+                false,
+            ),
+            (
+                "another value",
+                TEST_KEY,
+                &subkey[..],
+                &b"server-infX"[..],
+                TEST_EXP,
+                false,
+            ),
+            (
+                "a later expiration",
+                TEST_KEY,
+                &subkey[..],
+                &value[..],
+                TEST_EXP + 1.0,
+                false,
+            ),
+            (
+                "the cache tier",
+                TEST_KEY,
+                &subkey[..],
+                &value[..],
+                TEST_EXP,
+                true,
+            ),
         ] {
             assert!(
-                validate_element(key, tag, value, exp, in_cache, Some(&signature)).is_err(),
-                "mutated store metadata accepted"
+                validate_element(key, tag, val, exp, in_cache, Some(&signature)).is_err(),
+                "signature accepted for {description}"
             );
         }
         assert!(
