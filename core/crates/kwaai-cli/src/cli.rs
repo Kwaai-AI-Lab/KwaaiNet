@@ -592,7 +592,8 @@ pub enum IdentityAction {
     /// (finding F-015: proves control of the node to the summit server)
     SignBinding {
         /// The binding request the summit web UI displays
-        #[arg(value_name = "REQUEST")]
+        // URL-safe base64 may start with `-` (about one request in 64).
+        #[arg(value_name = "REQUEST", allow_hyphen_values = true)]
         request_b64: String,
     },
 }
@@ -3024,5 +3025,51 @@ mod start_flags_are_ephemeral {
         assert_eq!(a.backend(&cfg), ShardBackend::Candle);
         a.mlx = true;
         assert_eq!(a.backend(&cfg), ShardBackend::Mlx, "--mlx implies blocks");
+    }
+}
+
+#[cfg(test)]
+mod sign_binding_args {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn sign_binding_takes_any_request_as_given() {
+        // A minimal wrapper: the full `Cli` overflows a test thread's stack
+        // in a debug build.
+        #[derive(Parser)]
+        struct P {
+            #[command(subcommand)]
+            action: IdentityAction,
+        }
+        struct Case {
+            description: &'static str,
+            request: &'static str,
+        }
+        let cases = [
+            Case {
+                description: "an ordinary request",
+                request: "AAEC-_9z",
+            },
+            Case {
+                description: "a request that starts with '-' (challenge[0] in 0xF8..=0xFB)",
+                request: "-AAEC_9z",
+            },
+            Case {
+                description: "a request that starts with '--'",
+                request: "--AEC_9z",
+            },
+        ];
+        for case in cases {
+            let label = case.description;
+            let p = P::try_parse_from(["p", "sign-binding", case.request])
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            match p.action {
+                IdentityAction::SignBinding { request_b64 } => {
+                    assert_eq!(request_b64, case.request, "{label}")
+                }
+                _ => panic!("{label}: parsed as another action"),
+            }
+        }
     }
 }
