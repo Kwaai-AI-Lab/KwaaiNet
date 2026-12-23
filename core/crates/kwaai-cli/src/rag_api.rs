@@ -55,6 +55,27 @@ struct RagState {
     doc_context: Option<String>,
 }
 
+/// Which interfaces `rag serve` binds.
+///
+/// The routes this server exposes are unauthenticated — ingest, document
+/// deletion, search over ingested documents, and OpenAI-compatible chat
+/// completions — so the default is loopback, matching what the startup
+/// banner has always claimed (`http://localhost:{port}`). Serving other
+/// machines (OpenWebUI on another box is the design doc's use case) is an
+/// explicit operator choice: set `KWAAI_RAG_BIND_NON_LOOPBACK=1`.
+pub fn rag_bind_scope(non_loopback_env: Option<&str>) -> crate::net::Scope {
+    match non_loopback_env.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            crate::net::Scope::Any
+        }
+        _ => crate::net::Scope::Loopback,
+    }
+}
+
 pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> Result<()> {
     #[cfg(not(feature = "storage"))]
     bail!("RAG requires the 'storage' feature. Rebuild with: cargo build --features storage");
@@ -150,13 +171,23 @@ pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> 
             .with_state(state);
 
         print_box_header("RAG Server");
-        println!("  Listening on http://localhost:{port}");
+        let scope = rag_bind_scope(std::env::var("KWAAI_RAG_BIND_NON_LOOPBACK").ok().as_deref());
+        match scope {
+            crate::net::Scope::Loopback => {
+                println!("  Listening on http://localhost:{port}");
+            }
+            crate::net::Scope::Any => {
+                println!("  Listening on ALL interfaces, port {port}");
+                println!("  WARNING: these endpoints are unauthenticated — every device");
+                println!("           on this network can ingest, delete, and read this KB.");
+            }
+        }
         println!("  Inference:  {inference_url}");
         println!("  Tenant:     {tenant_id}");
         print_separator();
 
         let ipv6 = crate::net::configured_ipv6_mode();
-        let listeners = crate::net::bind_dual_stack(crate::net::Scope::Any, port, ipv6)
+        let listeners = crate::net::bind_dual_stack(scope, port, ipv6)
             .with_context(|| format!("binding port {port}"))?
             .into_tokio()?;
         crate::api::serve_all(listeners, app).await?;
@@ -165,6 +196,45 @@ pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> 
 }
 
 // ── Route handlers ────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod bind_scope_tests {
+    use super::rag_bind_scope;
+    use crate::net::Scope;
+
+    /// F-018: `rag serve` exposed unauthenticated ingest/delete/search to
+    /// every interface while the banner said `http://localhost:{port}`.
+    /// Loopback unless the operator explicitly opts in; anything that is not
+    /// an unambiguous yes leaves it on loopback.
+    #[test]
+    fn rag_serve_binds_loopback_unless_the_operator_opts_in() {
+        let cases: &[(&str, Scope)] = &[
+            // Not set at all — the default everyone gets.
+            ("unset", Scope::Loopback),
+            // Opt-in forms, accepted.
+            ("1", Scope::Any),
+            ("true", Scope::Any),
+            ("TRUE", Scope::Any),
+            (" yes ", Scope::Any),
+            // Refused — anything not an explicit yes stays on loopback.
+            ("", Scope::Loopback),
+            ("0", Scope::Loopback),
+            ("false", Scope::Loopback),
+            ("no", Scope::Loopback),
+            ("yess", Scope::Loopback),
+            ("garbage", Scope::Loopback),
+        ];
+        for (label, expected) in cases {
+            let env = if *label == "unset" {
+                None
+            } else {
+                Some(*label)
+            };
+            let got = rag_bind_scope(env);
+            assert_eq!(&got, expected, "KWAAI_RAG_BIND_NON_LOOPBACK={label:?}");
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct ModelsResponse {
