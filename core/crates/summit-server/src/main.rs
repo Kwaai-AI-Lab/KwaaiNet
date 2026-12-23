@@ -59,7 +59,8 @@ async fn main() -> Result<()> {
         .route("/auth/begin", post(routes::auth_begin))
         .route("/auth/complete", post(routes::auth_complete))
         .route("/credentials", get(routes::get_credentials))
-        .route("/node/bind", post(routes::bind_node))
+        .route("/node/bind/begin", post(routes::bind_begin))
+        .route("/node/bind/complete", post(routes::bind_complete))
         .route("/health", get(routes::health))
         .with_state(shared);
 
