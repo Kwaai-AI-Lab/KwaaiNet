@@ -77,6 +77,8 @@ kwaainet identity import-vc
 kwaainet identity list-vcs
 kwaainet identity verify-vc
     <path>  [required; Set]
+kwaainet identity sign-binding
+    <request_b64>  [required; Set]
 kwaainet p2p  [subcommand required]
 kwaainet p2p info
 kwaainet p2p peers  [subcommand required]
