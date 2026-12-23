@@ -60,6 +60,72 @@ pub struct ProxyResponse {
     pub body: Vec<u8>,
 }
 
+// ── Peer-callable request policy (finding F-012) ─────────────────────────────
+
+/// Which local upstream a proxy handler dispatches to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProxyTarget {
+    /// `localhost:11434` — the local Ollama (`OLLAMA_PROXY_PROTO`).
+    Ollama,
+    /// The local shard API port (`SHARD_PROXY_PROTO`).
+    Shard,
+}
+
+/// The exact `(METHOD, path)` pairs a remote peer may ask the Ollama
+/// handler to perform: inference, plus the two read-only listings the mesh
+/// uses. Anything that installs, deletes, copies or creates models
+/// (`/api/pull`, `/api/delete`, `/api/copy`, `/api/create`, `/api/push`) is
+/// deliberately absent.
+const OLLAMA_ALLOWED: &[(&str, &str)] = &[
+    ("GET", "/api/tags"),
+    // `ollama.rs → resident_models`: `rag chat` warms a `p2p://` peer's
+    // model when it is not already loaded.
+    ("GET", "/api/ps"),
+    ("POST", "/api/generate"),
+    ("POST", "/api/chat"),
+    ("POST", "/api/embed"),
+    // Ollama's OpenAI-compatible route: kwaai-rag's reranker, judge, HyDE,
+    // summary, query-understanding and dream calls all use it when a
+    // `p2p://` inference URL falls back to this proxy.
+    ("POST", "/v1/chat/completions"),
+];
+
+/// The exact `(METHOD, path)` pairs a remote peer may ask the shard-proxy
+/// handler to perform — the shard API's three routes and nothing else.
+const SHARD_ALLOWED: &[(&str, &str)] = &[
+    ("GET", "/v1/models"),
+    ("POST", "/v1/chat/completions"),
+    ("POST", "/v1/completions"),
+];
+
+/// Decide whether a peer's proxy request may reach the local upstream.
+///
+/// F-012: the proxy handlers used to forward any peer-supplied method and
+/// path to the local upstream — including `/api/pull` (which the handler
+/// deliberately gave a two-hour body timeout) and `/api/delete`. Only the
+/// inference-serving endpoints the mesh actually uses are peer-callable.
+/// The match is exact: no prefix, no case folding, no query strings, no
+/// trailing slashes, no dot-segment normalisation — a peer that wants a
+/// variant can ask for the variant only if it is in the table.
+pub(crate) fn validate_proxy_request(
+    target: ProxyTarget,
+    method: &str,
+    path: &str,
+) -> Result<reqwest::Method, String> {
+    let table = match target {
+        ProxyTarget::Ollama => OLLAMA_ALLOWED,
+        ProxyTarget::Shard => SHARD_ALLOWED,
+    };
+    if !table.iter().any(|(m, p)| *m == method && *p == path) {
+        return Err(format!(
+            "{method} {path} is not a peer-callable endpoint on this node"
+        ));
+    }
+    method
+        .parse()
+        .map_err(|e| format!("invalid method {method:?}: {e}"))
+}
+
 // ── Server ────────────────────────────────────────────────────────────────────
 
 static PROXY_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -108,6 +174,18 @@ pub fn make_ollama_proxy_handler(
 
             debug!("ollama_proxy server: {} {}", req.method, req.path);
 
+            // F-012: only the inference-serving endpoints are peer-callable —
+            // a remote peer must not be able to drive `/api/pull`,
+            // `/api/delete` or any other management endpoint on the local
+            // Ollama.
+            let method = match validate_proxy_request(ProxyTarget::Ollama, &req.method, &req.path) {
+                Ok(m) => m,
+                Err(reason) => {
+                    warn!("ollama_proxy server: rejected peer request: {reason}");
+                    return encode_err(403, &reason);
+                }
+            };
+
             if let Some(lease_id) = req.lease_id {
                 let ttl = std::time::Duration::from_secs(crate::capacity_lease::LEASE_TTL_SECS);
                 if !lease_table.renew(lease_id, ttl) {
@@ -117,7 +195,6 @@ pub fn make_ollama_proxy_handler(
 
             let client = proxy_client();
             let url = format!("http://localhost:11434{}", req.path);
-            let method: reqwest::Method = req.method.parse().unwrap_or(reqwest::Method::POST);
 
             let result = client
                 .request(method, &url)
@@ -126,12 +203,9 @@ pub fn make_ollama_proxy_handler(
                 .send()
                 .await;
 
-            // Pull and generate/chat can run for many minutes — use a generous timeout.
-            let body_timeout_secs = if req.path.contains("/api/pull") {
-                7200
-            } else {
-                600
-            };
+            // Generate/chat can run for many minutes — use a generous timeout.
+            // (`/api/pull` had two hours; F-012 refuses it above.)
+            let body_timeout_secs = 600;
 
             let (status, body) = match result {
                 Ok(r) => {
@@ -172,14 +246,6 @@ pub fn make_shard_proxy_handler() -> impl Fn(
        + 'static {
     move |data: Vec<u8>| {
         Box::pin(async move {
-            let port = match std::fs::read_to_string(crate::shard_cmd::shard_api_port_file())
-                .ok()
-                .and_then(|s| s.trim().parse::<u16>().ok())
-            {
-                Some(p) => p,
-                None => return encode_err(503, "shard api not running"),
-            };
-
             let req: ProxyRequest = match rmp_serde::from_slice(&data) {
                 Ok(r) => r,
                 Err(e) => {
@@ -190,9 +256,26 @@ pub fn make_shard_proxy_handler() -> impl Fn(
 
             debug!("shard_proxy server: {} {}", req.method, req.path);
 
+            // F-012: the shard proxy forwards to the local shard API; only
+            // its inference routes are peer-callable.
+            let method = match validate_proxy_request(ProxyTarget::Shard, &req.method, &req.path) {
+                Ok(m) => m,
+                Err(reason) => {
+                    warn!("shard_proxy server: rejected peer request: {reason}");
+                    return encode_err(403, &reason);
+                }
+            };
+
+            let port = match std::fs::read_to_string(crate::shard_cmd::shard_api_port_file())
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+            {
+                Some(p) => p,
+                None => return encode_err(503, "shard api not running"),
+            };
+
             let client = proxy_client();
             let url = format!("http://127.0.0.1:{port}{}", req.path);
-            let method: reqwest::Method = req.method.parse().unwrap_or(reqwest::Method::POST);
 
             let result = client
                 .request(method, &url)
@@ -553,6 +636,7 @@ fn status_text(code: u16) -> &'static str {
     match code {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Unknown",
@@ -761,5 +845,411 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&req).unwrap();
         let decoded: ProxyRequest = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(decoded.lease_id, Some(42));
+    }
+
+    // ── F-012: the peer-callable request policy ──────────────────────────
+
+    /// One row of the allowlist table: a proxy request a peer might send,
+    /// and the outcome the node must produce for it.
+    struct AllowlistCase {
+        /// What the row exercises, in plain words.
+        description: &'static str,
+        /// Which handler the request arrives at.
+        target: ProxyTarget,
+        /// The peer-supplied HTTP method.
+        method: &'static str,
+        /// The peer-supplied HTTP path.
+        path: &'static str,
+        /// The expected outcome: allowed with this forwarded method, or
+        /// rejected with a reason containing this fragment.
+        expected: Result<&'static str, &'static str>,
+    }
+
+    fn allowlist_cases() -> Vec<AllowlistCase> {
+        use ProxyTarget::{Ollama, Shard};
+        vec![
+            // ── Positive: the endpoints the mesh actually uses ───────────
+            AllowlistCase {
+                description: "Ollama: model listing (GUI model pickers)",
+                target: Ollama,
+                method: "GET",
+                path: "/api/tags",
+                expected: Ok("GET"),
+            },
+            AllowlistCase {
+                description: "Ollama: generation (mux inference path)",
+                target: Ollama,
+                method: "POST",
+                path: "/api/generate",
+                expected: Ok("POST"),
+            },
+            AllowlistCase {
+                description: "Ollama: chat (GUI chat turns)",
+                target: Ollama,
+                method: "POST",
+                path: "/api/chat",
+                expected: Ok("POST"),
+            },
+            AllowlistCase {
+                description: "Ollama: embeddings (RAG embedder via p2p://)",
+                target: Ollama,
+                method: "POST",
+                path: "/api/embed",
+                expected: Ok("POST"),
+            },
+            AllowlistCase {
+                description: "Ollama: resident models (rag chat warm-up via p2p://)",
+                target: Ollama,
+                method: "GET",
+                path: "/api/ps",
+                expected: Ok("GET"),
+            },
+            AllowlistCase {
+                description:
+                    "Ollama: OpenAI-compatible chat (kwaai-rag reranker, judge, HyDE, ...)",
+                target: Ollama,
+                method: "POST",
+                path: "/v1/chat/completions",
+                expected: Ok("POST"),
+            },
+            AllowlistCase {
+                description: "Shard: model listing",
+                target: Shard,
+                method: "GET",
+                path: "/v1/models",
+                expected: Ok("GET"),
+            },
+            AllowlistCase {
+                description: "Shard: chat completions",
+                target: Shard,
+                method: "POST",
+                path: "/v1/chat/completions",
+                expected: Ok("POST"),
+            },
+            AllowlistCase {
+                description: "Shard: completions",
+                target: Shard,
+                method: "POST",
+                path: "/v1/completions",
+                expected: Ok("POST"),
+            },
+            // ── Negative: the F-012 management endpoints ──────────────────
+            AllowlistCase {
+                description: "F-012 core: model pull — multi-GB download on the peer's behalf",
+                target: Ollama,
+                method: "POST",
+                path: "/api/pull",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "F-012 core: model delete — destroys local models",
+                target: Ollama,
+                method: "DELETE",
+                path: "/api/delete",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "model copy",
+                target: Ollama,
+                method: "POST",
+                path: "/api/copy",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "model push (registry upload)",
+                target: Ollama,
+                method: "POST",
+                path: "/api/push",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "blob upload",
+                target: Ollama,
+                method: "POST",
+                path: "/api/blobs/sha256:0123abcd",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "unknown endpoint in the api namespace",
+                target: Ollama,
+                method: "POST",
+                path: "/api/whatever",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "root path",
+                target: Ollama,
+                method: "GET",
+                path: "/",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "empty path",
+                target: Ollama,
+                method: "POST",
+                path: "",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "non-API filesystem-style path",
+                target: Ollama,
+                method: "GET",
+                path: "/etc/passwd",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            // ── Cross-target confusion ─────────────────────────────────────
+            AllowlistCase {
+                description: "shard-only route asked of the Ollama handler",
+                target: Ollama,
+                method: "POST",
+                path: "/v1/completions",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "Ollama: OpenAI-compatible route with the wrong method",
+                target: Ollama,
+                method: "GET",
+                path: "/v1/chat/completions",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "Ollama route asked of the shard handler",
+                target: Shard,
+                method: "POST",
+                path: "/api/chat",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "model pull asked of the shard handler",
+                target: Shard,
+                method: "POST",
+                path: "/api/pull",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            // ── Boundary: allowed path, wrong method ───────────────────────
+            AllowlistCase {
+                description: "generate via GET instead of POST",
+                target: Ollama,
+                method: "GET",
+                path: "/api/generate",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "tags via POST instead of GET",
+                target: Ollama,
+                method: "POST",
+                path: "/api/tags",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "chat via DELETE",
+                target: Ollama,
+                method: "DELETE",
+                path: "/api/chat",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "lowercase method",
+                target: Ollama,
+                method: "post",
+                path: "/api/chat",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "method with trailing whitespace",
+                target: Ollama,
+                method: "POST ",
+                path: "/api/chat",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "empty method",
+                target: Ollama,
+                method: "",
+                path: "/api/chat",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            // ── Corner: path spellings that must not slip an exact match ───
+            AllowlistCase {
+                description: "trailing slash",
+                target: Ollama,
+                method: "POST",
+                path: "/api/chat/",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "query string appended",
+                target: Ollama,
+                method: "POST",
+                path: "/api/chat?stream=true",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "fragment appended",
+                target: Ollama,
+                method: "POST",
+                path: "/api/chat#x",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "uppercase path (paths are case-sensitive)",
+                target: Ollama,
+                method: "POST",
+                path: "/API/CHAT",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "mixed-case path",
+                target: Ollama,
+                method: "POST",
+                path: "/Api/Chat",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "percent-encoded path",
+                target: Ollama,
+                method: "POST",
+                path: "/api/%63hat",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "double slash prefix",
+                target: Ollama,
+                method: "POST",
+                path: "//api/chat",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "dot segment (normalizes to /api/pull)",
+                target: Ollama,
+                method: "POST",
+                path: "/api/chat/../pull",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "dot segment on an allowed path",
+                target: Ollama,
+                method: "POST",
+                path: "/api/./chat",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "embedded null byte",
+                target: Ollama,
+                method: "POST",
+                path: "/api/chat\0",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "embedded newline",
+                target: Ollama,
+                method: "POST",
+                path: "/api/cha\nt",
+                expected: Err("not a peer-callable endpoint"),
+            },
+            AllowlistCase {
+                description: "non-ASCII path",
+                target: Ollama,
+                method: "POST",
+                path: "/api/\u{30c1}\u{30e3}\u{30c3}\u{30c8}",
+                expected: Err("not a peer-callable endpoint"),
+            },
+        ]
+    }
+
+    /// The F-012 policy table: every endpoint the mesh uses is allowed with
+    /// its exact method; every management endpoint, path mangling or
+    /// cross-target confusion is rejected without reaching the upstream.
+    #[test]
+    fn proxy_allowlist_table() {
+        for case in allowlist_cases() {
+            let got = validate_proxy_request(case.target, case.method, case.path);
+            let label = format!("{} [{} {}]", case.description, case.method, case.path);
+            match (&case.expected, &got) {
+                (Ok(method), Ok(parsed)) => {
+                    assert_eq!(
+                        parsed.as_str(),
+                        *method,
+                        "allowed with wrong method: {label}"
+                    );
+                }
+                (Ok(_), Err(reason)) => {
+                    panic!("should be allowed but was rejected ({reason}): {label}");
+                }
+                (Err(_), Ok(_)) => {
+                    panic!("should be rejected but was allowed: {label}");
+                }
+                (Err(fragment), Err(reason)) => {
+                    assert!(
+                        reason.contains(fragment),
+                        "reason {reason:?} lacks {fragment:?}: {label}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A path far beyond any legitimate length is rejected (and does not
+    /// panic or allocate unbounded) — kept out of the table only because
+    /// the input is owned.
+    #[test]
+    fn proxy_allowlist_rejects_a_very_long_path() {
+        let long = format!("/api/{}", "a".repeat(64 * 1024));
+        assert!(validate_proxy_request(ProxyTarget::Ollama, "POST", &long).is_err());
+    }
+
+    /// The handler itself must answer a peer's `/api/pull` with 403 before
+    /// any upstream I/O, any lease renewal or any timeout logic — the
+    /// rejection never depends on whether Ollama is running.
+    #[tokio::test]
+    async fn ollama_proxy_handler_rejects_model_pull_with_403() {
+        let lease_table = crate::capacity_lease::LeaseTable::new("test-model".to_string(), 8);
+        let handler = make_ollama_proxy_handler(lease_table);
+
+        let req = ProxyRequest {
+            method: "POST".to_string(),
+            path: "/api/pull".to_string(),
+            body: br#"{"name":"attacker-model"}"#.to_vec(),
+            // An unknown lease keeps the test hermetic: if the check ever
+            // regressed, the lease gate would answer 409 before any request
+            // reached a developer's real Ollama.
+            lease_id: Some(424242),
+        };
+        let reply = handler(rmp_serde::to_vec_named(&req).unwrap())
+            .await
+            .unwrap();
+        let resp: ProxyResponse = rmp_serde::from_slice(&reply).unwrap();
+
+        assert_eq!(resp.status, 403);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            body.contains("not a peer-callable endpoint"),
+            "got: {body:?}"
+        );
+    }
+
+    /// Same for the shard handler: the policy is checked before the port
+    /// file is even read, so the 403 is deterministic without a shard API.
+    #[tokio::test]
+    async fn shard_proxy_handler_rejects_ollama_paths_with_403() {
+        let handler = make_shard_proxy_handler();
+
+        let req = ProxyRequest {
+            method: "POST".to_string(),
+            path: "/api/delete".to_string(),
+            body: br#"{"model":"someone-elses-model"}"#.to_vec(),
+            lease_id: None,
+        };
+        let reply = handler(rmp_serde::to_vec_named(&req).unwrap())
+            .await
+            .unwrap();
+        let resp: ProxyResponse = rmp_serde::from_slice(&reply).unwrap();
+
+        assert_eq!(resp.status, 403);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            body.contains("not a peer-callable endpoint"),
+            "got: {body:?}"
+        );
     }
 }

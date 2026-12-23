@@ -282,6 +282,27 @@ async fn serve_mux_frames<R, W>(
 
         match mux_frame {
             MuxFrame::Request(req) => {
+                // F-012: the same peer-callable table as the Ollama proxy
+                // handler, checked before any lease renewal or upstream I/O —
+                // a peer must not drive `/api/pull`, `/api/delete` or any
+                // other management endpoint through this protocol either.
+                let method = match crate::ollama_proxy::validate_proxy_request(
+                    crate::ollama_proxy::ProxyTarget::Ollama,
+                    &req.method,
+                    &req.path,
+                ) {
+                    Ok(m) => m,
+                    Err(reason) => {
+                        warn!("inference-mux server: rejected peer request: {reason}");
+                        let resp = MuxResponse {
+                            request_id: req.request_id,
+                            status: 403,
+                            body: reason.into_bytes(),
+                        };
+                        write_mux_frame(&writer, MuxFrame::Response(resp)).await;
+                        continue;
+                    }
+                };
                 if let Some(lease_id) = req.lease_id {
                     if !lease_table.renew(lease_id, ttl) {
                         // Lease unknown/expired — deny without ever calling
@@ -301,7 +322,7 @@ async fn serve_mux_frames<R, W>(
                 // as before this feature existed — zero behavior change.
                 let writer = writer.clone();
                 tokio::spawn(async move {
-                    let resp = call_ollama_local(&req).await;
+                    let resp = call_ollama_local(method, &req).await;
                     write_mux_frame(&writer, MuxFrame::Response(resp)).await;
                 });
             }
@@ -411,11 +432,11 @@ fn ollama_client() -> &'static reqwest::Client {
     })
 }
 
-async fn call_ollama_local(req: &MuxRequest) -> MuxResponse {
+/// Forward a request that `validate_proxy_request` has already allowed.
+async fn call_ollama_local(method: reqwest::Method, req: &MuxRequest) -> MuxResponse {
     let client = ollama_client();
 
     let url = format!("http://127.0.0.1:11434{}", req.path);
-    let method: reqwest::Method = req.method.parse().unwrap_or(reqwest::Method::POST);
 
     let result = client
         .request(method, &url)
@@ -935,6 +956,7 @@ async fn handle_mux_proxy_connection(
     let status_text = match resp.status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Unknown",
@@ -959,4 +981,100 @@ fn parse_http_request(raw: &[u8]) -> Option<(String, String, Vec<u8>)> {
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
     Some((method, path, body))
+}
+
+#[cfg(test)]
+mod f012_mux_tests {
+    use super::*;
+
+    struct MuxCase {
+        description: &'static str,
+        method: &'static str,
+        path: &'static str,
+        lease_id: Option<LeaseId>,
+        /// The status the frame loop answers with.
+        expected: u16,
+    }
+
+    /// F-012 on the third way in: the inference-mux frame loop must refuse
+    /// management endpoints with 403 before any lease check or upstream I/O,
+    /// and must let allowed endpoints through to the lease gate.
+    ///
+    /// Every row carries an unknown lease, so no row can reach a real Ollama:
+    /// a regression shows as 409 from the lease gate, not as a request sent
+    /// to the developer's local model server.
+    #[tokio::test]
+    async fn mux_server_applies_the_ollama_allowlist() {
+        let cases = [
+            MuxCase {
+                description: "model pull: 403 comes before the lease gate's 409",
+                method: "POST",
+                path: "/api/pull",
+                lease_id: Some(424242),
+                expected: 403,
+            },
+            MuxCase {
+                description: "model delete",
+                method: "DELETE",
+                path: "/api/delete",
+                lease_id: Some(424242),
+                expected: 403,
+            },
+            MuxCase {
+                description: "path mangling toward pull",
+                method: "POST",
+                path: "/api/chat/../pull",
+                lease_id: Some(424242),
+                expected: 403,
+            },
+            // Positive: an allowed endpoint passes the allowlist and reaches
+            // the lease gate. The unknown lease stops it there with 409, so
+            // the row never touches a real Ollama.
+            MuxCase {
+                description: "allowed chat with an unknown lease reaches the lease gate",
+                method: "POST",
+                path: "/api/chat",
+                lease_id: Some(424242),
+                expected: LEASE_EXPIRED_STATUS,
+            },
+            MuxCase {
+                description: "allowed OpenAI-compatible chat reaches the lease gate",
+                method: "POST",
+                path: "/v1/chat/completions",
+                lease_id: Some(424242),
+                expected: LEASE_EXPIRED_STATUS,
+            },
+        ];
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_r, server_w) = tokio::io::split(server);
+        let lease_table = LeaseTable::new("test-model".to_string(), 8);
+        let serve = tokio::spawn(serve_mux_frames(server_r, server_w, lease_table, 1));
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+
+        for (i, case) in cases.iter().enumerate() {
+            let req = MuxFrame::Request(MuxRequest {
+                request_id: i as u64,
+                method: case.method.to_string(),
+                path: case.path.to_string(),
+                body: br#"{"name":"attacker-model"}"#.to_vec(),
+                lease_id: case.lease_id,
+            });
+            write_frame(&mut client_w, &rmp_serde::to_vec_named(&req).unwrap())
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client_r))
+                .await
+                .unwrap_or_else(|_| panic!("{}: no reply", case.description))
+                .unwrap();
+            match rmp_serde::from_slice::<MuxFrame>(&reply).unwrap() {
+                MuxFrame::Response(resp) => {
+                    assert_eq!(resp.request_id, i as u64, "{}", case.description);
+                    assert_eq!(resp.status, case.expected, "{}", case.description);
+                }
+                other => panic!("{}: expected a Response, got {other:?}", case.description),
+            }
+        }
+        serve.abort();
+    }
 }
