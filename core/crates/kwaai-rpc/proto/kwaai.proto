@@ -1770,8 +1770,10 @@ message MediaEvent {
 }
 
 message MediaStatusRequest {
-    // Download any missing default models first.
+    // Download any missing models first.
     bool fetch_models = 1;
+    // Check and fetch this TTS voice instead of the configured one.
+    optional string tts_voice = 2;
 }
 
 message MediaStatus {
@@ -1784,6 +1786,7 @@ message MediaStatus {
     bool stt_loaded = 5;
     bool tts_loaded = 6;
     string stt_model = 7;
+    // The voice tts_models_present describes.
     string tts_voice = 8;
 }
 
