@@ -177,6 +177,11 @@ message ClientFrame {
         // Which media models are present and loaded. One media_status
         // reply, then Done; with fetch_models, MODEL_PROGRESS events first.
         MediaStatusRequest media_status = 33;
+
+        // Model downloads running on this node, from any of its processes.
+        // One DownloadsUpdate (then Done), or with subscribe one per change
+        // until cancelled.
+        DownloadsRequest downloads = 34;
     }
 }
 
@@ -273,6 +278,9 @@ message ServerFrame {
 
         // Reply to MediaStatusRequest.
         MediaStatus media_status = 32;
+
+        // Reply to DownloadsRequest.
+        DownloadsUpdate downloads = 33;
     }
 }
 
@@ -1793,4 +1801,30 @@ message WorkerOut {
         MediaChunk chunk = 2;
         MediaStatus status = 3;
     }
+}
+
+message DownloadsRequest {
+    bool subscribe = 1;
+}
+
+// Every download in progress, plus failures from the last few minutes.
+// An empty list means nothing is downloading.
+message DownloadsUpdate {
+    repeated Download downloads = 1;
+}
+
+message Download {
+    // What is being fetched, e.g. "unsloth/Llama-3.1-8B-Instruct blocks
+    // [0, 16)" or "speech models".
+    string label = 1;
+    // The file in flight, and its 1-based place among the files to fetch.
+    string file = 2;
+    uint32 file_index = 3;
+    uint32 file_count = 4;
+    // Bytes of `file` so far; total is 0 when the server sent no length.
+    uint64 done = 5;
+    uint64 total = 6;
+    uint64 started_unix = 7;
+    // Set when the download failed; it stays listed for a few minutes.
+    optional string error = 8;
 }
