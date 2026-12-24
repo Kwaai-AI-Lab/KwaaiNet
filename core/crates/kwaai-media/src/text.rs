@@ -6,6 +6,11 @@
 /// A sentence with no terminator is cut here so TTS never waits on run-on text.
 const MAX_SENTENCE_CHARS: usize = 300;
 
+/// Bounds on a quick start's opening piece, in characters. One shorter than
+/// the minimum would finish playing before the next piece is synthesised.
+const MIN_OPENING_CHARS: usize = 12;
+const MAX_OPENING_CHARS: usize = 60;
+
 const ABBREVIATIONS: &[&str] = &[
     "e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "prof", "st", "approx", "fig", "no",
 ];
@@ -19,6 +24,14 @@ pub struct Speakable {
 impl Speakable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// As [`Self::new`], but the first piece may be less than a sentence: it
+    /// ends at a comma or after about [`MAX_OPENING_CHARS`].
+    pub fn quick_start() -> Self {
+        let mut s = Self::default();
+        s.sentences.opening = true;
+        s
     }
 
     /// Appends reply text; returns the sentences it completed.
@@ -134,6 +147,8 @@ fn strip_line_markers(line: &str) -> &str {
 #[derive(Debug, Default)]
 struct SentenceSplitter {
     buf: String,
+    /// Nothing spoken yet, and the first piece is to be short.
+    opening: bool,
 }
 
 impl SentenceSplitter {
@@ -143,7 +158,9 @@ impl SentenceSplitter {
         while let Some(end) = self.boundary() {
             let rest = self.buf.split_off(end);
             let sentence = std::mem::replace(&mut self.buf, rest);
-            out.extend(clean_inline(&sentence));
+            let spoken = clean_inline(&sentence);
+            self.opening &= spoken.is_none();
+            out.extend(spoken);
         }
         out
     }
@@ -156,7 +173,9 @@ impl SentenceSplitter {
     fn boundary(&self) -> Option<usize> {
         let b = &self.buf;
         let mut it = b.char_indices().peekable();
+        let mut chars = 0;
         while let Some((i, c)) = it.next() {
+            chars += 1;
             let next = it.peek().map(|&(_, n)| n);
             let end = i + c.len_utf8();
             if c == '\n' {
@@ -167,6 +186,15 @@ impl SentenceSplitter {
                 && !(c == '.' && is_abbreviation(&b[..i]))
             {
                 return Some(end);
+            }
+            if self.opening && !in_link(&b[..i]) {
+                let comma = matches!(c, ',' | ';' | ':')
+                    && chars >= MIN_OPENING_CHARS
+                    && next.is_some_and(char::is_whitespace);
+                // A space, so that no word is split.
+                if comma || (chars > MAX_OPENING_CHARS && c == ' ') {
+                    return Some(end);
+                }
             }
         }
         (b.len() > MAX_SENTENCE_CHARS).then(|| {
@@ -190,6 +218,14 @@ fn is_abbreviation(before: &str) -> bool {
     (!word.is_empty() && word.chars().all(|c| c.is_ascii_digit()))
         || ABBREVIATIONS.contains(&lower.as_str())
         || (word.len() == 1 && word.chars().all(char::is_alphabetic))
+}
+
+/// Whether `before` ends inside a markdown link, which must reach
+/// [`clean_inline`] whole.
+fn in_link(before: &str) -> bool {
+    before
+        .rfind('[')
+        .is_some_and(|open| !before[open..].contains(')'))
 }
 
 fn floor_char_boundary(s: &str, mut i: usize) -> usize {
@@ -280,6 +316,64 @@ mod tests {
                 "Third?",
                 "Done"
             ]
+        );
+    }
+
+    fn quick(text: &str) -> Vec<String> {
+        let mut s = Speakable::quick_start();
+        let mut out: Vec<String> = text
+            .chars()
+            .flat_map(|c| s.push(c.encode_utf8(&mut [0; 4])))
+            .collect();
+        out.extend(s.finish());
+
+        let mut whole = Speakable::quick_start();
+        let mut at_once = whole.push(text);
+        at_once.extend(whole.finish());
+        assert_eq!(out, at_once, "however the text arrives");
+        out
+    }
+
+    #[test]
+    fn quick_start_shortens_only_the_first_piece() {
+        assert_eq!(
+            quick("In most cases, yes, it works. After that, whole sentences."),
+            vec![
+                "In most cases,",
+                "yes, it works.",
+                "After that, whole sentences."
+            ]
+        );
+        let long = "The quick brown fox jumps over the lazy dog and then it \
+                    carries on running through the forest. Then, rest.";
+        assert_eq!(
+            quick(long),
+            vec![
+                "The quick brown fox jumps over the lazy dog and then it carries",
+                "on running through the forest.",
+                "Then, rest."
+            ]
+        );
+    }
+
+    #[test]
+    fn quick_start_leaves_short_openings_numbers_and_links_whole() {
+        assert_eq!(quick("Yes, it does. Ok"), vec!["Yes, it does.", "Ok"]);
+        assert_eq!(
+            quick("It has about 12,000 of them. Ok"),
+            vec!["It has about 12,000 of them.", "Ok"]
+        );
+        assert_eq!(
+            quick("Please read [the guide, part two](https://x.y/z) first. Ok"),
+            vec!["Please read the guide, part two first.", "Ok"]
+        );
+    }
+
+    #[test]
+    fn quick_start_waits_for_something_to_say() {
+        assert_eq!(
+            quick("---\nIn most cases, yes."),
+            vec!["In most cases,", "yes."]
         );
     }
 
