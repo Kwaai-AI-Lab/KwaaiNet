@@ -398,6 +398,7 @@ pub enum ConfigAction {
     /// Valid keys:
     ///   model, blocks, start_block, port, grpc_port, use_gpu, log_level,
     ///   shard.backend (auto | candle | mlx),
+    ///   shard.local_route (never | neutral | prefer | only),
     ///   shard.forward_chain.serve, shard.forward_chain.originate,
     ///   contribute.storage, contribute.shards, contribute.auto_update,
     ///   public_name, public_ip, announce_addr, no_relay,

@@ -537,7 +537,8 @@ pub enum LocalRoute {
     /// Our shard wherever a complete path through it exists.
     #[default]
     Prefer,
-    /// Our shard alone; fails unless it serves the whole model.
+    /// Our shard alone; fails unless its blocks cover the whole model. A
+    /// whole-model Ollama server advertises no block range, so it does not.
     Only,
 }
 

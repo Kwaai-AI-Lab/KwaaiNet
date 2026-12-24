@@ -2685,11 +2685,8 @@ async fn run_streaming_inner(
         .as_deref()
         .zip(opts.conversations.as_deref());
     let mut turn = CacheTurn::begin(conversation, &model_ref, mode, &token_ids);
-    let local_route = cfg.shard.local_route();
-    if let Some(why) = turn
-        .resume
-        .as_ref()
-        .and_then(|r| local_route_violation(r.ledger.path(), &our_peer_id, local_route))
+    if let Some(why) =
+        turn.enforce_local_route(&our_peer_id, cfg.shard.local_route(), token_ids.len())
     {
         emit_progress(sink, || {
             InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
@@ -3166,6 +3163,19 @@ impl<'a> CacheTurn<'a> {
         self.fell_back = true;
         self.resume = None;
         self.missed(why, refill)
+    }
+
+    /// Drop the cached session when its path breaks `shard.local_route`
+    /// (`never` or `only`), prefilling `refill` tokens; the reason, if dropped.
+    fn enforce_local_route(
+        &mut self,
+        our_peer_id: &PeerId,
+        mode: LocalRoute,
+        refill: usize,
+    ) -> Option<String> {
+        let why = local_route_violation(self.resume.as_ref()?.ledger.path(), our_peer_id, mode)?;
+        let _ = self.fallback(why.clone(), refill);
+        Some(why)
     }
 
     /// A hop failed and the path was rebuilt: nothing cached survives it.
@@ -4131,10 +4141,17 @@ pub fn build_pinned_path_ranked(
         prefer_us && is_us(e)
     }) {
         Ok(path) => Ok(path),
-        Err(gap) if mode == LocalRoute::Only => anyhow::bail!(
-            "This node does not serve block {gap}, or its hop failed, and \
-             shard.local_route is 'only' — it must serve the whole model"
-        ),
+        Err(gap) if mode == LocalRoute::Only => {
+            let why = if us.is_some_and(|p| failed_peers.contains(p)) {
+                "This node's hop failed".to_string()
+            } else {
+                format!("This node does not serve block {gap}")
+            };
+            anyhow::bail!(
+                "{why}, and shard.local_route is 'only' — it must serve every block \
+                 itself (a whole-model Ollama server advertises no blocks, so it does not count)"
+            )
+        }
         Err(gap) => {
             // Name the setting when our own shard would have closed the gap.
             let ours_would_cover = mode == LocalRoute::Never
@@ -5879,8 +5896,91 @@ mod tests {
         // Only fails unless our own entries cover the whole model.
         let err = pin(&chain, LocalRoute::Only).unwrap_err().to_string();
         assert!(err.contains("block 16") && err.contains("'only'"), "{err}");
+        assert!(err.starts_with("This node does not serve"), "{err}");
         let chain = vec![server(us, 0, 16), server(us, 16, 32), server(r, 0, 32)];
         assert_eq!(pin(&chain, LocalRoute::Only).unwrap(), [(us, 0), (us, 16)]);
+
+        // Only says so when our own hop failed rather than being absent.
+        let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
+        let err =
+            build_pinned_path_ranked(&chain, 32, &failed, &none, Some((&us, LocalRoute::Only)))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.starts_with("This node's hop failed") && err.contains("'only'"),
+            "{err}"
+        );
+    }
+
+    /// A cached turn whose path breaks `never`/`only` falls back to a MISS
+    /// with the reason; `neutral` and `prefer` keep the cached session.
+    #[test]
+    fn a_cached_turn_falls_back_when_its_path_breaks_local_route() {
+        use crate::routing::conversation_cache::{CacheState, ConversationCache, TurnLedger};
+        use crate::routing::HopKv;
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let fed: Vec<u32> = (0..100).collect();
+        let mut tokens = fed.clone();
+        tokens.push(7);
+        // A cached conversation over `path`, begun as a fresh turn.
+        fn turn_over<'a>(
+            cache: &'a ConversationCache,
+            path: &[BlockServerEntry],
+            fed: &[u32],
+            tokens: &[u32],
+        ) -> CacheTurn<'a> {
+            let mut l = TurnLedger::fresh(5, path);
+            let r: Vec<HopKv> = path
+                .iter()
+                .map(|e| HopKv {
+                    peer_id: e.peer_id,
+                    start_block: e.start_block,
+                    kv: Some(kwaai_inference::kv::KvState {
+                        len: 100,
+                        digest: [1; 32],
+                        expires_in_s: 600,
+                    }),
+                })
+                .collect();
+            l.record(0, fed, &r, std::time::Instant::now(), false);
+            let (ticket, _) = cache.take("c");
+            cache.put("c", ticket, l.into_entry("m", RouteMode::Star).unwrap());
+            CacheTurn::begin(Some(("c", cache)), "m", RouteMode::Star, tokens)
+        }
+        let mixed = vec![server(us, 0, 16), server(r, 16, 32)];
+        let remote = vec![server(r, 0, 32)];
+
+        for (path, mode, drops) in [
+            (&mixed, LocalRoute::Never, true),
+            (&mixed, LocalRoute::Only, true),
+            (&remote, LocalRoute::Only, true),
+            (&remote, LocalRoute::Never, false),
+            (&mixed, LocalRoute::Neutral, false),
+            (&mixed, LocalRoute::Prefer, false),
+        ] {
+            let cache = ConversationCache::default();
+            let mut turn = turn_over(&cache, path, &fed, &tokens);
+            assert!(turn.resume.is_some(), "{mode:?}: the turn starts as a hit");
+            let why = turn.enforce_local_route(&us, mode, tokens.len());
+            assert_eq!(why.is_some(), drops, "{mode:?} {why:?}");
+            assert_eq!(turn.resume.is_some(), !drops, "{mode:?}");
+            let rep = turn.report().unwrap();
+            if drops {
+                assert_eq!(
+                    (rep.state, rep.reused_tokens, rep.prefill_tokens),
+                    (CacheState::Miss, 0, tokens.len() as u32),
+                    "{mode:?}"
+                );
+                assert_eq!(rep.miss_reason, why, "{mode:?}");
+            } else {
+                assert_eq!(
+                    (rep.state, rep.reused_tokens),
+                    (CacheState::Hit, 100),
+                    "{mode:?}"
+                );
+            }
+        }
     }
 
     #[test]
