@@ -3100,9 +3100,10 @@ async fn dial_entries<'a>(
     failed
 }
 
-/// Pin a path, then dial only its peers. A peer whose dial fails joins
-/// `unreached` and the path is pinned again, until every remote hop on it
-/// has been dialed once; a path wholly our own dials nobody.
+/// Pin a path, then dial only its peers, one at a time. A peer whose dial
+/// fails joins `unreached` and the path is pinned again, so a hop the new
+/// path drops is never dialed. It ends when every remote hop on the path has
+/// been dialed once; a path wholly our own dials nobody.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pin_and_dial(
     client: &mut P2PClient,
@@ -3168,8 +3169,8 @@ impl Dial for LiveDial<'_> {
     }
 }
 
-/// [`pin_and_dial`]'s loop; `dial` takes the path's not-yet-dialed remote
-/// entries and returns the peers it failed to reach.
+/// [`pin_and_dial`]'s loop; `dial` is given one not-yet-dialed remote entry
+/// at a time and returns it if it failed to reach it.
 async fn pin_then_dial(
     chain: &[BlockServerEntry],
     total_blocks: usize,
@@ -3187,24 +3188,24 @@ async fn pin_then_dial(
             unreached,
             Some((our_peer_id, local_route)),
         )?;
-        let fresh: Vec<BlockServerEntry> = path
+        // One dial per pass: a failure re-pins before the rest of the path
+        // is dialed, since the new path may not need them.
+        let Some(next) = path
             .iter()
-            .filter(|e| e.peer_id != *our_peer_id && tried.insert(e.peer_id))
+            .find(|e| e.peer_id != *our_peer_id && !tried.contains(&e.peer_id))
             .cloned()
-            .collect();
-        if fresh.is_empty() {
+        else {
             return Ok(path);
-        }
-        let dialed: Vec<PeerId> = fresh.iter().map(|e| e.peer_id).collect();
-        let failed = dialer.dial(fresh).await;
-        // A peer that answers now loses an earlier attempt's penalty.
-        for p in dialed.iter().filter(|p| !failed.contains(p)) {
-            unreached.remove(p);
-        }
+        };
+        let peer = next.peer_id;
+        tried.insert(peer);
+        let failed = dialer.dial(vec![next]).await;
         if failed.is_empty() {
-            return Ok(path);
+            // A peer that answers now loses an earlier attempt's penalty.
+            unreached.remove(&peer);
+        } else {
+            unreached.extend(failed);
         }
-        unreached.extend(failed);
     }
 }
 
@@ -6081,6 +6082,19 @@ mod tests {
         mode: LocalRoute,
         down: &[PeerId],
     ) -> (Result<Vec<Hop>>, Vec<Vec<PeerId>>) {
+        let none = std::collections::HashSet::new();
+        pin_dialing_from(chain, us, mode, down, &none, none.clone())
+    }
+
+    /// [`pin_dialing`] with `failed_peers` and a starting `unreached`.
+    fn pin_dialing_from(
+        chain: &[BlockServerEntry],
+        us: PeerId,
+        mode: LocalRoute,
+        down: &[PeerId],
+        failed_peers: &std::collections::HashSet<PeerId>,
+        mut unreached: std::collections::HashSet<PeerId>,
+    ) -> (Result<Vec<Hop>>, Vec<Vec<PeerId>>) {
         struct Fake<'a> {
             down: &'a [PeerId],
             batches: Vec<Vec<PeerId>>,
@@ -6096,15 +6110,13 @@ mod tests {
             down,
             batches: Vec::new(),
         };
-        let mut unreached = std::collections::HashSet::new();
-        let none = std::collections::HashSet::new();
         let path = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
             .block_on(pin_then_dial(
                 chain,
                 32,
-                &none,
+                failed_peers,
                 &mut unreached,
                 (&us, mode),
                 &mut fake,
@@ -6156,6 +6168,61 @@ mod tests {
         let chain = vec![server(us, 0, 16), server(a, 16, 32)];
         let (path, batches) = pin_dialing(&chain, us, LocalRoute::Prefer, &[a]);
         assert_eq!(path.unwrap(), [(us, 0), (a, 16)]);
+        assert_eq!(batches, [vec![a]]);
+    }
+
+    #[test]
+    fn a_hop_the_repin_drops_is_never_dialed() {
+        let (us, a, b, c) = (
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+        );
+        // `c` alone is fewer hops but was unreached before, so `a`+`b` is
+        // pinned. `a` is down; the re-pin takes `c`, which leaves `b` out.
+        let chain = vec![server(a, 0, 16), server(b, 16, 32), server(c, 0, 32)];
+        let none = std::collections::HashSet::new();
+        let (path, batches) = pin_dialing_from(
+            &chain,
+            us,
+            LocalRoute::Neutral,
+            &[a],
+            &none,
+            [c].into_iter().collect(),
+        );
+        assert_eq!(path.unwrap(), [(c, 0)]);
+        assert_eq!(batches, [vec![a], vec![c]]);
+    }
+
+    #[test]
+    fn a_failed_own_shard_is_routed_around_under_prefer() {
+        let (us, a) = (PeerId::random(), PeerId::random());
+        // Our shard covers everything and `prefer` would pick it, but its hop
+        // failed earlier in the run: the path goes to `a`, which is dialed.
+        let chain = vec![server(us, 0, 32), server(a, 0, 32)];
+        let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
+        let (path, batches) = pin_dialing_from(
+            &chain,
+            us,
+            LocalRoute::Prefer,
+            &[],
+            &failed,
+            std::collections::HashSet::new(),
+        );
+        assert_eq!(path.unwrap(), [(a, 0)]);
+        assert_eq!(batches, [vec![a]]);
+
+        // With `a` down too, the dead `a` is the last resort; ours stays out.
+        let (path, batches) = pin_dialing_from(
+            &chain,
+            us,
+            LocalRoute::Prefer,
+            &[a],
+            &failed,
+            std::collections::HashSet::new(),
+        );
+        assert_eq!(path.unwrap(), [(a, 0)]);
         assert_eq!(batches, [vec![a]]);
     }
 

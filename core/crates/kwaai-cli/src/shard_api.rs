@@ -65,6 +65,10 @@ struct AppState {
     /// Prompt tokens per prefill step (#301).
     prefill_chunk: usize,
     our_peer_id: PeerId,
+    /// Peers a request failed to dial, kept across requests so a dead peer
+    /// costs one dial rather than one per request; a peer that answers a
+    /// later dial leaves it. Locked only while `client` is held.
+    unreached: Mutex<std::collections::HashSet<PeerId>>,
     route: crate::routing::RouteMode,
     /// `shard.local_route`, read when the API starts.
     local_route: LocalRoute,
@@ -244,7 +248,7 @@ async fn run_inference(
     let mut client_guard = state.client.lock().await;
     let mut failed_peers: std::collections::HashSet<libp2p::PeerId> =
         std::collections::HashSet::new();
-    let mut unreached = std::collections::HashSet::new();
+    let mut unreached = state.unreached.lock().await;
 
     // Pin peer path for this request so KV-caches stay coherent.
     let mut pinned_path = match crate::shard_cmd::pin_and_dial(
@@ -995,6 +999,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         bos_id,
         prefill_chunk: crate::shard_cmd::prefill_chunk_tokens_for_model(&model_dir),
         our_peer_id,
+        unreached: Mutex::new(std::collections::HashSet::new()),
         route: crate::routing::RouteMode::resolve(None, &cfg),
         local_route: cfg.shard.local_route(),
         #[cfg(feature = "llama-cpp")]
