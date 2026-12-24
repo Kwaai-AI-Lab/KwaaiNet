@@ -944,7 +944,7 @@ async fn cmd_ingest(
                         let client = client.clone();
                         Box::pin(async move {
                             let guard = client.lock().await;
-                            rpc_upload_vectors(&guard, &eve_peer_id, tenant_id, vectors).await
+                            rpc_upload_vectors(&*guard, &eve_peer_id, tenant_id, vectors).await
                         })
                             as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>
                     },
@@ -1535,7 +1535,7 @@ async fn cmd_query(
                         let client = client.clone();
                         Box::pin(async move {
                             let guard = client.lock().await;
-                            let raw = rpc_search_vectors(&guard, &ep, tenant_id, emb, k).await?;
+                            let raw = rpc_search_vectors(&*guard, &ep, tenant_id, emb, k).await?;
                             Ok(raw.into_iter().map(|r| (r.id, r.score)).collect())
                         })
                             as Pin<
@@ -2219,8 +2219,9 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                     let c = client2.clone();
                     Box::pin(async move {
                         let guard = c.lock().await;
-                        let raw = rpc_search_vectors(&guard, &eve_peer_id, tenant_id, embedding, k)
-                            .await?;
+                        let raw =
+                            rpc_search_vectors(&*guard, &eve_peer_id, tenant_id, embedding, k)
+                                .await?;
                         Ok(raw.into_iter().map(|r| (r.id, r.score)).collect())
                     })
                         as Pin<
@@ -3574,7 +3575,7 @@ async fn run_sync_pass(
                         let c = client.clone();
                         Box::pin(async move {
                             let guard = c.lock().await;
-                            crate::storage_rpc::rpc_upload_vectors(&guard, &ep, tenant_id, vectors)
+                            crate::storage_rpc::rpc_upload_vectors(&*guard, &ep, tenant_id, vectors)
                                 .await
                         })
                             as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>

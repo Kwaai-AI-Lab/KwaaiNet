@@ -18,8 +18,8 @@
 //! Each operation serialises its inputs/outputs as msgpack inside the
 //! `payload` field, keeping the outer envelope stable regardless of op.
 
+use crate::peer_rpc::PeerRpc;
 use anyhow::{bail, Context, Result};
-use kwaai_p2p_daemon::{self, P2PClient};
 use kwaai_storage::{SearchResult, StorageDb, TenantInfo, TenantManager, VectorStore};
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
@@ -362,14 +362,14 @@ fn encode_ok<T: Serialize>(val: &T) -> StorageResponse {
 // Public API for Bob nodes — Phase 2/3 vpk tenant commands will call these.
 
 /// Generic one-shot RPC call to an Eve node.
-async fn call_storage(
-    client: &P2PClient,
+async fn call_storage<P: PeerRpc>(
+    client: &P,
     peer_id: &PeerId,
     req: StorageRequest,
 ) -> Result<StorageResponse> {
     let req_bytes = rmp_serde::to_vec_named(&req).context("serialise StorageRequest")?;
     let resp_bytes = client
-        .call_unary_handler(&peer_id.to_bytes(), STORAGE_PROTO, &req_bytes)
+        .call_unary(peer_id, STORAGE_PROTO, &req_bytes)
         .await
         .context("call_unary_handler storage")?;
     let resp: StorageResponse =
@@ -380,7 +380,7 @@ async fn call_storage(
     Ok(resp)
 }
 
-pub async fn rpc_health(client: &P2PClient, peer_id: &PeerId) -> Result<HealthPayload> {
+pub async fn rpc_health<P: PeerRpc>(client: &P, peer_id: &PeerId) -> Result<HealthPayload> {
     let resp = call_storage(
         client,
         peer_id,
@@ -394,8 +394,8 @@ pub async fn rpc_health(client: &P2PClient, peer_id: &PeerId) -> Result<HealthPa
     rmp_serde::from_slice(&resp.payload).context("decode HealthPayload")
 }
 
-pub async fn rpc_create_tenant(
-    client: &P2PClient,
+pub async fn rpc_create_tenant<P: PeerRpc>(
+    client: &P,
     peer_id: &PeerId,
     input: CreateTenantPayload,
 ) -> Result<TenantInfo> {
@@ -414,8 +414,8 @@ pub async fn rpc_create_tenant(
 }
 
 #[allow(dead_code)]
-pub async fn rpc_upload_vectors(
-    client: &P2PClient,
+pub async fn rpc_upload_vectors<P: PeerRpc>(
+    client: &P,
     peer_id: &PeerId,
     tenant_id: Uuid,
     vectors: Vec<(i64, Vec<f32>)>,
@@ -439,8 +439,8 @@ pub async fn rpc_upload_vectors(
 }
 
 #[allow(dead_code)]
-pub async fn rpc_search_vectors(
-    client: &P2PClient,
+pub async fn rpc_search_vectors<P: PeerRpc>(
+    client: &P,
     peer_id: &PeerId,
     tenant_id: Uuid,
     query: Vec<f32>,
@@ -461,8 +461,8 @@ pub async fn rpc_search_vectors(
 }
 
 #[allow(dead_code)]
-pub async fn rpc_delete_vectors(
-    client: &P2PClient,
+pub async fn rpc_delete_vectors<P: PeerRpc>(
+    client: &P,
     peer_id: &PeerId,
     tenant_id: Uuid,
     ids: Vec<i64>,
@@ -481,8 +481,8 @@ pub async fn rpc_delete_vectors(
     rmp_serde::from_slice::<usize>(&resp.payload).context("decode delete count")
 }
 
-pub async fn rpc_delete_tenant(
-    client: &P2PClient,
+pub async fn rpc_delete_tenant<P: PeerRpc>(
+    client: &P,
     peer_id: &PeerId,
     tenant_id: Uuid,
 ) -> Result<()> {
@@ -499,7 +499,7 @@ pub async fn rpc_delete_tenant(
     .map(|_| ())
 }
 
-pub async fn rpc_list_tenants(client: &P2PClient, peer_id: &PeerId) -> Result<Vec<TenantInfo>> {
+pub async fn rpc_list_tenants<P: PeerRpc>(client: &P, peer_id: &PeerId) -> Result<Vec<TenantInfo>> {
     let resp = call_storage(
         client,
         peer_id,

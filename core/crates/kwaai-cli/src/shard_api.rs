@@ -238,12 +238,13 @@ async fn run_inference(
         crate::shard_cmd::rand_session_id(),
         state.prefill_chunk,
     );
-    let mut router = crate::routing::Router::open(state.route, &state.our_peer_id).await;
     let mut client_guard = state.client.lock().await;
+    let mut router =
+        crate::routing::Router::open(state.route, &*client_guard, &state.our_peer_id).await;
     let mut failed_peers: std::collections::HashSet<libp2p::PeerId> =
         std::collections::HashSet::new();
     let mut unreached =
-        crate::shard_cmd::unreached_peers(&mut client_guard, &state.chain, &state.our_peer_id)
+        crate::shard_cmd::unreached_peers(&mut *client_guard, &state.chain, &state.our_peer_id)
             .await;
 
     // Pin peer path for this request so KV-caches stay coherent.
@@ -292,7 +293,7 @@ async fn run_inference(
 
         let logits_bytes = match router
             .forward(
-                &mut client_guard,
+                &mut *client_guard,
                 &pinned_path,
                 state.total_blocks,
                 cur.session_id,
@@ -311,7 +312,7 @@ async fn run_inference(
             Err(e) => {
                 // Try rebuilding path excluding failed peer
                 unreached = crate::shard_cmd::unreached_peers(
-                    &mut client_guard,
+                    &mut *client_guard,
                     &state.chain,
                     &state.our_peer_id,
                 )

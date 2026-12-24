@@ -93,7 +93,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     let mut healthy_shards: Vec<EveShard> = Vec::new();
     for shard in shards {
         let client_guard = shard.client.lock().await;
-        let probe = rpc_health(&client_guard, &shard.peer_id).await;
+        let probe = rpc_health(&*client_guard, &shard.peer_id).await;
         drop(client_guard);
         if let Err(e) = probe {
             println!(
@@ -107,7 +107,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         let client_guard = shard.client.lock().await;
         for _ in 0..19 {
             let t0 = Instant::now();
-            let _ = rpc_health(&client_guard, &shard.peer_id).await;
+            let _ = rpc_health(&*client_guard, &shard.peer_id).await;
             samples.push(t0.elapsed());
         }
         drop(client_guard);
@@ -197,7 +197,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
                 vector_dimension: dim,
             };
             let client = shard.client.lock().await;
-            let info = rpc_create_tenant(&client, &shard.peer_id, payload)
+            let info = rpc_create_tenant(&*client, &shard.peer_id, payload)
                 .await
                 .with_context(|| format!("create tenant on {}", short_id(&shard.peer_id)))?;
             shard.tenant_id = info.tenant_id;
@@ -223,7 +223,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
                 async move {
                     let c = client.lock().await;
                     for chunk in chunks {
-                        rpc_upload_vectors(&c, &peer_id, tid, chunk).await?;
+                        rpc_upload_vectors(&*c, &peer_id, tid, chunk).await?;
                     }
                     anyhow::Ok(())
                 }
@@ -331,7 +331,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         // ── Cleanup ──────────────────────────────────────────────────────────
         for shard in &shards {
             let client = shard.client.lock().await;
-            let _ = rpc_delete_tenant(&client, &shard.peer_id, shard.tenant_id).await;
+            let _ = rpc_delete_tenant(&*client, &shard.peer_id, shard.tenant_id).await;
         }
         let _ = std::fs::remove_dir_all(&local_dir);
         println!();
@@ -606,7 +606,7 @@ async fn search_sharded(
             let q = query.to_vec();
             async move {
                 let c = client.lock().await;
-                rpc_search_vectors(&c, &peer_id, tid, q, top_k).await
+                rpc_search_vectors(&*c, &peer_id, tid, q, top_k).await
             }
         })
         .collect();

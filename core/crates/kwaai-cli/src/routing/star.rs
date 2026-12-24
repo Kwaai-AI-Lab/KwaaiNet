@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::peer_rpc::PeerRpc;
 use anyhow::Result;
-use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 
 use super::hop::{
@@ -28,8 +28,8 @@ use crate::shard_cmd::{
 /// the caller rebuild the path rather than this loop skipping ahead. Each
 /// hop gets its `kv.expect` and reports into `kv.reported`.
 #[allow(clippy::too_many_arguments)]
-pub async fn forward_through_chain(
-    client: &mut P2PClient,
+pub async fn forward_through_chain<P: PeerRpc>(
+    client: &mut P,
     chain: &[BlockServerEntry],
     total_blocks: usize,
     session_id: u64,
@@ -66,8 +66,8 @@ pub async fn forward_through_chain(
 /// carries the activations that reached it — how a forward chain that stopped
 /// part-way resumes in star.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn forward_from(
-    client: &mut P2PClient,
+pub(super) async fn forward_from<P: PeerRpc>(
+    client: &mut P,
     chain: &[BlockServerEntry],
     total_blocks: usize,
     session_id: u64,

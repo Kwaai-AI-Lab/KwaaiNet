@@ -363,7 +363,7 @@ async fn do_chat(state: &RagState, req: ChatRequest) -> Result<serde_json::Value
                     let c = client.clone();
                     Box::pin(async move {
                         let guard = c.lock().await;
-                        let raw = rpc_search_vectors(&guard, &ep, tenant_id, emb, k).await?;
+                        let raw = rpc_search_vectors(&*guard, &ep, tenant_id, emb, k).await?;
                         Ok(raw.into_iter().map(|r| (r.id, r.score)).collect())
                     })
                         as Pin<
@@ -531,7 +531,7 @@ async fn do_search(
                     let c = client.clone();
                     Box::pin(async move {
                         let guard = c.lock().await;
-                        let raw = rpc_search_vectors(&guard, &ep, tenant_id, emb, k).await?;
+                        let raw = rpc_search_vectors(&*guard, &ep, tenant_id, emb, k).await?;
                         Ok(raw.into_iter().map(|r| (r.id, r.score)).collect())
                     })
                         as Pin<
@@ -610,7 +610,7 @@ async fn api_delete_doc(
             None => {
                 let client = state.client.as_ref().unwrap().lock().await;
                 let _ = rpc_delete_vectors(
-                    &client,
+                    &*client,
                     &state.eve_peer.unwrap(),
                     state.tenant_id,
                     ids.clone(),
@@ -708,7 +708,7 @@ async fn api_ingest(
                             let c = client.clone();
                             Box::pin(async move {
                                 let guard = c.lock().await;
-                                rpc_upload_vectors(&guard, &ep, tenant_id, vectors).await
+                                rpc_upload_vectors(&*guard, &ep, tenant_id, vectors).await
                             })
                                 as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>
                         },
