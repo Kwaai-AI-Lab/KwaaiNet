@@ -693,6 +693,8 @@ fn estimate_tokens(text: &str) -> u32 {
 ///
 /// Returns `Some(path)` when: all blocks are hosted by our peer AND a GGUF
 /// model file is available (via CLI args, Ollama, or ~/.kwaainet/models/).
+/// `shard.local_route: never` rules out auto-detection; an explicit
+/// `--gguf-path` or `--ollama-model` still wins, with a warning.
 #[cfg(feature = "llama-cpp")]
 fn detect_gguf_path(
     chain: &[BlockServerEntry],
@@ -700,10 +702,20 @@ fn detect_gguf_path(
     our_peer_id: &PeerId,
     args: &ShardApiArgs,
     model_ref: &str,
+    local_route: LocalRoute,
 ) -> Option<std::path::PathBuf> {
+    let never = local_route == LocalRoute::Never;
+    let overrides = |flag: &str| {
+        if never {
+            print_warning(&format!(
+                "{flag} overrides shard.local_route: never — running the model on this node"
+            ));
+        }
+    };
     // Explicit --gguf-path always wins (user override, skip coverage check)
     if let Some(ref p) = args.gguf_path {
         if p.exists() {
+            overrides("--gguf-path");
             return Some(p.clone());
         }
     }
@@ -711,8 +723,14 @@ fn detect_gguf_path(
     // Explicit --ollama-model also overrides coverage check
     if let Some(ref name) = args.ollama_model {
         if let Ok(path) = crate::ollama::resolve_model_blob(name) {
+            overrides("--ollama-model");
             return Some(path);
         }
+    }
+
+    if never {
+        print_info("shard.local_route: never — not running the model on this node");
+        return None;
     }
 
     // For auto-detection, require our own entries alone to cover every block.
@@ -940,10 +958,14 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     // Detect llama.cpp fast path (full model on this node + GGUF available)
     #[cfg(feature = "llama-cpp")]
     let llama_model: Option<Arc<LlamaModelHolder>> = {
-        // `shard.local_route: never` rules out running the model here too.
-        let gguf = (cfg.shard.local_route() != LocalRoute::Never)
-            .then(|| detect_gguf_path(&chain, total_blocks, &our_peer_id, &args, &model_ref))
-            .flatten();
+        let gguf = detect_gguf_path(
+            &chain,
+            total_blocks,
+            &our_peer_id,
+            &args,
+            &model_ref,
+            cfg.shard.local_route(),
+        );
         match gguf {
             Some(gguf_path) => {
                 print_info(&format!("Loading llama.cpp model: {}", gguf_path.display()));
@@ -1030,6 +1052,31 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `never` skips auto-detection, but an explicit `--gguf-path` the user
+    /// typed still wins.
+    #[cfg(feature = "llama-cpp")]
+    #[test]
+    fn an_explicit_gguf_path_wins_over_local_route_never() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct W {
+            #[command(flatten)]
+            a: ShardApiArgs,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("m.gguf");
+        std::fs::write(&gguf, b"GGUF").unwrap();
+        let us = PeerId::random();
+        let detect = |argv: &[&str], mode| {
+            let w = W::try_parse_from(argv).unwrap();
+            detect_gguf_path(&[], 32, &us, &w.a, "no/such-model", mode)
+        };
+        let flag = ["x", "--gguf-path", gguf.to_str().unwrap()];
+        assert_eq!(detect(&flag, LocalRoute::Never), Some(gguf.clone()));
+        assert_eq!(detect(&flag, LocalRoute::Prefer), Some(gguf));
+        assert_eq!(detect(&["x"], LocalRoute::Never), None);
+    }
 
     async fn body_text(resp: Response) -> String {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
