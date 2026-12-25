@@ -373,10 +373,9 @@ fn a_corrupt_config_does_not_reach_a_running_node() {
     assert!(child.wait().unwrap().success());
 }
 
-/// Pinned, not endorsed: restart stops the node before it parses the file, so a
-/// typo in config.yaml turns a restart into an outage.
+/// A config that does not parse is refused before the running node is touched.
 #[test]
-fn restart_with_a_corrupt_config_stops_the_node_and_starts_none() {
+fn restart_with_a_corrupt_config_leaves_the_node_running() {
     let home = Home::sealed();
     let mut reaper = Reaper {
         home: &home,
@@ -389,16 +388,30 @@ fn restart_with_a_corrupt_config_stops_the_node_and_starts_none() {
 
     std::fs::write(home.file("config.yaml"), CORRUPT).unwrap();
     home.run(&["restart"]).code(1).stderr_has("parsing");
-    // Sealed only while a bad file stays fatal: a default config would dial production.
     assert_eq!(
         home.read("config.yaml"),
         CORRUPT,
         "restart rewrote the file"
     );
+    assert!(alive(pid), "a refused restart stopped the node");
+    assert_eq!(home.recorded_pid(), Some(pid));
+
+    home.run(&["stop"]).ok();
     let mut child = reaper.child.take().unwrap();
-    assert!(
-        wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
-        "restart no longer stops the node first: update this pin"
-    );
-    assert!(!home.pid_file().exists(), "and no new node took its place");
+    let exited = wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some());
+    assert!(exited, "the node outlived stop");
+}
+
+#[test]
+fn restart_with_a_corrupt_config_and_no_node_starts_none() {
+    let home = Home::sealed();
+    let _reaper = Reaper {
+        home: &home,
+        child: None,
+        pids: vec![],
+        detached: true,
+    };
+    std::fs::write(home.file("config.yaml"), CORRUPT).unwrap();
+    home.run(&["restart"]).code(1).stderr_has("parsing");
+    assert!(!home.pid_file().exists());
 }
