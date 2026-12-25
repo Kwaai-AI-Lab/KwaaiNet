@@ -1,0 +1,19 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                🛰  KwaaiNet P2P — Active Connections                 │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  [32m[direct][0m 12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3  [36m(bootstrap)[0m
+           /ip4/192.0.2.2/tcp/8080
+  [32m[direct][0m 12D3KooWQYhTNQdmr3ArTeUHRYzFg94BKyTkoWBDWez9kSCVe2Xo  [38;5;220m(trusted relay)[0m
+           /ip4/192.0.2.3/udp/8080/quic-v1
+  [32m[direct][0m 12D3KooWSHj3RRbBjD15g6wekV8y3mm57Pobmps2g2WJm6F67Lay
+           /ip4/192.0.2.5/tcp/8080
+  [33m[ relay][0m 12D3KooWLJtG8fd2hkQzTn96MrLvThmnNQjTUFZwGEsLRz5EmSzc
+           /ip4/198.51.100.2/tcp/4001/p2p/12D3KooWNRk8VBuTJTYyTbnJC7Nj2UN5jij4dJMo8wtSGT2hRzRP/p2p-circuit
+  [33m[ relay][0m 12D3KooWSHj3RRbBjD15g6wekV8y3mm57Pobmps2g2WJm6F67Lay
+           /ip4/198.51.100.2/tcp/4001/p2p/12D3KooWNRk8VBuTJTYyTbnJC7Nj2UN5jij4dJMo8wtSGT2hRzRP/p2p-circuit
+
+  💡 Total 5 connection(s): 3 direct, 2 via relay; 1 to bootstrap peer(s), 1 to trusted relay(s)
+  💡 Each row is one live connection — a peer with both a direct and a relay path (e.g. during a hole-punch upgrade) appears twice.
+─────────────────────────────────────────────────────────────────────

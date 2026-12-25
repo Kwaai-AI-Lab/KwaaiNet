@@ -1,0 +1,10 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                    🛰  KwaaiNet P2P — Manual Dial                    │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Target peer: 12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+  Multiaddr:   /ip4/192.0.2.2/tcp/8080/p2p/12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+
+[stderr]   ❌ connect_peer failed: dial failed: no addresses
+─────────────────────────────────────────────────────────────────────

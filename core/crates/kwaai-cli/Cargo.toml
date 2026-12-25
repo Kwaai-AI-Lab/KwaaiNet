@@ -69,6 +69,10 @@ async-stream = "0.3"
 # tokio-stream wraps UnixListener / mpsc::Receiver into the Stream impl
 # that tonic's serve_with_incoming_shutdown / ReceiverStream expect.
 tokio-stream = { version = "0.1", features = ["net"] }
+# Dial the daemon's gRPC Unix socket (rpc_client.rs, and the auth tests).
+# tower 0.4 is the line tonic 0.12 is built on.
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.4", features = ["util"] }
 
 # Not yet in workspace.dependencies
 sha1 = "0.10"
@@ -131,9 +135,6 @@ tokio = { workspace = true, features = ["test-util"] }
 # `placement`'s keyspace test asserts that placement is *not* computed in
 # libp2p-kad's SHA256 space. Test-only: nothing in the binary hashes with it.
 sha2 = "0.10"
-# Dial the gRPC Unix socket in the auth tests; both already in the lockfile.
-hyper-util = { version = "0.1", features = ["tokio"] }
-tower = { version = "0.4", features = ["util"] }
 
 [features]
 default = ["storage", "rag", "ipv6"]

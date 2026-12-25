@@ -1,0 +1,15 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                🛰  KwaaiNet P2P — Local Node Identity                │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Peer ID:  12D3KooWPjceQrSwdWXPyLLeABRXmuqt69Rg3sBYbU1Nft9HyQ6X
+
+  Addresses (3):
+    [direct] /ip4/203.0.113.7/tcp/8080
+    [ relay] /ip4/198.51.100.2/tcp/4001/p2p/12D3KooWNRk8VBuTJTYyTbnJC7Nj2UN5jij4dJMo8wtSGT2hRzRP/p2p-circuit
+    [direct] /ip6/2001:db8::7/udp/8080/quic-v1
+  IPv6 mode: auto
+
+  💡 Reachability: mixed (2 direct, 1 via relay) — partially reachable
+─────────────────────────────────────────────────────────────────────

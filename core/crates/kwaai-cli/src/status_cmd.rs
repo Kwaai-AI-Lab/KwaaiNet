@@ -1,0 +1,311 @@
+//! `kwaainet status` and `kwaainet node-health`.
+//!
+//! Each command gathers its facts into a view and renders the view into a
+//! [`Report`]. The renderers are pure, so the characterization tests in
+//! [`crate::golden`] can pin their output for fixed inputs whatever the
+//! facts are gathered from.
+//!
+//! The daemon's own facts come from its gRPC `Status` and `Network` ops
+//! ([`crate::rpc_client`]); the shard and storage children are still read
+//! from their PID files, which the daemon does not report on.
+
+use anyhow::Result;
+
+use crate::config::KwaaiNetConfig;
+use crate::daemon::{DaemonManager, ShardManager, StorageApiManager};
+use crate::display::*;
+use crate::rpc_client::{fail, RpcClient, RpcError};
+use kwaai_rpc::v1::{NetworkUpdate, StatusReply};
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+/// Everything `kwaainet status` prints.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatusView {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub uptime_secs: Option<u64>,
+    pub cpu_percent: Option<f32>,
+    pub memory_mb: Option<f64>,
+    pub shard_running: bool,
+    pub shard_pid: Option<u32>,
+    /// Present only when storage is configured (text output only).
+    pub storage: Option<StorageLine>,
+}
+
+/// The storage API line of `status`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StorageLine {
+    pub running: bool,
+    pub pid: u32,
+    pub port: u16,
+}
+
+pub fn render_status_json(v: &StatusView) -> String {
+    #[derive(serde::Serialize)]
+    struct StatusJson {
+        running: bool,
+        pid: Option<u32>,
+        uptime_secs: Option<u64>,
+        cpu_percent: Option<f32>,
+        memory_mb: Option<f64>,
+        shard_running: bool,
+        shard_pid: Option<u32>,
+    }
+    let out = StatusJson {
+        running: v.running,
+        pid: v.pid,
+        uptime_secs: v.uptime_secs,
+        cpu_percent: v.cpu_percent,
+        memory_mb: v.memory_mb,
+        shard_running: v.shard_running,
+        shard_pid: v.shard_pid,
+    };
+    serde_json::to_string(&out).unwrap_or_default()
+}
+
+pub fn render_status_text(v: &StatusView) -> Report {
+    let mut r = Report::new();
+    r.box_header("📊 KwaaiNet Node Status");
+
+    if v.running {
+        let pid = v.pid.unwrap_or(0);
+        let uptime = v
+            .uptime_secs
+            .map(format_uptime)
+            .unwrap_or_else(|| "unknown".to_string());
+        let cpu = v
+            .cpu_percent
+            .map(|c| format!("{:.1}%", c))
+            .unwrap_or_else(|| "n/a".to_string());
+        let mem = v
+            .memory_mb
+            .map(|m| format!("{:.0} MB", m))
+            .unwrap_or_else(|| "n/a".to_string());
+
+        r.line("  🟢 Status:  Running");
+        r.line(format!("  🔢 PID:     {}", pid));
+        r.line(format!("  ⏱️  Uptime:  {}", uptime));
+        r.line(format!("  💻 CPU:     {}", cpu));
+        r.line(format!("  🧠 Memory:  {}", mem));
+    } else {
+        r.line("  🔴 Status:  Not running");
+        r.info("Start with: kwaainet start --daemon");
+    }
+
+    r.blank();
+    if v.shard_running {
+        r.line(format!(
+            "  🟢 Shard:   Running (PID {})",
+            v.shard_pid.unwrap_or(0)
+        ));
+    } else {
+        r.line("  ⚫ Shard:   Not running");
+        r.info("Block-shard serving is opt-in — enable with: kwaainet start --daemon --shard");
+        r.info("Or persist it: kwaainet config set contribute.shards true");
+    }
+
+    if let Some(s) = &v.storage {
+        r.blank();
+        if s.running {
+            r.line(format!(
+                "  🟢 Storage: Running (PID {}, port {})",
+                s.pid, s.port
+            ));
+        } else {
+            r.line("  🔴 Storage: Not running");
+            r.info("Restart node: kwaainet stop && kwaainet start --daemon");
+        }
+    }
+
+    r.separator();
+    r
+}
+
+/// The daemon's half of the view, from its `StatusReply` (`None`: no daemon).
+///
+/// Fields an older daemon does not send read as unknown — no pid, no CPU or
+/// memory — rather than as zero.
+pub fn status_view_from_reply(reply: Option<&StatusReply>) -> StatusView {
+    let Some(reply) = reply else {
+        return StatusView::default();
+    };
+    StatusView {
+        running: true,
+        pid: (reply.pid != 0).then_some(reply.pid),
+        uptime_secs: Some(reply.uptime_secs),
+        cpu_percent: reply.resources.as_ref().map(|r| r.cpu_percent),
+        memory_mb: reply.resources.as_ref().map(|r| r.memory_mb),
+        ..StatusView::default()
+    }
+}
+
+/// The daemon's `StatusReply`, or `None` when no daemon is running. Any other
+/// failure — a rejected token above all — is the command's error.
+async fn daemon_status() -> Result<Option<StatusReply>> {
+    let reply = async {
+        let mut client = RpcClient::connect().await?;
+        client.status().await
+    }
+    .await;
+    match reply {
+        Ok(r) => Ok(Some(r)),
+        Err(RpcError::NotRunning) => Ok(None),
+        Err(e) => Err(fail(e)),
+    }
+}
+
+pub async fn status(json: bool) -> Result<()> {
+    let shard_mgr = ShardManager::new();
+    let mut view = status_view_from_reply(daemon_status().await?.as_ref());
+    view.shard_running = shard_mgr.is_running();
+    view.shard_pid = shard_mgr.read_pid();
+
+    if json {
+        println!("{}", render_status_json(&view));
+        return Ok(());
+    }
+
+    // Show storage API status (only when storage is configured)
+    let storage_mgr = StorageApiManager::new();
+    let cfg = KwaaiNetConfig::load_or_create().unwrap_or_default();
+    if cfg.storage.is_some() {
+        view.storage = Some(StorageLine {
+            running: storage_mgr.is_running(),
+            pid: storage_mgr.read_pid().unwrap_or(0),
+            port: cfg.vpk_local_port.unwrap_or(7432),
+        });
+    }
+    render_status_text(&view).emit();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// node-health
+// ---------------------------------------------------------------------------
+
+/// Everything `kwaainet node-health` prints.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeHealthView {
+    pub daemon_running: bool,
+    /// Our peer id and live connection count, or `None` when the p2p node
+    /// could not be reached.
+    pub p2p: Option<(String, usize)>,
+    pub ollama_port: u16,
+    /// Models Ollama reported, or `None` when it could not be reached.
+    pub ollama_models: Option<usize>,
+    pub ollama_manage: bool,
+}
+
+pub fn render_node_health(v: &NodeHealthView) -> Report {
+    let mut r = Report::new();
+    r.box_header("🩺 Node Health");
+
+    r.line(format!(
+        "  kwaainet daemon : {}",
+        if v.daemon_running {
+            "✅ running"
+        } else {
+            "❌ stopped"
+        }
+    ));
+
+    match &v.p2p {
+        Some((peer_id, peer_count)) => {
+            r.line("  p2p node        : ✅ running");
+            r.line(format!("  peer ID         : {}", peer_id));
+            r.line(format!("  connected peers : {}", peer_count));
+        }
+        None => r.line("  p2p node        : ❌ unreachable"),
+    }
+
+    match v.ollama_models {
+        Some(model_count) => r.line(format!(
+            "  Ollama (:{})    : ✅ running ({} model(s) loaded)",
+            v.ollama_port, model_count
+        )),
+        None => r.line(format!("  Ollama (:{})    : ❌ unreachable", v.ollama_port)),
+    }
+
+    r.line(format!(
+        "  ollama_manage   : {}",
+        if v.ollama_manage {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    ));
+    r.separator();
+    r
+}
+
+/// Ollama's `/api/tags`: the number of models it lists, or `None` when it
+/// does not answer.
+async fn ollama_model_count(port: u16) -> Option<usize> {
+    let ollama_url = format!("http://localhost:{}/api/tags", port);
+    let resp = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap_or_default()
+        .get(&ollama_url)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    Some(body["models"].as_array().map(|a| a.len()).unwrap_or(0))
+}
+
+/// node-health's p2p line from the daemon's `NetworkUpdate`: our peer id and
+/// the live connection count.
+///
+/// The id is printed as hex of the peer id's bytes, which is how the control
+/// socket's IDENTIFY reported it and so how node-health has always shown it.
+/// An id that does not parse is shown as sent.
+pub fn node_health_p2p(update: &NetworkUpdate) -> (String, usize) {
+    let id = update
+        .self_status
+        .as_ref()
+        .map(|s| s.peer_id.as_str())
+        .unwrap_or_default();
+    let shown = id
+        .parse::<libp2p::PeerId>()
+        .map(|p| hex::encode(p.to_bytes()))
+        .unwrap_or_else(|_| id.to_string());
+    (shown, update.connected.len())
+}
+
+pub async fn node_health() -> Result<()> {
+    let cfg = KwaaiNetConfig::load_or_create()?;
+    let mgr = DaemonManager::new();
+
+    // p2p node — the daemon's view of its own swarm. A rejected token still
+    // renders the report, then fails the command.
+    let network = async {
+        let mut client = RpcClient::connect().await?;
+        client.network().await
+    }
+    .await;
+    let (p2p, auth_failure) = match network {
+        Ok(update) => (Some(node_health_p2p(&update)), None),
+        Err(e @ RpcError::Auth(_)) => (None, Some(e)),
+        Err(_) => (None, None),
+    };
+
+    let view = NodeHealthView {
+        daemon_running: mgr.is_running(),
+        p2p,
+        ollama_port: cfg.ollama_port,
+        ollama_models: ollama_model_count(cfg.ollama_port).await,
+        ollama_manage: cfg.ollama_manage,
+    };
+    render_node_health(&view).emit();
+    match auth_failure {
+        Some(e) => Err(fail(e)),
+        None => Ok(()),
+    }
+}
