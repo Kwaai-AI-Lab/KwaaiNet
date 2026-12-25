@@ -1,0 +1,415 @@
+//! The CLI's client for the local daemon's gRPC API — the same authenticated
+//! `kwaai.v1.KwaaiNet` service KwaaiNetGUI drives (#316).
+//!
+//! Three things every command needs, built once here:
+//!
+//! * **Finding the daemon** the way the GUI does
+//!   (`lib/src/chat/kwaai_rpc_client.dart`): the Unix socket
+//!   `<KWAAINET_HOME>/run/kwaai.sock`, unless a TCP port is asked for
+//!   (`KWAAINET_GRPC_PORT`, or `grpc_port` in config.yaml), in which case
+//!   `127.0.0.1:<port>`. With no socket the port the daemon recorded in
+//!   `run/kwaainet.grpc` is used. Windows has no socket and goes straight to
+//!   TCP.
+//! * **Authenticating** with the per-start bearer token in
+//!   `run/kwaainet.token` (or the file `KWAAINET_GRPC_TOKEN_FILE` names).
+//! * **One operation** on the multiplexed `Session` stream: send a single
+//!   `ClientFrame`, read `ServerFrame`s for its id until `Done` or `Error`.
+//!
+//! Failures come back as [`RpcError`]. Whatever says "no daemon here" — no
+//! socket, no port file, a refused connection — is the single
+//! [`RpcError::NotRunning`]; a rejected or missing token is the distinct
+//! [`RpcError::Auth`]. Both make the command exit non-zero.
+//!
+//! Nothing here writes config.yaml: CLI flags are ephemeral overrides.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use kwaai_rpc::auth::BearerAuth;
+use kwaai_rpc::tonic::service::interceptor::InterceptedService;
+use kwaai_rpc::v1::{client_frame, kwaai_net_client::KwaaiNetClient, server_frame, ClientFrame};
+use tonic::transport::Channel;
+
+/// The one message for "there is no daemon to talk to".
+pub const NOT_RUNNING: &str = "node not running — run `kwaainet start`";
+
+/// Env var naming the daemon's TCP port. Same name the daemon and the GUI use.
+pub const GRPC_PORT_ENV: &str = crate::grpc_server::GRPC_PORT_ENV;
+
+/// How long to wait for the daemon to accept a connection. Local, so a
+/// healthy daemon answers in milliseconds; this only bounds a wedged one.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Why a call to the daemon did not produce a result.
+#[derive(Debug)]
+pub enum RpcError {
+    /// No daemon is listening for this KWAAINET_HOME.
+    NotRunning,
+    /// A daemon answered but did not accept our token, or there is no token
+    /// to present.
+    Auth(String),
+    /// The operation ran and failed: the daemon's `Error` frame.
+    Op {
+        code: kwaai_rpc::v1::error::Code,
+        message: String,
+    },
+    /// The connection broke, or the daemon said something we cannot read.
+    Transport(String),
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RpcError::NotRunning => f.write_str(NOT_RUNNING),
+            RpcError::Auth(detail) => write!(
+                f,
+                "the running node rejected this client's credentials ({detail}) — \
+                 check that KWAAINET_HOME (or KWAAINET_GRPC_TOKEN_FILE) points at \
+                 the node's own run/kwaainet.token"
+            ),
+            RpcError::Op { code, message } => {
+                write!(f, "the node reported {}: {message}", code.as_str_name())
+            }
+            RpcError::Transport(detail) => write!(f, "talking to the node failed: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+/// Where a daemon listens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Unix(PathBuf),
+    Tcp(u16),
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Endpoint::Unix(p) => write!(f, "unix:{}", p.display()),
+            Endpoint::Tcp(port) => write!(f, "127.0.0.1:{port}"),
+        }
+    }
+}
+
+/// Everything endpoint resolution reads, gathered so a test can supply it
+/// without touching process-wide env.
+#[derive(Debug, Clone)]
+pub struct Locator {
+    /// The KwaaiNet home (`KWAAINET_HOME`, else `~/.kwaainet`).
+    pub home: PathBuf,
+    /// A TCP port asked for explicitly: `KWAAINET_GRPC_PORT`, then
+    /// `grpc_port` in config.yaml. Port 0 (an ephemeral bind) names no port
+    /// a client can dial, so it counts as no override.
+    pub port_override: Option<u16>,
+}
+
+impl Locator {
+    /// The locator for this process: env, then config.yaml.
+    pub fn from_env() -> Self {
+        let home = crate::config::kwaainet_dir();
+        let from_env = std::env::var(GRPC_PORT_ENV)
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok());
+        let port_override = from_env
+            .or_else(|| configured_grpc_port(&home.join("config.yaml")))
+            .filter(|p| *p != 0);
+        Self {
+            home,
+            port_override,
+        }
+    }
+
+    fn run_dir(&self) -> PathBuf {
+        self.home.join("run")
+    }
+
+    /// Where the daemon for this home should be listening, or
+    /// [`RpcError::NotRunning`] when nothing says one is.
+    pub fn resolve(&self) -> Result<Endpoint, RpcError> {
+        if let Some(port) = self.port_override {
+            return Ok(Endpoint::Tcp(port));
+        }
+        #[cfg(unix)]
+        {
+            let sock = self.run_dir().join("kwaai.sock");
+            if sock.exists() {
+                return Ok(Endpoint::Unix(sock));
+            }
+        }
+        // The port the daemon bound. Not a guess at 8093: another home's
+        // daemon may hold the default, and answering for it would be worse
+        // than saying nothing is running here.
+        match read_port_file(&self.run_dir().join("kwaainet.grpc")) {
+            Some(port) => Ok(Endpoint::Tcp(port)),
+            None => Err(RpcError::NotRunning),
+        }
+    }
+
+    /// The bearer token to present, read via
+    /// [`kwaai_rpc::auth::client_token`] (honours `KWAAINET_GRPC_TOKEN_FILE`).
+    fn token(&self) -> Result<String, RpcError> {
+        kwaai_rpc::auth::client_token(&self.run_dir()).map_err(|e| {
+            RpcError::Auth(match e.kind() {
+                std::io::ErrorKind::NotFound => "no token file".to_string(),
+                _ => format!("token file unreadable: {e}"),
+            })
+        })
+    }
+}
+
+/// `grpc_port` from config.yaml, read without creating or rewriting the file.
+fn configured_grpc_port(path: &Path) -> Option<u16> {
+    #[derive(serde::Deserialize)]
+    struct GrpcPortOnly {
+        grpc_port: Option<u16>,
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_yaml::from_str::<GrpcPortOnly>(&text).ok()?.grpc_port
+}
+
+fn read_port_file(path: &Path) -> Option<u16> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Is this connect failure "nobody is listening"?
+fn is_not_listening(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::AddrNotAvailable
+            );
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn from_status(status: tonic::Status) -> RpcError {
+    match status.code() {
+        tonic::Code::Unauthenticated => RpcError::Auth(status.message().to_string()),
+        // A daemon going away between connect and call.
+        tonic::Code::Unavailable => RpcError::NotRunning,
+        _ => RpcError::Transport(status.to_string()),
+    }
+}
+
+type Inner = KwaaiNetClient<InterceptedService<Channel, BearerAuth>>;
+
+/// An authenticated connection to the local daemon.
+pub struct RpcClient {
+    inner: Inner,
+}
+
+impl RpcClient {
+    /// Connect to this home's daemon, as env and config.yaml describe it.
+    pub async fn connect() -> Result<Self, RpcError> {
+        Self::connect_with(&Locator::from_env()).await
+    }
+
+    pub async fn connect_with(loc: &Locator) -> Result<Self, RpcError> {
+        let endpoint = loc.resolve()?;
+        let channel = open_channel(&endpoint).await?;
+        // After the connect, so a home with no daemon says "not running"
+        // rather than "no token": the daemon removes its token on shutdown.
+        let token = loc.token()?;
+        let auth = BearerAuth::new(&token).map_err(|e| RpcError::Auth(e.to_string()))?;
+        Ok(Self {
+            inner: KwaaiNetClient::with_interceptor(channel, auth),
+        })
+    }
+
+    /// Run one operation to completion and return every reply body it
+    /// produced before `Done`. An `Error` frame becomes [`RpcError::Op`].
+    pub async fn call(
+        &mut self,
+        body: client_frame::Body,
+    ) -> Result<Vec<server_frame::Body>, RpcError> {
+        let mut replies = Vec::new();
+        self.call_streaming(body, |b| replies.push(b)).await?;
+        Ok(replies)
+    }
+
+    /// As [`Self::call`], handing each reply body to `on_reply` as it lands.
+    pub async fn call_streaming(
+        &mut self,
+        body: client_frame::Body,
+        mut on_reply: impl FnMut(server_frame::Body),
+    ) -> Result<(), RpcError> {
+        const OP_ID: u64 = 1;
+        let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(1);
+        tx.send(ClientFrame {
+            id: OP_ID,
+            body: Some(body),
+        })
+        .await
+        .map_err(|_| RpcError::Transport("request channel closed".into()))?;
+
+        let mut replies = self
+            .inner
+            .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .map_err(from_status)?
+            .into_inner();
+
+        // `tx` stays alive until the op ends: closing our half of the
+        // session is how a client says it is leaving.
+        loop {
+            let frame = match replies.message().await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    return Err(RpcError::Transport(
+                        "the node closed the session before the operation finished".into(),
+                    ))
+                }
+                Err(status) => return Err(from_status(status)),
+            };
+            if frame.id != OP_ID {
+                continue;
+            }
+            match frame.body {
+                Some(server_frame::Body::Done(_)) => break,
+                Some(server_frame::Body::Error(e)) => {
+                    return Err(RpcError::Op {
+                        code: kwaai_rpc::v1::error::Code::try_from(e.code)
+                            .unwrap_or(kwaai_rpc::v1::error::Code::Unknown),
+                        message: e.message,
+                    })
+                }
+                Some(other) => on_reply(other),
+                None => {}
+            }
+        }
+        drop(tx);
+        Ok(())
+    }
+
+    /// `Status`: one `StatusReply`.
+    pub async fn status(&mut self) -> Result<kwaai_rpc::v1::StatusReply, RpcError> {
+        let replies = self
+            .call(client_frame::Body::Status(kwaai_rpc::v1::StatusRequest {}))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::Status(s) => Some(s),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no StatusReply before Done".into()))
+    }
+
+    /// `Network`, one-shot: a single `NetworkUpdate`.
+    pub async fn network(&mut self) -> Result<kwaai_rpc::v1::NetworkUpdate, RpcError> {
+        let replies = self
+            .call(client_frame::Body::Network(kwaai_rpc::v1::NetworkRequest {
+                subscribe: false,
+                interval_secs: 0,
+            }))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::Network(n) => Some(n),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no NetworkUpdate before Done".into()))
+    }
+
+    /// `Connect`: dial `peer_id` (resolved through the DHT by the daemon).
+    pub async fn connect_peer(
+        &mut self,
+        peer_id: &str,
+    ) -> Result<kwaai_rpc::v1::ConnectReply, RpcError> {
+        let replies = self
+            .call(client_frame::Body::Connect(kwaai_rpc::v1::ConnectRequest {
+                peer_id: peer_id.to_string(),
+            }))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::Connect(c) => Some(c),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no ConnectReply before Done".into()))
+    }
+
+    /// `StorageDiscovery`, one round: the last `StorageUpdate` of the round
+    /// (the resolved one, unless `skip_probes`, when there is only one).
+    pub async fn storage_discovery(
+        &mut self,
+        skip_probes: bool,
+    ) -> Result<kwaai_rpc::v1::StorageUpdate, RpcError> {
+        let replies = self
+            .call(client_frame::Body::StorageDiscovery(
+                kwaai_rpc::v1::StorageDiscoveryRequest {
+                    subscribe: false,
+                    interval_secs: 0,
+                    skip_probes,
+                },
+            ))
+            .await?;
+        replies
+            .into_iter()
+            .filter_map(|b| match b {
+                server_frame::Body::Storage(s) => Some(s),
+                _ => None,
+            })
+            .next_back()
+            .ok_or_else(|| RpcError::Transport("no StorageUpdate before Done".into()))
+    }
+}
+
+async fn open_channel(endpoint: &Endpoint) -> Result<Channel, RpcError> {
+    let connect_err = |e: tonic::transport::Error| {
+        if is_not_listening(&e) {
+            RpcError::NotRunning
+        } else {
+            RpcError::Transport(format!("connecting to {endpoint}: {e}"))
+        }
+    };
+    match endpoint {
+        Endpoint::Tcp(port) => {
+            tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+                .map_err(|e| RpcError::Transport(e.to_string()))?
+                .connect_timeout(CONNECT_TIMEOUT)
+                .connect()
+                .await
+                .map_err(connect_err)
+        }
+        #[cfg(unix)]
+        Endpoint::Unix(path) => {
+            use hyper_util::rt::TokioIo;
+            let dial = path.clone();
+            // The URI is a placeholder: the connector ignores it and dials
+            // the socket.
+            tonic::transport::Endpoint::from_static("http://[::]:50051")
+                .connect_timeout(CONNECT_TIMEOUT)
+                .connect_with_connector(tower::service_fn(move |_| {
+                    let dial = dial.clone();
+                    async move {
+                        Ok::<_, std::io::Error>(TokioIo::new(
+                            tokio::net::UnixStream::connect(dial).await?,
+                        ))
+                    }
+                }))
+                .await
+                .map_err(connect_err)
+        }
+        #[cfg(not(unix))]
+        Endpoint::Unix(_) => Err(RpcError::NotRunning),
+    }
+}
+
+/// Turn an [`RpcError`] into the command's error, so `main` prints it and
+/// exits non-zero.
+pub fn fail(e: RpcError) -> anyhow::Error {
+    anyhow::Error::new(e)
+}

@@ -4,12 +4,18 @@
 //! [`Report`]. The renderers are pure, so the characterization tests in
 //! [`crate::golden`] can pin their output for fixed inputs whatever the
 //! facts are gathered from.
+//!
+//! The daemon's own facts come from its gRPC `Status` and `Network` ops
+//! ([`crate::rpc_client`]); the shard and storage children are still read
+//! from their PID files, which the daemon does not report on.
 
 use anyhow::Result;
 
 use crate::config::KwaaiNetConfig;
 use crate::daemon::{DaemonManager, ShardManager, StorageApiManager};
 use crate::display::*;
+use crate::rpc_client::{fail, RpcClient, RpcError};
+use kwaai_rpc::v1::{NetworkUpdate, StatusReply};
 
 // ---------------------------------------------------------------------------
 // status
@@ -118,21 +124,44 @@ pub fn render_status_text(v: &StatusView) -> Report {
     r
 }
 
-pub async fn status(json: bool) -> Result<()> {
-    let mgr = DaemonManager::new();
-    let status = mgr.get_status();
-    let shard_mgr = ShardManager::new();
-
-    let mut view = StatusView {
-        running: status.running,
-        pid: status.pid,
-        uptime_secs: status.uptime_secs,
-        cpu_percent: status.cpu_percent,
-        memory_mb: status.memory_mb,
-        shard_running: shard_mgr.is_running(),
-        shard_pid: shard_mgr.read_pid(),
-        storage: None,
+/// The daemon's half of the view, from its `StatusReply` (`None`: no daemon).
+///
+/// Fields an older daemon does not send read as unknown — no pid, no CPU or
+/// memory — rather than as zero.
+pub fn status_view_from_reply(reply: Option<&StatusReply>) -> StatusView {
+    let Some(reply) = reply else {
+        return StatusView::default();
     };
+    StatusView {
+        running: true,
+        pid: (reply.pid != 0).then_some(reply.pid),
+        uptime_secs: Some(reply.uptime_secs),
+        cpu_percent: reply.resources.as_ref().map(|r| r.cpu_percent),
+        memory_mb: reply.resources.as_ref().map(|r| r.memory_mb),
+        ..StatusView::default()
+    }
+}
+
+/// The daemon's `StatusReply`, or `None` when no daemon is running. Any other
+/// failure — a rejected token above all — is the command's error.
+async fn daemon_status() -> Result<Option<StatusReply>> {
+    let reply = async {
+        let mut client = RpcClient::connect().await?;
+        client.status().await
+    }
+    .await;
+    match reply {
+        Ok(r) => Ok(Some(r)),
+        Err(RpcError::NotRunning) => Ok(None),
+        Err(e) => Err(fail(e)),
+    }
+}
+
+pub async fn status(json: bool) -> Result<()> {
+    let shard_mgr = ShardManager::new();
+    let mut view = status_view_from_reply(daemon_status().await?.as_ref());
+    view.shard_running = shard_mgr.is_running();
+    view.shard_pid = shard_mgr.read_pid();
 
     if json {
         println!("{}", render_status_json(&view));
@@ -231,31 +260,52 @@ async fn ollama_model_count(port: u16) -> Option<usize> {
     Some(body["models"].as_array().map(|a| a.len()).unwrap_or(0))
 }
 
+/// node-health's p2p line from the daemon's `NetworkUpdate`: our peer id and
+/// the live connection count.
+///
+/// The id is printed as hex of the peer id's bytes, which is how the control
+/// socket's IDENTIFY reported it and so how node-health has always shown it.
+/// An id that does not parse is shown as sent.
+pub fn node_health_p2p(update: &NetworkUpdate) -> (String, usize) {
+    let id = update
+        .self_status
+        .as_ref()
+        .map(|s| s.peer_id.as_str())
+        .unwrap_or_default();
+    let shown = id
+        .parse::<libp2p::PeerId>()
+        .map(|p| hex::encode(p.to_bytes()))
+        .unwrap_or_else(|_| id.to_string());
+    (shown, update.connected.len())
+}
+
 pub async fn node_health() -> Result<()> {
     let cfg = KwaaiNetConfig::load_or_create()?;
     let mgr = DaemonManager::new();
 
-    // p2p node — try to connect and identify
-    let p2p_status = async {
-        use kwaai_p2p_daemon::P2PClient;
-        let addr = match std::env::var("KWAAINET_SOCKET") {
-            Ok(sock) if !sock.is_empty() => format!("/unix/{sock}"),
-            _ => kwaai_p2p_daemon::default_socket_addr(),
-        };
-        let mut c = P2PClient::connect(&addr).await?;
-        let peer_id = c.identify().await?;
-        let peers = c.list_peers().await.unwrap_or_default();
-        anyhow::Ok((peer_id, peers.len()))
+    // p2p node — the daemon's view of its own swarm. A rejected token still
+    // renders the report, then fails the command.
+    let network = async {
+        let mut client = RpcClient::connect().await?;
+        client.network().await
     }
     .await;
+    let (p2p, auth_failure) = match network {
+        Ok(update) => (Some(node_health_p2p(&update)), None),
+        Err(e @ RpcError::Auth(_)) => (None, Some(e)),
+        Err(_) => (None, None),
+    };
 
     let view = NodeHealthView {
         daemon_running: mgr.is_running(),
-        p2p: p2p_status.ok(),
+        p2p,
         ollama_port: cfg.ollama_port,
         ollama_models: ollama_model_count(cfg.ollama_port).await,
         ollama_manage: cfg.ollama_manage,
     };
     render_node_health(&view).emit();
-    Ok(())
+    match auth_failure {
+        Some(e) => Err(fail(e)),
+        None => Ok(()),
+    }
 }

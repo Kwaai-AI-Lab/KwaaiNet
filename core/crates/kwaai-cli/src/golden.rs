@@ -9,9 +9,14 @@
 //! exactly what the user sees — stderr lines marked `[stderr] `.
 //!
 //! The fixtures are given in the shape the data source of the day produces
-//! (control-socket bytes at base, gRPC frames after the migration) and pass
-//! through that source's conversion before rendering, so the goldens pin the
-//! conversion as well as the layout.
+//! and pass through that source's conversion before rendering, so the goldens
+//! pin the conversion as well as the layout. At base that was control-socket
+//! bytes (IDENTIFY, LIST_PEERS); since the migration it is the daemon's gRPC
+//! replies (`StatusReply`, `NetworkUpdate`, `StorageUpdate`) describing the
+//! same network — and the goldens did not change.
+//!
+//! Where the gRPC path cannot reproduce the base output exactly, the
+//! difference is a test of its own here, not an edited golden.
 //!
 //! Regenerate a golden only for a deliberate output change:
 //! `KWAAINET_UPDATE_GOLDENS=1 cargo test -p kwaainet golden`, then review the
@@ -184,7 +189,9 @@ fn masking_hides_only_the_changing_fields() {
 
 mod status {
     use super::*;
-    use crate::status_cmd::{render_status_json, render_status_text, StatusView, StorageLine};
+    use crate::status_cmd::{
+        render_status_json, render_status_text, status_view_from_reply, StatusView, StorageLine,
+    };
 
     pub(crate) fn running() -> StatusView {
         StatusView {
@@ -235,14 +242,66 @@ mod status {
         assert_report("status_stopped", &render_status_text(&stopped()));
     }
 
+    /// The daemon's reply for the `running()` fixture.
+    fn reply() -> kwaai_rpc::v1::StatusReply {
+        kwaai_rpc::v1::StatusReply {
+            uptime_secs: 90_061,
+            pid: 4242,
+            resources: Some(kwaai_rpc::v1::ProcessResources {
+                cpu_percent: 12.345,
+                memory_mb: 512.4,
+            }),
+            peer_id: peer(1).to_base58(),
+            ..Default::default()
+        }
+    }
+
+    /// The local half `status` still reads from PID files.
+    fn with_children(mut v: StatusView) -> StatusView {
+        let r = running();
+        v.shard_running = r.shard_running;
+        v.shard_pid = r.shard_pid;
+        v.storage = r.storage;
+        v
+    }
+
+    #[test]
+    fn running_text_from_the_daemon() {
+        let v = with_children(status_view_from_reply(Some(&reply())));
+        assert_eq!(v, running());
+        assert_report("status_running", &render_status_text(&v));
+    }
+
+    #[test]
+    fn stopped_text_with_no_daemon() {
+        let v = status_view_from_reply(None);
+        assert_report("status_stopped", &render_status_text(&v));
+    }
+
+    #[test]
+    fn an_old_daemon_reports_unknown_pid_and_resources() {
+        // No pid and no resources on the wire: shown as the PID file's
+        // absence always was (0) and "n/a", never as a measured zero.
+        let old = kwaai_rpc::v1::StatusReply {
+            uptime_secs: 90_061,
+            ..Default::default()
+        };
+        let v = status_view_from_reply(Some(&old));
+        assert_eq!(v.pid, None);
+        assert_eq!(v.cpu_percent, None);
+        assert_eq!(v.memory_mb, None);
+        let text = render_status_text(&v).transcript();
+        assert!(text.contains("PID:     0\n"), "{text}");
+        assert!(text.contains("CPU:     n/a\n"), "{text}");
+    }
+
     #[test]
     fn json() {
-        let mut v = running();
-        v.storage = None;
+        let v = with_children(status_view_from_reply(Some(&reply())));
         let both = format!(
             "{}\n{}\n",
             render_status_json(&v),
-            render_status_json(&stopped())
+            render_status_json(&status_view_from_reply(None))
         );
         assert_golden("status_json", &both);
     }
@@ -254,15 +313,24 @@ mod status {
 
 mod node_health {
     use super::*;
-    use crate::status_cmd::{render_node_health, NodeHealthView};
+    use crate::status_cmd::{node_health_p2p, render_node_health, NodeHealthView};
 
     #[test]
     fn healthy() {
+        // Seven live connections and our own id, as the daemon reports them.
+        let update = kwaai_rpc::v1::NetworkUpdate {
+            self_status: Some(kwaai_rpc::v1::SelfStatus {
+                peer_id: peer(1).to_base58(),
+                ..Default::default()
+            }),
+            connected: vec![kwaai_rpc::v1::ConnectedPeer::default(); 7],
+            ..Default::default()
+        };
         let v = NodeHealthView {
             daemon_running: true,
-            // The control socket's IDENTIFY gives the peer id as hex of its
+            // The control socket's IDENTIFY gave the peer id as hex of its
             // bytes, and node-health has always printed it that way.
-            p2p: Some((hex::encode(peer(1).to_bytes()), 7)),
+            p2p: Some(node_health_p2p(&update)),
             ollama_port: 11434,
             ollama_models: Some(3),
             ollama_manage: true,
@@ -302,20 +370,31 @@ mod p2p {
         ]
     }
 
+    /// A `NetworkUpdate` whose own status lists `listen`, with the observed
+    /// and relay addresses `p2p info` never showed set too, so a mapping
+    /// that picked them up would change the golden.
+    fn update_listening(listen: &[Multiaddr]) -> kwaai_rpc::v1::NetworkUpdate {
+        kwaai_rpc::v1::NetworkUpdate {
+            self_status: Some(kwaai_rpc::v1::SelfStatus {
+                peer_id: peer(1).to_base58(),
+                listen_addrs: listen.iter().map(|a| a.to_string()).collect(),
+                observed_addrs: vec!["/ip4/203.0.113.99/tcp/1".into()],
+                relay_addrs: vec!["/ip4/203.0.113.98/tcp/1/p2p-circuit".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn info_mixed() {
-        let addrs: Vec<Vec<u8>> = listen_addrs().iter().map(|a| a.to_vec()).collect();
-        let v = info_view_from_p2pd(
-            &hex::encode(peer(1).to_bytes()),
-            &addrs,
-            Some("auto".into()),
-        );
+        let v = info_view_from_network(&update_listening(&listen_addrs()), Some("auto".into()));
         assert_report("p2p_info_mixed", &render_info(&v));
     }
 
     #[test]
     fn info_no_addresses() {
-        let v = info_view_from_p2pd(&hex::encode(peer(1).to_bytes()), &[], None);
+        let v = info_view_from_network(&update_listening(&[]), None);
         assert_report("p2p_info_empty", &render_info(&v));
     }
 
@@ -349,17 +428,65 @@ mod p2p {
         [peer(3)].into_iter().collect()
     }
 
-    #[test]
-    fn peers_list() {
-        let peers: Vec<kwaai_p2p_daemon::p2pd::PeerInfo> = connections()
+    /// The connections as the daemon's Network op reports them, in its own
+    /// (different) order: the renderer's sort must not depend on it.
+    pub(crate) fn network() -> kwaai_rpc::v1::NetworkUpdate {
+        let (b, t) = (bootstraps(), trusted_relays());
+        let mut connected: Vec<kwaai_rpc::v1::ConnectedPeer> = connections()
             .into_iter()
-            .map(|(p, a)| kwaai_p2p_daemon::p2pd::PeerInfo {
-                id: p.to_bytes(),
-                addrs: vec![a.to_vec()],
+            .map(|(p, a)| kwaai_rpc::v1::ConnectedPeer {
+                peer_id: p.to_base58(),
+                addr: a.to_string(),
+                is_bootstrap: b.contains(&p),
+                is_trusted_relay: t.contains(&p),
+                direction: "outbound".into(),
+                ..Default::default()
             })
             .collect();
-        let rows = rows_from_p2pd(&peers, &bootstraps(), &trusted_relays());
+        connected.reverse();
+        kwaai_rpc::v1::NetworkUpdate {
+            connected,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn peers_list() {
+        let rows = rows_from_network(&network());
         assert_report("p2p_peers_list", &render_peers_list(rows));
+    }
+
+    #[test]
+    fn peers_list_from_an_empty_network() {
+        let rows = rows_from_network(&kwaai_rpc::v1::NetworkUpdate::default());
+        assert_report("p2p_peers_list_empty", &render_peers_list(rows));
+    }
+
+    #[test]
+    fn a_peer_dial_reports_the_connection_it_made() {
+        // `--peer` used to print the address its own DHT lookup picked; the
+        // daemon now does the lookup, so the line shows the connection the
+        // dial produced, `/p2p/<peer>`-terminated like the old one.
+        let target = peer(2);
+        assert_eq!(
+            dialled_addr(Some(&network()), &target),
+            format!("/ip4/192.0.2.2/tcp/8080/p2p/{target}")
+        );
+        // A relayed connection keeps its circuit and names the destination.
+        assert_eq!(
+            dialled_addr(Some(&network()), &peer(4)),
+            format!(
+                "/ip4/198.51.100.2/tcp/4001/p2p/{}/p2p-circuit/p2p/{}",
+                peer(9),
+                peer(4)
+            )
+        );
+        // No connection to show: what the daemon was asked to dial.
+        assert_eq!(dialled_addr(None, &target), format!("/p2p/{target}"));
+        assert_eq!(
+            dialled_addr(Some(&network()), &peer(8)),
+            format!("/p2p/{}", peer(8))
+        );
     }
 
     #[test]
@@ -437,7 +564,8 @@ mod vpk_discover {
 
     /// Sorted by name then peer id: the order the daemon's StorageDiscovery
     /// op reports in. The base CLI printed DHT order, which for these
-    /// fixtures is the same order.
+    /// fixtures is the same order; on a live network the gRPC path is sorted
+    /// where the control-socket path was not.
     pub(crate) fn found() -> Vec<(VpkNodeEntry, RelayStatus)> {
         vec![
             (
@@ -465,10 +593,38 @@ mod vpk_discover {
         ]
     }
 
+    /// `found()` as the daemon's resolved StorageUpdate carries it.
+    fn wire() -> Vec<kwaai_rpc::v1::StoragePeer> {
+        use kwaai_rpc::v1::StorageReachability as R;
+        found()
+            .into_iter()
+            .map(|(e, status)| {
+                let (reachability, free) = match status {
+                    RelayStatus::Reachable { gb_free, .. } => (R::Reachable, gb_free),
+                    // The daemon probes an unparseable id too, and it fails.
+                    _ => (R::Unreachable, 0.0),
+                };
+                kwaai_rpc::v1::StoragePeer {
+                    peer_id: e.peer_id,
+                    public_name: e.public_name,
+                    mode: e.mode,
+                    vpk_version: e.vpk_version,
+                    capacity_gb: e.capacity_gb,
+                    tenant_count: e.tenant_count,
+                    reachability: reachability as i32,
+                    capacity_gb_free: free,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn text() {
+        let probed: Vec<_> = wire().iter().map(probed_from_wire).collect();
+        assert_eq!(probed, found());
         let mut r = render_discover_header();
-        let body = render_discover(&found());
+        let body = render_discover(&probed);
         let text = format!("{}{}", r.transcript(), body.transcript());
         assert_golden("vpk_discover", &text);
         r = render_discover(&[]);
@@ -477,7 +633,7 @@ mod vpk_discover {
 
     #[test]
     fn json() {
-        let entries: Vec<VpkNodeEntry> = found().into_iter().map(|(e, _)| e).collect();
+        let entries: Vec<VpkNodeEntry> = wire().iter().map(entry_from_wire).collect();
         let text = format!(
             "{}\n{}\n",
             render_discover_json(&entries),

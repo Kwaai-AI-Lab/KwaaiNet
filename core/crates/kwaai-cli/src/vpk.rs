@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use crate::peer_rpc::PeerRpc;
 use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
-use kwaai_p2p::NetworkConfig;
 use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 use prost::Message as _;
@@ -275,64 +274,57 @@ pub(crate) fn render_discover(found: &[(VpkNodeEntry, RelayStatus)]) -> Report {
     r
 }
 
-async fn discover(json_output: bool) -> Result<()> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
-
-    if !json_output {
-        render_discover_header().emit();
+/// A discovered node from the daemon's `StorageUpdate`, as the CLI's DHT
+/// decode produced it.
+pub(crate) fn entry_from_wire(p: &kwaai_rpc::v1::StoragePeer) -> VpkNodeEntry {
+    VpkNodeEntry {
+        peer_id: p.peer_id.clone(),
+        mode: p.mode.clone(),
+        capacity_gb: p.capacity_gb,
+        tenant_count: p.tenant_count,
+        vpk_version: p.vpk_version.clone(),
+        public_name: p.public_name.clone(),
     }
+}
 
-    // Connect to the running node's p2pd over its IPC socket.
-    // Respects KWAAINET_SOCKET so multi-instance setups (KWAAINET_HOME) work.
-    let daemon_addr = crate::shard_cmd::daemon_socket();
-
-    let mut client = match P2PClient::connect(&daemon_addr).await {
-        Ok(c) => c,
-        Err(_) => {
-            print_error("Cannot connect to the KwaaiNet node — is it running?");
-            print_info("Start it:     kwaainet start --daemon");
-            print_info("Check status: kwaainet status");
-            print_info("View logs:    kwaainet logs --follow");
-            print_separator();
-            return Ok(());
-        }
+/// A node and its reachability from a resolved `StorageUpdate`.
+///
+/// The daemon probes every peer, an unparseable id included (it can only
+/// fail); the CLI has always named those cases itself, so they are told
+/// apart here before the probe result is read.
+pub(crate) fn probed_from_wire(p: &kwaai_rpc::v1::StoragePeer) -> (VpkNodeEntry, RelayStatus) {
+    use kwaai_rpc::v1::StorageReachability;
+    let status = match RelayStatus::without_probe(&p.peer_id) {
+        Some(s) => s,
+        None if p.reachability == StorageReachability::Reachable as i32 => RelayStatus::Reachable {
+            tenant_count: p.tenant_count as i64,
+            gb_free: p.capacity_gb_free,
+        },
+        None => RelayStatus::Unreachable,
     };
+    (entry_from_wire(p), status)
+}
 
-    // Identify ourselves so we can populate the FindRequest's peer field.
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let peer_id = PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse peer ID")?;
+/// `vpk discover`: the daemon's `StorageDiscovery` op, one round.
+///
+/// `--json` has only ever printed the advertised registry, so it skips the
+/// reachability probes.
+async fn discover(json_output: bool) -> Result<()> {
+    use crate::rpc_client::{fail, RpcClient};
 
-    let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
-        NetworkConfig::with_petals_bootstrap().bootstrap_peers
-    } else {
-        cfg.initial_peers.clone()
-    };
-
-    let found = discover_nodes(&mut client, &peer_id, &bootstrap_peers).await?;
+    let mut client = RpcClient::connect().await.map_err(fail)?;
 
     if json_output {
+        let update = client.storage_discovery(true).await.map_err(fail)?;
+        let found: Vec<VpkNodeEntry> = update.peers.iter().map(entry_from_wire).collect();
         println!("{}", render_discover_json(&found));
         return Ok(());
     }
 
-    // Verify reachability via P2P relay.
-    let mut probed = Vec::with_capacity(found.len());
-    for entry in found {
-        let status = match RelayStatus::without_probe(&entry.peer_id) {
-            Some(s) => s,
-            None => {
-                let pid: PeerId = entry.peer_id.parse().expect("checked by without_probe");
-                match crate::storage_rpc::rpc_health(&client, &pid).await {
-                    Ok(h) => RelayStatus::Reachable {
-                        tenant_count: h.tenant_count,
-                        gb_free: h.capacity_gb_available,
-                    },
-                    Err(_) => RelayStatus::Unreachable,
-                }
-            }
-        };
-        probed.push((entry, status));
-    }
+    render_discover_header().emit();
+    let update = client.storage_discovery(false).await.map_err(fail)?;
+    let probed: Vec<(VpkNodeEntry, RelayStatus)> =
+        update.peers.iter().map(probed_from_wire).collect();
     render_discover(&probed).emit();
     Ok(())
 }

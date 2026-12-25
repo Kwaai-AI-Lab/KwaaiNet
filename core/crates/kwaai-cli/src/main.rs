@@ -45,6 +45,7 @@ mod rebalancer;
 mod reputation;
 mod reputation_cmd;
 mod routing;
+mod rpc_client;
 mod run_cmd;
 mod service;
 mod shard_api;

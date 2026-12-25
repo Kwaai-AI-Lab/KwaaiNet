@@ -451,6 +451,29 @@ message StatusReply {
     // p2p path; clients should only act on reachable == 0 when total > 0.
     uint32 bootstrap_total = 7;
     uint32 bootstrap_reachable = 8;
+
+    // This node's libp2p peer id, base58. Empty while the p2p node is still
+    // starting, and from daemons built before this field existed.
+    string peer_id = 9;
+
+    // OS process id of the daemon answering. 0 from daemons built before
+    // this field existed; a client should then treat the pid as unknown.
+    uint32 pid = 10;
+
+    // Resource use of the daemon process at the time of the reply. Absent
+    // from daemons built before this field existed, and when the process
+    // could not be sampled.
+    ProcessResources resources = 11;
+}
+
+// One sample of a process's resource use, as `kwaainet status` shows it.
+message ProcessResources {
+    // CPU use since the previous sample, in percent of one core. The first
+    // sample a process takes of itself reads 0.
+    float cpu_percent = 1;
+
+    // Resident memory, in MiB.
+    double memory_mb = 2;
 }
 
 // `kwaainet shard chain` — model block coverage from the DHT.
