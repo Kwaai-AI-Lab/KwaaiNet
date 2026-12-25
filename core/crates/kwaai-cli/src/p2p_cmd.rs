@@ -103,6 +103,72 @@ fn fmt_kind(k: ConnKind) -> &'static str {
 // info
 // ---------------------------------------------------------------------------
 
+/// Everything `p2p info` prints.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InfoView {
+    /// Our peer id as printed: base58, or a hex fallback.
+    pub peer_id: String,
+    /// The swarm's listen addresses.
+    pub addrs: Vec<Multiaddr>,
+    /// The configured IPv6 mode, when config.yaml could be read.
+    pub ipv6_mode: Option<String>,
+}
+
+pub(crate) fn render_info(v: &InfoView) -> Report {
+    let mut r = Report::new();
+    let addrs = &v.addrs;
+    r.box_header("🛰  KwaaiNet P2P — Local Node Identity");
+    r.line(format!("  Peer ID:  {}", v.peer_id));
+    r.blank();
+
+    if addrs.is_empty() {
+        r.line("  Addresses: (none reported by p2pd)");
+        r.warning(
+            "p2pd hasn't reported any listen/observed addresses yet. \
+             The node may have just started — try again in a few seconds.",
+        );
+    } else {
+        r.line(format!("  Addresses ({}):", addrs.len()));
+        for a in addrs {
+            let kind = if is_relayed(a) { "relay" } else { "direct" };
+            r.line(format!("    [{:>6}] {}", kind, a));
+        }
+    }
+
+    // The configured mode, not the running state: this reads the on-disk
+    // config, and a v6 bind the OS refused shows up in `network` instead.
+    if let Some(mode) = &v.ipv6_mode {
+        r.line(format!("  IPv6 mode: {}", mode));
+    }
+
+    r.blank();
+    let direct_count = addrs.iter().filter(|a| !is_relayed(a)).count();
+    let relay_count = addrs.len() - direct_count;
+    if addrs.is_empty() {
+        r.info("Reachability: unknown (no addresses yet)");
+    } else if direct_count > 0 && relay_count == 0 {
+        r.info("Reachability: direct addresses only — looks publicly reachable");
+    } else if direct_count > 0 {
+        r.info(&format!(
+            "Reachability: mixed ({} direct, {} via relay) — partially reachable",
+            direct_count, relay_count
+        ));
+    } else {
+        r.info(&format!(
+            "Reachability: relay-only ({} circuit addrs) — likely behind NAT",
+            relay_count
+        ));
+    }
+    r.separator();
+    r
+}
+
+fn configured_ipv6_mode() -> Option<String> {
+    crate::config::KwaaiNetConfig::load_or_create()
+        .ok()
+        .map(|cfg| cfg.ipv6().to_string())
+}
+
 async fn info() -> Result<()> {
     let Some(mut client) = connect_node().await? else {
         return Ok(());
@@ -113,7 +179,22 @@ async fn info() -> Result<()> {
         .await
         .context("IDENTIFY request to p2pd failed")?;
 
-    let peer_id = hex::decode(&peer_id_hex)
+    render_info(&info_view_from_p2pd(
+        &peer_id_hex,
+        &addrs_bytes,
+        configured_ipv6_mode(),
+    ))
+    .emit();
+    Ok(())
+}
+
+/// The view from the control socket's IDENTIFY reply.
+pub(crate) fn info_view_from_p2pd(
+    peer_id_hex: &str,
+    addrs_bytes: &[Vec<u8>],
+    ipv6_mode: Option<String>,
+) -> InfoView {
+    let peer_id = hex::decode(peer_id_hex)
         .ok()
         .and_then(|b| PeerId::from_bytes(&b).ok())
         .map(|p| p.to_base58())
@@ -124,93 +205,37 @@ async fn info() -> Result<()> {
         .filter_map(|a| Multiaddr::try_from(a.clone()).ok())
         .collect();
 
-    print_box_header("🛰  KwaaiNet P2P — Local Node Identity");
-    println!("  Peer ID:  {}", peer_id);
-    println!();
-
-    if addrs.is_empty() {
-        println!("  Addresses: (none reported by p2pd)");
-        print_warning(
-            "p2pd hasn't reported any listen/observed addresses yet. \
-             The node may have just started — try again in a few seconds.",
-        );
-    } else {
-        println!("  Addresses ({}):", addrs.len());
-        for a in &addrs {
-            let kind = if is_relayed(a) { "relay" } else { "direct" };
-            println!("    [{:>6}] {}", kind, a);
-        }
+    InfoView {
+        peer_id,
+        addrs,
+        ipv6_mode,
     }
-
-    // The configured mode, not the running state: this reads the on-disk
-    // config, and a v6 bind the OS refused shows up in `network` instead.
-    if let Ok(cfg) = crate::config::KwaaiNetConfig::load_or_create() {
-        println!("  IPv6 mode: {}", cfg.ipv6());
-    }
-
-    println!();
-    let direct_count = addrs.iter().filter(|a| !is_relayed(a)).count();
-    let relay_count = addrs.len() - direct_count;
-    if addrs.is_empty() {
-        print_info("Reachability: unknown (no addresses yet)");
-    } else if direct_count > 0 && relay_count == 0 {
-        print_info("Reachability: direct addresses only — looks publicly reachable");
-    } else if direct_count > 0 {
-        print_info(&format!(
-            "Reachability: mixed ({} direct, {} via relay) — partially reachable",
-            direct_count, relay_count
-        ));
-    } else {
-        print_info(&format!(
-            "Reachability: relay-only ({} circuit addrs) — likely behind NAT",
-            relay_count
-        ));
-    }
-    print_separator();
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // peers list / info / find
 // ---------------------------------------------------------------------------
 
-async fn peers_list() -> Result<()> {
-    let Some(mut client) = connect_node().await? else {
-        return Ok(());
-    };
+/// One live connection as `peers list` prints it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PeerRow {
+    pub id_str: String,
+    pub kind: ConnKind,
+    pub is_bootstrap: bool,
+    pub is_trusted_relay: bool,
+    /// The connection's address as printed.
+    pub preview: String,
+    /// Further addresses on the same entry, shown as `(+N more)`.
+    pub extra_count: usize,
+}
 
-    let peers = client
-        .list_peers()
-        .await
-        .context("LIST_PEERS request to p2pd failed")?;
-
-    print_box_header("🛰  KwaaiNet P2P — Active Connections");
-
-    if peers.is_empty() {
-        println!("  (no active connections)");
-        print_separator();
-        return Ok(());
-    }
-
-    let bootstraps = bootstrap_peer_ids();
-    let trusted_relays = trusted_relay_peer_ids();
-
-    // Group ordering for the sort: bootstrap first (regardless of conn kind),
-    // then trusted relay, then plain direct, then via-relay. Within each
-    // group, sort by peer ID so output is stable across polls — useful when
-    // watching the list change as peers come and go. Shared with the gRPC
-    // Network op so both surfaces order the same network identically.
-    struct Row {
-        group: u8,
-        id_str: String,
-        kind: ConnKind,
-        is_bootstrap: bool,
-        is_trusted_relay: bool,
-        preview: String,
-        extra_count: usize,
-    }
-
-    let mut rows: Vec<Row> = peers
+/// Rows from the control socket's LIST_PEERS reply.
+pub(crate) fn rows_from_p2pd(
+    peers: &[kwaai_p2p_daemon::p2pd::PeerInfo],
+    bootstraps: &std::collections::HashSet<PeerId>,
+    trusted_relays: &std::collections::HashSet<PeerId>,
+) -> Vec<PeerRow> {
+    peers
         .iter()
         .map(|p| {
             let parsed_id = PeerId::from_bytes(&p.id).ok();
@@ -238,8 +263,7 @@ async fn peers_list() -> Result<()> {
                 .unwrap_or_else(|| "(no addrs)".to_string());
             let extra_count = p.addrs.len().saturating_sub(1);
 
-            Row {
-                group: group_index(is_bootstrap, is_trusted_relay, kind),
+            PeerRow {
                 id_str,
                 kind,
                 is_bootstrap,
@@ -248,28 +272,48 @@ async fn peers_list() -> Result<()> {
                 extra_count,
             }
         })
-        .collect();
+        .collect()
+}
 
-    rows.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.id_str.cmp(&b.id_str)));
+pub(crate) fn render_peers_list(mut rows: Vec<PeerRow>) -> Report {
+    let mut r = Report::new();
+    r.box_header("🛰  KwaaiNet P2P — Active Connections");
+
+    if rows.is_empty() {
+        r.line("  (no active connections)");
+        r.separator();
+        return r;
+    }
+
+    // Group ordering for the sort: bootstrap first (regardless of conn kind),
+    // then trusted relay, then plain direct, then via-relay. Within each
+    // group, sort by peer ID so output is stable across polls — useful when
+    // watching the list change as peers come and go. Shared with the gRPC
+    // Network op so both surfaces order the same network identically.
+    rows.sort_by(|a, b| {
+        group_index(a.is_bootstrap, a.is_trusted_relay, a.kind)
+            .cmp(&group_index(b.is_bootstrap, b.is_trusted_relay, b.kind))
+            .then_with(|| a.id_str.cmp(&b.id_str))
+    });
 
     let mut direct = 0usize;
     let mut relayed = 0usize;
     let mut bootstrap_hits = 0usize;
     let mut trusted_relay_hits = 0usize;
-    for r in &rows {
-        match r.kind {
+    for row in &rows {
+        match row.kind {
             ConnKind::Direct => direct += 1,
             ConnKind::Relay => relayed += 1,
         }
-        if r.is_bootstrap {
+        if row.is_bootstrap {
             bootstrap_hits += 1;
         }
-        if r.is_trusted_relay {
+        if row.is_trusted_relay {
             trusted_relay_hits += 1;
         }
 
-        let extra = if r.extra_count > 0 {
-            format!(" (+{} more)", r.extra_count)
+        let extra = if row.extra_count > 0 {
+            format!(" (+{} more)", row.extra_count)
         } else {
             String::new()
         };
@@ -277,32 +321,51 @@ async fn peers_list() -> Result<()> {
         // surface configuration that the user explicitly chose. Inline ANSI
         // avoids a colour-crate dep for two strings; if colour use spreads,
         // revisit.
-        let label = if r.is_bootstrap {
+        let label = if row.is_bootstrap {
             "  \x1b[36m(bootstrap)\x1b[0m"
-        } else if r.is_trusted_relay {
+        } else if row.is_trusted_relay {
             "  \x1b[38;5;220m(trusted relay)\x1b[0m"
         } else {
             ""
         };
-        println!("  {} {}{}", fmt_kind(r.kind), r.id_str, label);
-        println!("           {}{}", r.preview, extra);
+        r.line(format!("  {} {}{}", fmt_kind(row.kind), row.id_str, label));
+        r.line(format!("           {}{}", row.preview, extra));
     }
 
-    println!();
-    print_info(&format!(
+    r.blank();
+    r.info(&format!(
         "Total {} connection(s): {} direct, {} via relay; \
          {} to bootstrap peer(s), {} to trusted relay(s)",
-        peers.len(),
+        rows.len(),
         direct,
         relayed,
         bootstrap_hits,
         trusted_relay_hits
     ));
-    print_info(
+    r.info(
         "Each row is one live connection — a peer with both a direct and a \
          relay path (e.g. during a hole-punch upgrade) appears twice.",
     );
-    print_separator();
+    r.separator();
+    r
+}
+
+async fn peers_list() -> Result<()> {
+    let Some(mut client) = connect_node().await? else {
+        return Ok(());
+    };
+
+    let peers = client
+        .list_peers()
+        .await
+        .context("LIST_PEERS request to p2pd failed")?;
+
+    let rows = if peers.is_empty() {
+        Vec::new()
+    } else {
+        rows_from_p2pd(&peers, &bootstrap_peer_ids(), &trusted_relay_peer_ids())
+    };
+    render_peers_list(rows).emit();
     Ok(())
 }
 
@@ -361,6 +424,52 @@ async fn peers_find(peer_id_str: String, timeout: i64) -> Result<()> {
 // peers connect — manual dial + optional hello DM
 // ---------------------------------------------------------------------------
 
+/// An input `peers connect` refuses before dialling: an error line, then the
+/// separator, and a clean exit.
+pub(crate) fn render_connect_rejected(msg: &str) -> Report {
+    let mut r = Report::new();
+    r.error(msg);
+    r.separator();
+    r
+}
+
+/// What a `peers connect` attempt did, as printed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConnectView {
+    pub dest_peer: String,
+    pub multiaddr: String,
+    /// The dial: `Err` carries the failure detail.
+    pub dial: std::result::Result<(), String>,
+    /// The hello DM, when `--message` was given and the dial succeeded.
+    pub hello: Option<std::result::Result<Vec<u8>, String>>,
+}
+
+pub(crate) fn render_connect(v: &ConnectView) -> Report {
+    let mut r = Report::new();
+    r.box_header("🛰  KwaaiNet P2P — Manual Dial");
+    r.line(format!("  Target peer: {}", v.dest_peer));
+    r.line(format!("  Multiaddr:   {}", v.multiaddr));
+    r.blank();
+
+    if let Err(e) = &v.dial {
+        r.error(&format!("connect_peer failed: {}", e));
+        r.separator();
+        return r;
+    }
+    r.success("Connected.");
+
+    match &v.hello {
+        Some(Ok(resp)) => {
+            r.success(&format!("Sent hello to {} — see their logs.", v.dest_peer));
+            response_lines(&mut r, resp);
+        }
+        Some(Err(e)) => r.error(&format!("hello send failed: {}", e)),
+        None => r.info("Pass --message <text> to send a hello DM that the peer logs."),
+    }
+    r.separator();
+    r
+}
+
 async fn peers_connect(
     addr: Option<String>,
     peer: Option<String>,
@@ -377,8 +486,7 @@ async fn peers_connect(
         (Some(a), None) => match resolve_addr(&a) {
             Ok(pair) => pair,
             Err(e) => {
-                print_error(&format!("--addr rejected: {}", e));
-                print_separator();
+                render_connect_rejected(&format!("--addr rejected: {}", e)).emit();
                 return Ok(());
             }
         },
@@ -386,59 +494,55 @@ async fn peers_connect(
             let target: PeerId = match p.parse() {
                 Ok(p) => p,
                 Err(e) => {
-                    print_error(&format!("--peer is not a valid base58 peer ID: {}", e));
-                    print_separator();
+                    render_connect_rejected(&format!(
+                        "--peer is not a valid base58 peer ID: {}",
+                        e
+                    ))
+                    .emit();
                     return Ok(());
                 }
             };
             match resolve_peer(&mut client, target).await {
                 Ok(pair) => pair,
                 Err(e) => {
-                    print_error(&format!("--peer DHT lookup failed: {}", e));
-                    print_separator();
+                    render_connect_rejected(&format!("--peer DHT lookup failed: {}", e)).emit();
                     return Ok(());
                 }
             }
         }
         // clap should make these unreachable, but be explicit.
         (Some(_), Some(_)) | (None, None) => {
-            print_error("specify exactly one of --addr or --peer");
-            print_separator();
+            render_connect_rejected("specify exactly one of --addr or --peer").emit();
             return Ok(());
         }
     };
 
-    print_box_header("🛰  KwaaiNet P2P — Manual Dial");
-    println!("  Target peer: {}", dest_peer);
-    println!("  Multiaddr:   {}", multiaddr);
-    println!();
+    let dial = client
+        .connect_peer(&multiaddr)
+        .await
+        .map_err(|e| e.to_string());
 
-    if let Err(e) = client.connect_peer(&multiaddr).await {
-        print_error(&format!("connect_peer failed: {}", e));
-        print_separator();
-        return Ok(());
-    }
-    print_success("Connected.");
+    let hello = match (&dial, message) {
+        (Ok(()), Some(msg)) => Some(
+            client
+                .call_unary_handler(
+                    &dest_peer.to_bytes(),
+                    kwaai_p2p_daemon::hello::HELLO_PROTO,
+                    msg.as_bytes(),
+                )
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+        _ => None,
+    };
 
-    if let Some(msg) = message {
-        match client
-            .call_unary_handler(
-                &dest_peer.to_bytes(),
-                kwaai_p2p_daemon::hello::HELLO_PROTO,
-                msg.as_bytes(),
-            )
-            .await
-        {
-            Ok(resp) => {
-                print_success(&format!("Sent hello to {} — see their logs.", dest_peer));
-                print_response(&resp);
-            }
-            Err(e) => print_error(&format!("hello send failed: {}", e)),
-        }
-    } else {
-        print_info("Pass --message <text> to send a hello DM that the peer logs.");
-    }
-    print_separator();
+    render_connect(&ConnectView {
+        dest_peer: dest_peer.to_string(),
+        multiaddr,
+        dial,
+        hello,
+    })
+    .emit();
     Ok(())
 }
 
@@ -651,13 +755,19 @@ fn resolve_payload(
 /// (if the bytes are printable) or hex. Mirrors what curl-style tools do
 /// and avoids guessing the wire format the protocol owns.
 fn print_response(resp: &[u8]) {
+    let mut r = Report::new();
+    response_lines(&mut r, resp);
+    r.emit();
+}
+
+fn response_lines(r: &mut Report, resp: &[u8]) {
     if resp.is_empty() {
-        print_info("Response: (empty)");
+        r.info("Response: (empty)");
         return;
     }
     match std::str::from_utf8(resp) {
         Ok(s) if s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') => {
-            print_info(&format!("Response ({} bytes): {}", resp.len(), s));
+            r.info(&format!("Response ({} bytes): {}", resp.len(), s));
         }
         _ => {
             let preview: String = resp
@@ -667,7 +777,7 @@ fn print_response(resp: &[u8]) {
                 .collect::<Vec<_>>()
                 .join(" ");
             let suffix = if resp.len() > 64 { " …" } else { "" };
-            print_info(&format!(
+            r.info(&format!(
                 "Response ({} bytes): {}{}",
                 resp.len(),
                 preview,

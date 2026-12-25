@@ -1,0 +1,5 @@
+
+  ⚠️  No VPK-capable nodes found in DHT.
+  💡 If VPK was just enabled, wait up to 120 s for the first announce cycle.
+  💡 Enable VPK on a node: kwaainet storage init then kwaainet start --daemon
+─────────────────────────────────────────────────────────────────────
