@@ -39,6 +39,12 @@ impl Compressor for BlockwiseQuantizer {
             tensor.dims(),
             self.block_size
         );
+        if self.block_size == 0 {
+            return Err(CompressionError::InvalidData(
+                "block_size must be non-zero".to_string(),
+            ));
+        }
+
         let data = tensor
             .flatten_all()?
             .to_vec1::<f32>()
@@ -81,6 +87,22 @@ impl Compressor for BlockwiseQuantizer {
 
     fn decompress(&self, compressed: &QuantizedTensor) -> CompressionResult<Tensor> {
         debug!("Dequantizing tensor shape={:?}", compressed.shape);
+        // F-010: the header is attacker-controlled once this type crosses a
+        // wire. chunks(0) panics; a missing scale silently dequantizes with
+        // 1.0 — wrong values instead of an error.
+        if compressed.block_size == 0 {
+            return Err(CompressionError::InvalidData(
+                "block_size must be non-zero".to_string(),
+            ));
+        }
+        let expected_scales = compressed.data.len().div_ceil(compressed.block_size);
+        if compressed.scales.len() != expected_scales {
+            return Err(CompressionError::InvalidData(format!(
+                "scales ({} entries) disagree with the {} blocks the data implies",
+                compressed.scales.len(),
+                expected_scales
+            )));
+        }
         let mut data = Vec::with_capacity(compressed.data.len());
 
         for (block_idx, block) in compressed.data.chunks(compressed.block_size).enumerate() {
@@ -223,5 +245,121 @@ mod tests {
         let tensor = Tensor::from_vec(data, &[256], &Device::Cpu).unwrap();
         let compressed = quantizer.compress(&tensor).unwrap();
         assert!(compressed.size_bytes() < compressed.original_size_bytes());
+    }
+
+    // ── F-010: hostile-header rejections ───────────────────────────────────
+
+    fn host_tensor(data: &[f32]) -> candle_core::Tensor {
+        candle_core::Tensor::from_vec(data.to_vec(), data.len(), &candle_core::Device::Cpu).unwrap()
+    }
+
+    /// One row of the hostile-header table for quantized decompress.
+    struct QuantCase {
+        description: &'static str,
+        qt: QuantizedTensor,
+        expect: Result<Option<Vec<f32>>, &'static str>,
+    }
+
+    fn quant_cases() -> Vec<QuantCase> {
+        let consistent = QuantizedTensor {
+            data: vec![100, -100],
+            scales: vec![half::f16::from_f32(1.0)],
+            shape: vec![2],
+            block_size: 2,
+        };
+        vec![
+            // Positive: a consistent header reconstructs the tensor.
+            QuantCase {
+                description: "consistent header",
+                qt: consistent,
+                expect: Ok(Some(vec![100.0, -100.0])),
+            },
+            // Boundary: block_size equal to the data length is one block.
+            QuantCase {
+                description: "block_size equals data length",
+                qt: QuantizedTensor {
+                    data: vec![50],
+                    scales: vec![half::f16::from_f32(2.0)],
+                    shape: vec![1],
+                    block_size: 1,
+                },
+                expect: Ok(Some(vec![100.0])),
+            },
+            // Negative: block_size zero is a panic today (chunks(0)) — the
+            // finding's second half.
+            QuantCase {
+                description: "block_size zero",
+                qt: QuantizedTensor {
+                    data: vec![1, 2, 3],
+                    scales: vec![half::f16::from_f32(1.0)],
+                    shape: vec![3],
+                    block_size: 0,
+                },
+                expect: Err("block_size"),
+            },
+            QuantCase {
+                description: "block_size zero with empty data",
+                qt: QuantizedTensor {
+                    data: vec![],
+                    scales: vec![],
+                    shape: vec![0],
+                    block_size: 0,
+                },
+                expect: Err("block_size"),
+            },
+            // Corner: a scales count that disagrees with the block count
+            // silently defaults every missing scale to 1.0 today — wrong
+            // values instead of an error.
+            QuantCase {
+                description: "scales count disagrees with block count",
+                qt: QuantizedTensor {
+                    data: vec![100, 100, 100],
+                    scales: vec![half::f16::from_f32(2.0)], // one scale, ceil(3/2)=2 blocks
+                    shape: vec![3],
+                    block_size: 2,
+                },
+                expect: Err("scales"),
+            },
+        ]
+    }
+
+    #[test]
+    fn quantized_decompress_hostile_header_table() {
+        for case in quant_cases() {
+            let q = BlockwiseQuantizer::new(2);
+            let got = q.decompress(&case.qt);
+            let label = case.description;
+            match case.expect {
+                Ok(expected) => {
+                    let tensor = got.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    if let Some(expected) = expected {
+                        let data = tensor.to_vec1::<f32>().unwrap();
+                        assert_eq!(data, expected, "{label}");
+                    }
+                }
+                Err(fragment) => {
+                    let err = got.err().unwrap_or_else(|| panic!("{label}: was allowed"));
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains(fragment),
+                        "{label}: {msg:?} lacks {fragment:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Compress with block_size 0 is the same panic from the other side.
+    #[test]
+    fn quantizer_new_zero_block_size_rejects_in_compress() {
+        let q = BlockwiseQuantizer::new(0);
+        let got = q.compress(&host_tensor(&[1.0, 2.0, 3.0, 4.0]));
+        let err = got
+            .err()
+            .unwrap_or_else(|| panic!("block_size 0 must be rejected in compress"));
+        assert!(
+            err.to_string().contains("block_size"),
+            "{err} lacks 'block_size'"
+        );
     }
 }

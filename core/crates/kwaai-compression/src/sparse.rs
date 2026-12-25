@@ -78,6 +78,32 @@ impl Compressor for TopKCompressor {
             compressed.indices.len(),
             compressed.shape
         );
+        // F-010: the header is attacker-controlled once this type crosses a
+        // wire. Validate before allocating anything.
+        if compressed.original_size > MAX_TENSOR_ELEMENTS {
+            return Err(CompressionError::InvalidData(format!(
+                "original_size {} exceeds the {}-element cap",
+                compressed.original_size, MAX_TENSOR_ELEMENTS
+            )));
+        }
+        if compressed.indices.len() != compressed.values.len() {
+            return Err(CompressionError::InvalidData(format!(
+                "indices ({} entries) and values ({} entries) disagree",
+                compressed.indices.len(),
+                compressed.values.len()
+            )));
+        }
+        let shape_elements = compressed.shape.iter().try_fold(1usize, |size, &dim| {
+            size.checked_mul(dim).ok_or_else(|| {
+                CompressionError::InvalidData("shape element count overflows usize".to_string())
+            })
+        })?;
+        if compressed.original_size != shape_elements {
+            return Err(CompressionError::InvalidData(format!(
+                "original_size {} disagrees with shape {:?} ({} elements)",
+                compressed.original_size, compressed.shape, shape_elements
+            )));
+        }
         let mut data = vec![0.0f32; compressed.original_size];
 
         for (&idx, &val) in compressed.indices.iter().zip(compressed.values.iter()) {
@@ -90,6 +116,18 @@ impl Compressor for TopKCompressor {
             .map_err(|e| CompressionError::TensorError(e.to_string()))
     }
 }
+
+/// Upper bound on `SparseGradient::original_size` accepted by `decompress`
+/// (finding F-010): 2^28 elements = 1 GiB of f32.
+///
+/// The field is attacker-controlled once this type crosses a wire, and an
+/// unbounded `vec![0.0f32; original_size]` is an allocation bomb (the
+/// header is a handful of bytes; the alloc is `original_size * 4`). 2^28
+/// covers every per-layer gradient the distributed-average path produces
+/// today; revisit upward only together with the transport that carries it
+/// (kwaai-distributed is not wired to one yet — that is what keeps this
+/// finding latent rather than live).
+pub const MAX_TENSOR_ELEMENTS: usize = 1 << 28;
 
 /// Sparse gradient representation
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -225,5 +263,120 @@ mod tests {
         let compressed = compressor.compress(&tensor).unwrap();
         let decompressed = compressor.decompress(&compressed).unwrap();
         assert_eq!(decompressed.dims(), &[3, 10]);
+    }
+
+    // ── F-010: hostile-header rejections ───────────────────────────────────
+
+    /// One row of the hostile-header table for sparse decompress.
+    struct SparseCase {
+        description: &'static str,
+        sg: SparseGradient,
+        expect: Result<Option<Vec<f32>>, &'static str>,
+    }
+
+    fn sparse_cases() -> Vec<SparseCase> {
+        let consistent = SparseGradient {
+            indices: vec![1, 3],
+            values: vec![2.0, 4.0],
+            original_size: 4,
+            shape: vec![4],
+        };
+        vec![
+            // Positive: a consistent header reconstructs the tensor.
+            SparseCase {
+                description: "consistent header",
+                sg: consistent,
+                expect: Ok(Some(vec![0.0, 2.0, 0.0, 4.0])),
+            },
+            // Negative: the allocation bomb is exactly what these rows deny.
+            SparseCase {
+                description: "original_size far beyond the cap",
+                sg: SparseGradient {
+                    indices: vec![],
+                    values: vec![],
+                    original_size: usize::MAX,
+                    shape: vec![usize::MAX],
+                },
+                expect: Err("exceeds"),
+            },
+            SparseCase {
+                description: "one past the cap",
+                sg: SparseGradient {
+                    indices: vec![],
+                    values: vec![],
+                    original_size: MAX_TENSOR_ELEMENTS + 1,
+                    shape: vec![MAX_TENSOR_ELEMENTS + 1],
+                },
+                expect: Err("exceeds"),
+            },
+            // Boundary: exactly at the cap is legal (inclusive).
+            SparseCase {
+                description: "exactly at the cap",
+                sg: SparseGradient {
+                    indices: vec![],
+                    values: vec![],
+                    original_size: MAX_TENSOR_ELEMENTS,
+                    shape: vec![MAX_TENSOR_ELEMENTS],
+                },
+                expect: Ok(None),
+            },
+            // Corner: internal consistency of the header itself.
+            SparseCase {
+                description: "indices longer than values",
+                sg: SparseGradient {
+                    indices: vec![0, 1],
+                    values: vec![1.0],
+                    original_size: 4,
+                    shape: vec![4],
+                },
+                expect: Err("indices"),
+            },
+            SparseCase {
+                description: "original_size disagrees with shape",
+                sg: SparseGradient {
+                    indices: vec![0],
+                    values: vec![1.0],
+                    original_size: 4,
+                    shape: vec![5], // product 5 != original_size 4
+                },
+                expect: Err("shape"),
+            },
+            SparseCase {
+                description: "shape element count overflows",
+                sg: SparseGradient {
+                    indices: vec![],
+                    values: vec![],
+                    original_size: 4,
+                    shape: vec![usize::MAX, 2],
+                },
+                expect: Err("shape"),
+            },
+        ]
+    }
+
+    #[test]
+    fn sparse_decompress_hostile_header_table() {
+        for case in sparse_cases() {
+            let c = TopKCompressor::new(0.5);
+            let got = c.decompress(&case.sg);
+            let label = case.description;
+            match case.expect {
+                Ok(expected) => {
+                    let tensor = got.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    if let Some(expected) = expected {
+                        let data = tensor.to_vec1::<f32>().unwrap();
+                        assert_eq!(data, expected, "{label}");
+                    }
+                }
+                Err(fragment) => {
+                    let err = got.err().unwrap_or_else(|| panic!("{label}: was allowed"));
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains(fragment),
+                        "{label}: {msg:?} lacks {fragment:?}"
+                    );
+                }
+            }
+        }
     }
 }
