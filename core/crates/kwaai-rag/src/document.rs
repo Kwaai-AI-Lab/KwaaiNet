@@ -3,6 +3,53 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
+/// Hard ceiling on any single input document (finding F-013).
+///
+/// Extraction is bounded in *time* by the caller (RAG_EXTRACT_TIMEOUT on the
+/// gRPC path) but nothing bounded the input's *size*, so a multi-hundred-MB
+/// file pinned memory through the parse. Matches the gRPC upload cap
+/// (RAG_INGEST_MAX_BYTES, 256 MiB) so a file accepted for spooling is never
+/// rejected after the fact.
+const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Hard ceiling on the decompressed `word/document.xml` member (finding
+/// F-013). The input cap bounds the *compressed* artifact; this bounds what
+/// the zip layer may inflate it to, so a zip-bomb `.docx` cannot OOM the
+/// node. A book-length `document.xml` lands in the low tens of MiB.
+const DOCX_XML_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether a document of `len` bytes is within the ingest cap (F-013).
+///
+/// Pure so the table-driven tests can pin the boundary exactly: the cap is
+/// inclusive — a file of exactly `MAX_INPUT_BYTES` is accepted, one byte more
+/// is not.
+fn check_input_size(len: u64) -> Result<(), String> {
+    if len > MAX_INPUT_BYTES {
+        const MIB: u64 = 1024 * 1024;
+        Err(format!(
+            "document is {} MiB, over the {} MiB ingest cap",
+            len / MIB,
+            MAX_INPUT_BYTES / MIB
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// A private directory for one `.doc` conversion (finding F-013).
+///
+/// The old fixed `/tmp/kwaainet-doc-convert` was shared across users and
+/// conversions — a symlink planted there let another local user redirect or
+/// read the conversion output, and every conversion's leftovers piled up for
+/// everyone else. A fresh `TempDir` per conversion is private, unique, and
+/// removed when the conversion ends.
+fn fresh_convert_dir() -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("kwaainet-doc-convert-")
+        .tempdir()
+        .context("creating a private .doc conversion dir")
+}
+
 /// Extract plain text from a document file.
 ///
 /// Supported formats:
@@ -12,6 +59,13 @@ use anyhow::{bail, Context, Result};
 /// - `.doc`  — extracted via `antiword` or `libreoffice --headless` (must be installed)
 /// - `.html`, `.htm` — markup, scripts, styles and page chrome stripped (`html_to_text`)
 pub fn extract_text(path: &Path) -> Result<String> {
+    // F-013: bound the input's size before any parser sees it.
+    if let Ok(md) = std::fs::metadata(path) {
+        if let Err(msg) = check_input_size(md.len()) {
+            bail!("{}: {}", path.display(), msg);
+        }
+    }
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -347,22 +401,22 @@ const MIN_SCORED_LINES: usize = 12;
 #[cfg(feature = "pdf")]
 const FALLBACK_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Whether the legacy second opinion is permitted.
+/// Whether the legacy second opinion is permitted (finding F-013).
 ///
-/// The fallback is what keeps garbled text out of the corpus, but it is also the
-/// only thing that loads pdf-extract 0.10 and with it lopdf 0.38, which carries
-/// RUSTSEC-2026-0187 (stack overflow on deeply nested objects). Reaching that
-/// path requires a PDF that both garbles under 0.12 *and* is maliciously nested,
-/// and a stack overflow aborts rather than unwinds, so `catch_unwind` cannot save
-/// us. Deployments ingesting genuinely untrusted PDFs can set
-/// `KWAAI_PDF_LEGACY_FALLBACK=0` to refuse the fallback and accept that some
-/// documents extract badly instead.
+/// The fallback is what keeps garbled text out of the corpus, but it is also
+/// the only thing that loads pdf-extract 0.10 and with it lopdf 0.38, which
+/// carries RUSTSEC-2026-0187 (stack overflow on deeply nested objects).
+/// Reaching that path requires a PDF that both garbles under 0.12 *and* is
+/// maliciously nested — and a stack overflow aborts rather than unwinds, so
+/// `catch_unwind` cannot save us; the process dies mid-ingest.
+///
+/// It is therefore **off by default** (it used to be on unless explicitly
+/// refused). Deployments that trust their PDF sources and want the second
+/// opinion for garbled documents opt in with `KWAAI_PDF_LEGACY_FALLBACK=1`,
+/// accepting that trade-off deliberately.
 #[cfg(feature = "pdf")]
-fn legacy_fallback_enabled() -> bool {
-    !matches!(
-        std::env::var("KWAAI_PDF_LEGACY_FALLBACK").as_deref(),
-        Ok("0") | Ok("false") | Ok("no")
-    )
+fn legacy_fallback_enabled(env: Option<&str>) -> bool {
+    matches!(env, Some("1") | Some("true") | Some("yes"))
 }
 
 /// Extract text from a PDF, preferring the fast parser but never trusting it blindly.
@@ -391,12 +445,13 @@ fn extract_pdf(path: &Path) -> Result<String> {
             return Ok(cleaned);
         }
 
-        if !legacy_fallback_enabled() {
+        if !legacy_fallback_enabled(std::env::var("KWAAI_PDF_LEGACY_FALLBACK").ok().as_deref()) {
             tracing::warn!(
                 path = %path.display(),
                 lexical_score = score.ratio,
                 "PDF text looks garbled, but the legacy fallback is disabled \
-                 (KWAAI_PDF_LEGACY_FALLBACK=0); keeping possibly-corrupt text"
+                 (set KWAAI_PDF_LEGACY_FALLBACK=1 to opt in); \
+                 keeping possibly-corrupt text"
             );
             return Ok(cleaned);
         }
@@ -444,7 +499,7 @@ fn extract_pdf(path: &Path) -> Result<String> {
 
     // 0.12 failed outright (error or panic). 0.10 parses some malformed files
     // that 0.12 rejects, so it is still worth one attempt before giving up.
-    if !legacy_fallback_enabled() {
+    if !legacy_fallback_enabled(std::env::var("KWAAI_PDF_LEGACY_FALLBACK").ok().as_deref()) {
         return Err(primary.unwrap_err());
     }
     match run_extractor(path, Extractor::Legacy) {
@@ -659,11 +714,30 @@ fn extract_docx(path: &Path) -> Result<String> {
     let mut archive = zip::ZipArchive::new(file)
         .with_context(|| format!("reading DOCX archive {}", path.display()))?;
 
-    let mut xml = String::new();
-    archive
+    let mut entry = archive
         .by_name("word/document.xml")
-        .with_context(|| "word/document.xml not found — is this a valid .docx file?")?
-        .read_to_string(&mut xml)?;
+        .with_context(|| "word/document.xml not found — is this a valid .docx file?")?;
+
+    // F-013: the input cap bounds the *compressed* artifact; the zip layer
+    // can still inflate it without bound. Refuse by the directory's declared
+    // size first — free, no decompression — then bound the read itself, since
+    // a crafted archive can lie in its central directory.
+    const MIB: u64 = 1024 * 1024;
+    if entry.size() > DOCX_XML_MAX_BYTES {
+        bail!(
+            "word/document.xml declares {} MiB uncompressed, over the {} MiB              decompression cap — is this a zip bomb?",
+            entry.size() / MIB,
+            DOCX_XML_MAX_BYTES / MIB
+        );
+    }
+    let mut xml = String::new();
+    std::io::Read::take(&mut entry, DOCX_XML_MAX_BYTES + 1).read_to_string(&mut xml)?;
+    if xml.len() as u64 > DOCX_XML_MAX_BYTES {
+        bail!(
+            "word/document.xml inflates past the {} MiB decompression cap —              is this a zip bomb?",
+            DOCX_XML_MAX_BYTES / MIB
+        );
+    }
 
     parse_ooxml_text(&xml)
 }
@@ -744,11 +818,11 @@ fn extract_doc_legacy(path: &Path) -> Result<String> {
     }
 
     // Fall back to LibreOffice headless conversion.
-    let tmp = std::env::temp_dir().join("kwaainet-doc-convert");
-    std::fs::create_dir_all(&tmp)?;
+    let convert_dir = fresh_convert_dir()?;
+    let tmp = convert_dir.path();
     let status = std::process::Command::new("libreoffice")
         .args(["--headless", "--convert-to", "txt:Text", "--outdir"])
-        .arg(&tmp)
+        .arg(tmp)
         .arg(path)
         .status();
 
@@ -983,5 +1057,385 @@ Distribution restricted to management committee";
             tab > garbled,
             "tabular text must outrank shifted-glyph noise; tabular={tab} garbled={garbled}"
         );
+    }
+
+    // ── F-013: ingest caps, fallback default, conversion dir ─────────────
+
+    /// One row of the input-size table: a file length and the outcome the
+    /// ingest path must produce for it.
+    struct SizeCase {
+        description: &'static str,
+        len: u64,
+        expect_ok: bool,
+    }
+
+    fn size_cases() -> Vec<SizeCase> {
+        const MIB: u64 = 1024 * 1024;
+        vec![
+            // Positive: ordinary documents.
+            SizeCase {
+                description: "empty file",
+                len: 0,
+                expect_ok: true,
+            },
+            SizeCase {
+                description: "small text",
+                len: 4096,
+                expect_ok: true,
+            },
+            SizeCase {
+                description: "a large book",
+                len: 5 * MIB,
+                expect_ok: true,
+            },
+            // Boundary: the cap is inclusive.
+            SizeCase {
+                description: "exactly the cap",
+                len: MAX_INPUT_BYTES,
+                expect_ok: true,
+            },
+            SizeCase {
+                description: "one byte over the cap",
+                len: MAX_INPUT_BYTES + 1,
+                expect_ok: false,
+            },
+            // Negative: oversized inputs are refused, with a readable reason.
+            SizeCase {
+                description: "300 MiB",
+                len: 300 * MIB,
+                expect_ok: false,
+            },
+            SizeCase {
+                description: "10 GiB",
+                len: 10 * 1024 * MIB,
+                expect_ok: false,
+            },
+            SizeCase {
+                description: "u64::MAX",
+                len: u64::MAX,
+                expect_ok: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn input_size_table() {
+        for case in size_cases() {
+            let got = check_input_size(case.len);
+            assert_eq!(
+                got.is_ok(),
+                case.expect_ok,
+                "{} ({} bytes): {:?}",
+                case.description,
+                case.len,
+                got.err()
+            );
+        }
+        // Rejections carry the numbers an operator needs.
+        let err = check_input_size(MAX_INPUT_BYTES + 1).unwrap_err();
+        assert!(err.contains("MiB"), "reason lacks sizes: {err:?}");
+    }
+
+    /// The end-to-end gate: a file over the cap is refused by `extract_text`
+    /// itself, before any parser allocates. Uses `set_len` so the oversized
+    /// file is created without writing its bytes.
+    #[test]
+    fn extract_text_rejects_an_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.txt");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_INPUT_BYTES + 1024).unwrap();
+
+        let err = extract_text(&path).unwrap_err().to_string();
+        assert!(err.contains("cap"), "reason: {err:?}");
+    }
+
+    /// What a test `.docx` carries in its `word/document.xml` member.
+    enum DocxMember {
+        /// Literal XML content.
+        Xml(&'static str),
+        /// `n` NUL bytes — compresses tiny, inflates huge.
+        Zeros(u64),
+        /// An empty member.
+        Empty,
+        /// No `word/document.xml` member at all.
+        Absent,
+    }
+
+    fn write_docx(dir: &Path, name: &str, member: &DocxMember) -> std::path::PathBuf {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        if !matches!(member, DocxMember::Absent) {
+            zip.start_file("word/document.xml", SimpleFileOptions::default())
+                .unwrap();
+            match member {
+                DocxMember::Xml(xml) => zip.write_all(xml.as_bytes()).unwrap(),
+                DocxMember::Zeros(n) => {
+                    let chunk = vec![0u8; 1024 * 1024];
+                    let mut remaining = *n;
+                    while remaining > 0 {
+                        let take = (remaining as usize).min(chunk.len());
+                        zip.write_all(&chunk[..take]).unwrap();
+                        remaining -= take as u64;
+                    }
+                }
+                DocxMember::Empty => {}
+                DocxMember::Absent => unreachable!(),
+            }
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    /// One row of the DOCX cap table: a member payload and whether
+    /// `extract_docx` must accept it.
+    struct DocxCase {
+        description: &'static str,
+        member: DocxMember,
+        /// `Ok(fragment)` — extracts and the text contains the fragment;
+        /// `Err(fragment)` — refused with a reason containing the fragment.
+        expect: Result<&'static str, &'static str>,
+    }
+
+    fn docx_cases() -> Vec<DocxCase> {
+        const MIB: u64 = 1024 * 1024;
+        vec![
+            // Positive: an ordinary document extracts.
+            DocxCase {
+                description: "a small valid document",
+                member: DocxMember::Xml(
+                    r#"<w:document xmlns:w="urn:x"><w:body><w:p><w:r><w:t>Hello world.</w:t></w:r></w:p></w:body></w:document>"#,
+                ),
+                expect: Ok("Hello world."),
+            },
+            // Boundary: the cap is inclusive — a member of exactly
+            // DOCX_XML_MAX_BYTES passes the size check.
+            DocxCase {
+                description: "member of exactly the cap",
+                member: DocxMember::Zeros(DOCX_XML_MAX_BYTES),
+                // NUL bytes are valid UTF-8 but not XML text elements; the
+                // parse yields empty output. What matters is that the size
+                // gate let it through.
+                expect: Ok(""),
+            },
+            // Negative: the zip bomb. A ~1 MiB compressed artifact that
+            // would inflate past the cap must be refused before the
+            // allocation.
+            DocxCase {
+                description: "one byte over the cap (zip bomb)",
+                member: DocxMember::Zeros(DOCX_XML_MAX_BYTES + 1),
+                expect: Err("cap"),
+            },
+            DocxCase {
+                description: "70 MiB member (zip bomb)",
+                member: DocxMember::Zeros(70 * MIB),
+                expect: Err("cap"),
+            },
+            // Corner: structurally wrong archives fail for their own
+            // reasons, not by panicking.
+            DocxCase {
+                description: "no word/document.xml member",
+                member: DocxMember::Absent,
+                expect: Err("not found"),
+            },
+            DocxCase {
+                description: "empty member extracts empty text",
+                member: DocxMember::Empty,
+                expect: Ok(""),
+            },
+        ]
+    }
+
+    #[test]
+    fn docx_decompression_cap_table() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, case) in docx_cases().into_iter().enumerate() {
+            let path = write_docx(dir.path(), &format!("case-{i}.docx"), &case.member);
+            let got = extract_docx(&path);
+            let label = case.description;
+            match case.expect {
+                Ok(fragment) => {
+                    let text = got.unwrap_or_else(|e| panic!("{label}: {e:#}"));
+                    assert!(text.contains(fragment), "{label}: got {text:?}");
+                }
+                Err(fragment) => {
+                    let err = got.err().unwrap_or_else(|| panic!("{label}: was allowed"));
+                    let msg = format!("{err:#}");
+                    assert!(
+                        msg.contains(fragment),
+                        "{label}: reason {msg:?} lacks {fragment:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A file named `.docx` that is not a zip is refused, not panicking.
+    #[test]
+    fn docx_that_is_not_a_zip_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-zip.docx");
+        std::fs::write(&path, b"definitely not a zip archive").unwrap();
+        let err = extract_docx(&path).unwrap_err().to_string();
+        assert!(err.contains("DOCX archive"), "reason: {err:?}");
+    }
+
+    /// F-013: the legacy PDF fallback is off unless explicitly opted in.
+    /// Each row: the env value and whether the fallback may run.
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn legacy_fallback_default_table() {
+        struct Case {
+            description: &'static str,
+            env: Option<&'static str>,
+            expect: bool,
+        }
+        let cases = vec![
+            // Positive: explicit opt-in enables the fallback.
+            Case {
+                description: "KWAAI_PDF_LEGACY_FALLBACK=1",
+                env: Some("1"),
+                expect: true,
+            },
+            Case {
+                description: "=true",
+                env: Some("true"),
+                expect: true,
+            },
+            Case {
+                description: "=yes",
+                env: Some("yes"),
+                expect: true,
+            },
+            // Negative: the default is OFF (this is the F-013 change).
+            Case {
+                description: "unset — the default",
+                env: None,
+                expect: false,
+            },
+            Case {
+                description: "=0",
+                env: Some("0"),
+                expect: false,
+            },
+            Case {
+                description: "=false",
+                env: Some("false"),
+                expect: false,
+            },
+            Case {
+                description: "=no",
+                env: Some("no"),
+                expect: false,
+            },
+            // Corner: only exact lowercase spellings count.
+            Case {
+                description: "empty string",
+                env: Some(""),
+                expect: false,
+            },
+            Case {
+                description: "TRUE (case must be exact)",
+                env: Some("TRUE"),
+                expect: false,
+            },
+            Case {
+                description: "on (not a recognized value)",
+                env: Some("on"),
+                expect: false,
+            },
+            Case {
+                description: "' 1' (whitespace is not trimmed)",
+                env: Some(" 1"),
+                expect: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                legacy_fallback_enabled(case.env),
+                case.expect,
+                "{}: env {:?}",
+                case.description,
+                case.env
+            );
+        }
+    }
+
+    /// A property of a conversion directory, for the table below.
+    enum DirProperty {
+        /// The path exists and is a directory.
+        Exists,
+        /// A file can be created inside it.
+        Writable,
+        /// The name carries the `kwaainet-doc-convert-` prefix.
+        Recognizable,
+        /// It is not the legacy fixed `/tmp/kwaainet-doc-convert` path.
+        NotTheLegacyFixedPath,
+    }
+
+    #[test]
+    fn convert_dir_properties_table() {
+        let legacy = std::env::temp_dir().join("kwaainet-doc-convert");
+        let cases: Vec<(&'static str, DirProperty)> = vec![
+            ("the directory exists", DirProperty::Exists),
+            ("the directory is writable", DirProperty::Writable),
+            (
+                "the name is recognisable in /tmp listings",
+                DirProperty::Recognizable,
+            ),
+            (
+                "not the legacy shared fixed path",
+                DirProperty::NotTheLegacyFixedPath,
+            ),
+        ];
+        for (description, prop) in cases {
+            let dir = fresh_convert_dir().unwrap();
+            let label = description;
+            match prop {
+                DirProperty::Exists => {
+                    assert!(dir.path().is_dir(), "{label}: {dir:?}");
+                }
+                DirProperty::Writable => {
+                    let probe = dir.path().join("probe");
+                    std::fs::write(&probe, b"x").unwrap_or_else(|e| panic!("{label}: {e}"));
+                }
+                DirProperty::Recognizable => {
+                    assert!(
+                        dir.path()
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with("kwaainet-doc-convert"),
+                        "{label}: {dir:?}"
+                    );
+                }
+                DirProperty::NotTheLegacyFixedPath => {
+                    assert_ne!(dir.path(), legacy, "{label}");
+                }
+            }
+        }
+    }
+
+    /// Every conversion gets its own directory: two conversions never share
+    /// an output path (the fixed path let one user's leftovers and symlinks
+    /// interfere with another's conversion).
+    #[test]
+    fn convert_dirs_are_unique_per_call() {
+        let mut seen = std::collections::HashSet::new();
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let dir = fresh_convert_dir().unwrap();
+            let path = dir.path().to_path_buf();
+            assert!(seen.insert(path), "reused conversion dir {dir:?}");
+            // Hold the TempDir for the test's life: a dropped dir is deleted
+            // and its path becomes reusable, which would fake uniqueness.
+            held.push(dir);
+        }
+        assert_eq!(seen.len(), 64);
     }
 }

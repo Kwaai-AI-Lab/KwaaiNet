@@ -24,6 +24,8 @@ base64 = { workspace = true }
 rusqlite = { version = "0.31", features = ["bundled"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Private per-call conversion directories (F-013); see document.rs.
+tempfile = "3"
 quick-xml = { version = "0.41", features = ["encoding"] }
 tantivy = { workspace = true }
 # Two pdf-extract majors on purpose — see extract_pdf() in src/document.rs.
@@ -36,7 +38,7 @@ pdf-extract = { version = "0.12", optional = true }
 pdf-extract-legacy = { package = "pdf-extract", version = "0.10", optional = true }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = "3" # tests already get it from [dependencies]; kept for explicitness
 uuid = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
