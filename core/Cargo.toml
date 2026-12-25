@@ -9,6 +9,7 @@ members = [
     "crates/kwaai-hivemind-dht",
     "crates/kwaai-p2p-daemon",
     "crates/kwaai-cli",
+    "crates/kwaainet-fuzz",
     "crates/kwaai-trust",
     "crates/kwaai-storage",
     "crates/kwaai-rag",
