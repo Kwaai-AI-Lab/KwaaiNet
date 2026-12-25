@@ -39,7 +39,7 @@ use crate::cli::{
     CircuitAction, CircuitCloseArgs, CircuitCreateArgs, ShardAction, ShardArgs, ShardChainArgs,
     ShardDownloadArgs, ShardRunArgs, ShardServeArgs,
 };
-use crate::config::{KwaaiNetConfig, DEFAULT_MAX_TOKENS};
+use crate::config::{KwaaiNetConfig, LocalRoute, DEFAULT_MAX_TOKENS};
 use crate::display::*;
 use crate::hf;
 use crate::reputation::ReputationStore;
@@ -1708,7 +1708,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
         total_blocks,
         &failed_peers,
         &unreached,
-        Some(&our_peer_id),
+        Some((&our_peer_id, cfg.shard.local_route())),
     )?;
 
     println!("  Pinned path:");
@@ -1812,7 +1812,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
                     total_blocks,
                     &failed_peers,
                     &unreached,
-                    Some(&our_peer_id),
+                    Some((&our_peer_id, cfg.shard.local_route())),
                 )?;
                 // Discard the partial hops from the attempt that failed, so the
                 // stats table reports only the path that actually produced the
@@ -2685,6 +2685,15 @@ async fn run_streaming_inner(
         .as_deref()
         .zip(opts.conversations.as_deref());
     let mut turn = CacheTurn::begin(conversation, &model_ref, mode, &token_ids);
+    if let Some(why) =
+        turn.enforce_local_route(&our_peer_id, cfg.shard.local_route(), token_ids.len())
+    {
+        emit_progress(sink, || {
+            InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
+                .msg(format!("{why} — discovering a new path"))
+        });
+        let _ = turn.fallback(why, token_ids.len());
+    }
     if let Some(resume) = &turn.resume {
         let failed = dial_entries(&mut client, resume.ledger.path(), &route, sink).await;
         if let Some(name) = failed.first().map(|e| e.public_name.clone()) {
@@ -2714,7 +2723,7 @@ async fn run_streaming_inner(
                 total_blocks,
                 &failed_peers,
                 &unreached,
-                Some(&our_peer_id),
+                Some((&our_peer_id, cfg.shard.local_route())),
             )?;
             chain = Some(c);
             let cur = PrefillCursor::new(token_ids.clone(), rand_session_id(), chunk);
@@ -2849,7 +2858,7 @@ async fn run_streaming_inner(
                     total_blocks,
                     &failed_peers,
                     &unreached,
-                    Some(&our_peer_id),
+                    Some((&our_peer_id, cfg.shard.local_route())),
                 )?;
                 path_attempt += 1;
                 emit_progress(sink, || {
@@ -3154,6 +3163,19 @@ impl<'a> CacheTurn<'a> {
         self.fell_back = true;
         self.resume = None;
         self.missed(why, refill)
+    }
+
+    /// Drop the cached session when its path breaks `shard.local_route`
+    /// (`never` or `only`), prefilling `refill` tokens; the reason, if dropped.
+    fn enforce_local_route(
+        &mut self,
+        our_peer_id: &PeerId,
+        mode: LocalRoute,
+        refill: usize,
+    ) -> Option<String> {
+        let why = local_route_violation(self.resume.as_ref()?.ledger.path(), our_peer_id, mode)?;
+        let _ = self.fallback(why.clone(), refill);
+        Some(why)
     }
 
     /// A hop failed and the path was rebuilt: nothing cached survives it.
@@ -4089,8 +4111,10 @@ fn unreached_in(
 /// Pin a deterministic, non-overlapping path covering `[0, total_blocks)`.
 ///
 /// The cheapest path wins, compared in order: fewest unreached hops (a hint,
-/// not proof, so a last resort), fewest blocks served by anyone but us, fewest
-/// hops. `failed_peers` are skipped.
+/// not proof, so a last resort), then — under [`LocalRoute::Prefer`] — fewest
+/// blocks served by anyone but us, then fewest hops. `failed_peers` are
+/// skipped; `local` (our peer id and `shard.local_route`) may also exclude
+/// our shard or everyone else's. `None` is [`LocalRoute::Neutral`].
 ///
 /// Each hop starts where the previous ended: a request carries no block
 /// range, so a hop starting earlier would re-apply layers and silently
@@ -4100,12 +4124,91 @@ pub fn build_pinned_path_ranked(
     total_blocks: usize,
     failed_peers: &std::collections::HashSet<PeerId>,
     unreached: &std::collections::HashSet<PeerId>,
-    our_peer_id: Option<&PeerId>,
+    local: Option<(&PeerId, LocalRoute)>,
 ) -> Result<Vec<BlockServerEntry>> {
+    let (us, mode) = local.map_or((None, LocalRoute::Neutral), |(p, m)| (Some(p), m));
+    let is_us = |e: &BlockServerEntry| us == Some(&e.peer_id);
+    let usable = |e: &&BlockServerEntry| {
+        !failed_peers.contains(&e.peer_id)
+            && match mode {
+                LocalRoute::Never => !is_us(e),
+                LocalRoute::Only => is_us(e),
+                LocalRoute::Neutral | LocalRoute::Prefer => true,
+            }
+    };
+    let prefer_us = mode == LocalRoute::Prefer;
+    match cheapest_path(chain, total_blocks, unreached, usable, |e| {
+        prefer_us && is_us(e)
+    }) {
+        Ok(path) => Ok(path),
+        Err(gap) if mode == LocalRoute::Only => {
+            let why = if us.is_some_and(|p| failed_peers.contains(p)) {
+                "This node's hop failed".to_string()
+            } else {
+                format!("This node does not serve block {gap}")
+            };
+            anyhow::bail!(
+                "{why}, and shard.local_route is 'only' — it must serve every block \
+                 itself (a whole-model Ollama server advertises no blocks, so it does not count)"
+            )
+        }
+        Err(gap) => {
+            // Name the setting when our own shard would have closed the gap.
+            let ours_would_cover = mode == LocalRoute::Never
+                && cheapest_path(
+                    chain,
+                    total_blocks,
+                    unreached,
+                    |e| !failed_peers.contains(&e.peer_id),
+                    |_| false,
+                )
+                .is_ok();
+            anyhow::bail!(
+                "No server covers block {} — chain has a gap \
+                 (or all candidates blacklisted){}",
+                gap,
+                if ours_would_cover {
+                    "; this node could, but shard.local_route is 'never'"
+                } else {
+                    ""
+                }
+            )
+        }
+    }
+}
+
+/// Why a path pinned earlier (a cached turn) breaks `never` or `only`, if
+/// it does. `neutral` and `prefer` accept any path, so its KV is kept.
+fn local_route_violation(
+    path: &[BlockServerEntry],
+    our_peer_id: &PeerId,
+    mode: LocalRoute,
+) -> Option<String> {
+    let ours = |e: &BlockServerEntry| e.peer_id == *our_peer_id;
+    match mode {
+        LocalRoute::Never if path.iter().any(ours) => {
+            Some("cached route uses this node but shard.local_route is 'never'".into())
+        }
+        LocalRoute::Only if !path.iter().all(ours) => {
+            Some("cached route uses other peers but shard.local_route is 'only'".into())
+        }
+        _ => None,
+    }
+}
+
+/// The DP behind [`build_pinned_path_ranked`]; `free` marks entries whose
+/// blocks cost nothing. A gap returns the furthest position reached.
+fn cheapest_path(
+    chain: &[BlockServerEntry],
+    total_blocks: usize,
+    unreached: &std::collections::HashSet<PeerId>,
+    usable: impl Fn(&&BlockServerEntry) -> bool,
+    free: impl Fn(&BlockServerEntry) -> bool,
+) -> std::result::Result<Vec<BlockServerEntry>, usize> {
     let mut edges: Vec<&BlockServerEntry> = chain
         .iter()
         .filter(|e| e.start_block < total_blocks && e.end_block > e.start_block)
-        .filter(|e| !failed_peers.contains(&e.peer_id))
+        .filter(usable)
         .collect();
     // Positions ascend, so every hop into a position is relaxed before any
     // hop out of it; ties keep the first, which this order makes stable.
@@ -4116,20 +4219,19 @@ pub fn build_pinned_path_ranked(
             .then_with(|| a.peer_id.to_bytes().cmp(&b.peer_id.to_bytes()))
     });
 
-    // (unreached hops, remote blocks, hops); tuples compare in that order.
+    // (unreached hops, costed blocks, hops); tuples compare in that order.
     type Cost = (usize, usize, usize);
     // best[pos] = (cost to reach pos, index into `edges` of the hop that did).
     let mut best: Vec<Option<(Cost, Option<usize>)>> = vec![None; total_blocks + 1];
     best[0] = Some(((0, 0, 0), None));
     for (i, e) in edges.iter().enumerate() {
-        let Some(((unr, remote, hops), _)) = best[e.start_block] else {
+        let Some(((unr, blocks, hops), _)) = best[e.start_block] else {
             continue;
         };
         let end = e.end_block.min(total_blocks);
-        let ours = our_peer_id == Some(&e.peer_id);
         let cost = (
             unr + usize::from(unreached.contains(&e.peer_id)),
-            remote + if ours { 0 } else { end - e.start_block },
+            blocks + if free(e) { 0 } else { end - e.start_block },
             hops + 1,
         );
         if best[end].is_none_or(|(held, _)| cost < held) {
@@ -4139,15 +4241,10 @@ pub fn build_pinned_path_ranked(
 
     if best[total_blocks].is_none() {
         // The furthest position reached with no way on is where the gap is.
-        let gap = (0..total_blocks)
+        return Err((0..total_blocks)
             .rev()
             .find(|&p| best[p].is_some())
-            .unwrap_or(0);
-        anyhow::bail!(
-            "No server covers block {} — chain has a gap \
-             (or all candidates blacklisted)",
-            gap
-        );
+            .unwrap_or(0));
     }
     let mut path = Vec::new();
     let mut pos = total_blocks;
@@ -4383,7 +4480,7 @@ async fn cmd_circuit_create(args: CircuitCreateArgs) -> Result<()> {
         total_blocks,
         &failed_peers,
         &unreached,
-        Some(&our_peer_id),
+        Some((&our_peer_id, cfg.shard.local_route())),
     )?;
 
     // Generate circuit ID
@@ -5718,7 +5815,14 @@ mod tests {
         let none = std::collections::HashSet::new();
         let skip: std::collections::HashSet<PeerId> = [u].into_iter().collect();
         let pin = |chain: &[BlockServerEntry], unreached, failed| {
-            let path = build_pinned_path_ranked(chain, 32, failed, unreached, Some(&us)).unwrap();
+            let path = build_pinned_path_ranked(
+                chain,
+                32,
+                failed,
+                unreached,
+                Some((&us, LocalRoute::Prefer)),
+            )
+            .unwrap();
             assert_contiguous(&path, 32);
             path.iter()
                 .map(|e| (e.peer_id, e.start_block))
@@ -5753,6 +5857,148 @@ mod tests {
         let chain = vec![server(us, 0, 32), server(r, 0, 32)];
         let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
         assert_eq!(pin(&chain, &none, &failed), [(r, 0)]);
+    }
+
+    #[test]
+    fn local_route_never_neutral_and_only() {
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let none = std::collections::HashSet::new();
+        let pin = |chain: &[BlockServerEntry], mode| {
+            build_pinned_path_ranked(chain, 32, &none, &none, Some((&us, mode))).map(|p| {
+                p.iter()
+                    .map(|e| (e.peer_id, e.start_block))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Prefer takes ours at the cost of a hop; the others take the one-hop path.
+        let chain = vec![server(r, 0, 32), server(us, 0, 16), server(r, 16, 32)];
+
+        assert_eq!(pin(&chain, LocalRoute::Prefer).unwrap(), [(us, 0), (r, 16)]);
+        assert_eq!(pin(&chain, LocalRoute::Neutral).unwrap(), [(r, 0)]);
+        assert_eq!(pin(&chain, LocalRoute::Never).unwrap(), [(r, 0)]);
+
+        // Neutral leaves ours in play where it is the shorter path.
+        let chain = vec![server(us, 0, 32), server(r, 0, 16), server(r, 16, 32)];
+        assert_eq!(pin(&chain, LocalRoute::Neutral).unwrap(), [(us, 0)]);
+        assert_eq!(pin(&chain, LocalRoute::Never).unwrap(), [(r, 0), (r, 16)]);
+        assert_eq!(pin(&chain, LocalRoute::Only).unwrap(), [(us, 0)]);
+
+        // Never names the setting when only our shard closes the gap.
+        let chain = vec![server(us, 0, 16), server(r, 16, 32)];
+        let err = pin(&chain, LocalRoute::Never).unwrap_err().to_string();
+        assert!(err.contains("block 0") && err.contains("'never'"), "{err}");
+        let err = pin(&[server(r, 16, 32)], LocalRoute::Never)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("'never'"), "{err}");
+
+        // Only fails unless our own entries cover the whole model.
+        let err = pin(&chain, LocalRoute::Only).unwrap_err().to_string();
+        assert!(err.contains("block 16") && err.contains("'only'"), "{err}");
+        assert!(err.starts_with("This node does not serve"), "{err}");
+        let chain = vec![server(us, 0, 16), server(us, 16, 32), server(r, 0, 32)];
+        assert_eq!(pin(&chain, LocalRoute::Only).unwrap(), [(us, 0), (us, 16)]);
+
+        // Only says so when our own hop failed rather than being absent.
+        let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
+        let err =
+            build_pinned_path_ranked(&chain, 32, &failed, &none, Some((&us, LocalRoute::Only)))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.starts_with("This node's hop failed") && err.contains("'only'"),
+            "{err}"
+        );
+    }
+
+    /// A cached turn whose path breaks `never`/`only` falls back to a MISS
+    /// with the reason; `neutral` and `prefer` keep the cached session.
+    #[test]
+    fn a_cached_turn_falls_back_when_its_path_breaks_local_route() {
+        use crate::routing::conversation_cache::{CacheState, ConversationCache, TurnLedger};
+        use crate::routing::HopKv;
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let fed: Vec<u32> = (0..100).collect();
+        let mut tokens = fed.clone();
+        tokens.push(7);
+        // A cached conversation over `path`, begun as a fresh turn.
+        fn turn_over<'a>(
+            cache: &'a ConversationCache,
+            path: &[BlockServerEntry],
+            fed: &[u32],
+            tokens: &[u32],
+        ) -> CacheTurn<'a> {
+            let mut l = TurnLedger::fresh(5, path);
+            let r: Vec<HopKv> = path
+                .iter()
+                .map(|e| HopKv {
+                    peer_id: e.peer_id,
+                    start_block: e.start_block,
+                    kv: Some(kwaai_inference::kv::KvState {
+                        len: 100,
+                        digest: [1; 32],
+                        expires_in_s: 600,
+                    }),
+                })
+                .collect();
+            l.record(0, fed, &r, std::time::Instant::now(), false);
+            let (ticket, _) = cache.take("c");
+            cache.put("c", ticket, l.into_entry("m", RouteMode::Star).unwrap());
+            CacheTurn::begin(Some(("c", cache)), "m", RouteMode::Star, tokens)
+        }
+        let mixed = vec![server(us, 0, 16), server(r, 16, 32)];
+        let remote = vec![server(r, 0, 32)];
+
+        for (path, mode, drops) in [
+            (&mixed, LocalRoute::Never, true),
+            (&mixed, LocalRoute::Only, true),
+            (&remote, LocalRoute::Only, true),
+            (&remote, LocalRoute::Never, false),
+            (&mixed, LocalRoute::Neutral, false),
+            (&mixed, LocalRoute::Prefer, false),
+        ] {
+            let cache = ConversationCache::default();
+            let mut turn = turn_over(&cache, path, &fed, &tokens);
+            assert!(turn.resume.is_some(), "{mode:?}: the turn starts as a hit");
+            let why = turn.enforce_local_route(&us, mode, tokens.len());
+            assert_eq!(why.is_some(), drops, "{mode:?} {why:?}");
+            assert_eq!(turn.resume.is_some(), !drops, "{mode:?}");
+            let rep = turn.report().unwrap();
+            if drops {
+                assert_eq!(
+                    (rep.state, rep.reused_tokens, rep.prefill_tokens),
+                    (CacheState::Miss, 0, tokens.len() as u32),
+                    "{mode:?}"
+                );
+                assert_eq!(rep.miss_reason, why, "{mode:?}");
+            } else {
+                assert_eq!(
+                    (rep.state, rep.reused_tokens),
+                    (CacheState::Hit, 100),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cached_path_is_dropped_only_when_it_breaks_never_or_only() {
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let mixed = vec![server(us, 0, 16), server(r, 16, 32)];
+        let local = vec![server(us, 0, 32)];
+        let remote = vec![server(r, 0, 32)];
+        let v = |p: &[BlockServerEntry], m| local_route_violation(p, &us, m).is_some();
+
+        for m in [LocalRoute::Neutral, LocalRoute::Prefer] {
+            assert!(!v(&mixed, m) && !v(&local, m) && !v(&remote, m), "{m:?}");
+        }
+        assert!(v(&mixed, LocalRoute::Never) && v(&local, LocalRoute::Never));
+        assert!(!v(&remote, LocalRoute::Never));
+        assert!(v(&mixed, LocalRoute::Only) && v(&remote, LocalRoute::Only));
+        assert!(!v(&local, LocalRoute::Only));
     }
 
     #[test]

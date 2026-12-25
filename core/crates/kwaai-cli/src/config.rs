@@ -477,6 +477,10 @@ pub struct ShardConfig {
     /// Most sessions a served shard holds; past it the least recently used goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_max_sessions: Option<u32>,
+    /// How a pinned path uses this node's own shard. Read it through
+    /// [`Self::local_route`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_route: Option<LocalRoute>,
     /// Serve synthetic blocks instead of a model (bed routing tests).
     #[cfg(feature = "synthetic")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +496,11 @@ pub const MIN_KV_IDLE_SECS: u64 = kwaai_inference::kv::EVICTION_GRACE_SECS;
 pub const DEFAULT_MAX_TOKENS: usize = 200;
 
 impl ShardConfig {
+    /// `shard.local_route`, [`LocalRoute::Prefer`] when unset.
+    pub fn local_route(&self) -> LocalRoute {
+        self.local_route.unwrap_or_default()
+    }
+
     /// `shard.max_tokens`, or [`DEFAULT_MAX_TOKENS`] when unset or 0.
     pub fn max_tokens(&self) -> usize {
         self.max_tokens
@@ -513,6 +522,37 @@ impl ShardConfig {
                 .kv_max_sessions
                 .filter(|&n| n > 0)
                 .map_or(d.max_sessions, |n| n as usize),
+        }
+    }
+}
+
+/// How a pinned path uses this node's own shard (`shard.local_route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalRoute {
+    /// Never route through our own shard.
+    Never,
+    /// Our shard competes like any other peer.
+    Neutral,
+    /// Our shard wherever a complete path through it exists.
+    #[default]
+    Prefer,
+    /// Our shard alone; fails unless its blocks cover the whole model. A
+    /// whole-model Ollama server advertises no block range, so it does not.
+    Only,
+}
+
+impl std::str::FromStr for LocalRoute {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "never" => Ok(Self::Never),
+            "neutral" => Ok(Self::Neutral),
+            "prefer" => Ok(Self::Prefer),
+            "only" => Ok(Self::Only),
+            other => anyhow::bail!(
+                "shard.local_route must be never, neutral, prefer or only, got '{other}'"
+            ),
         }
     }
 }
@@ -1431,6 +1471,7 @@ impl KwaaiNetConfig {
                 self.grpc_port = Some(value.parse().context("grpc_port must be a port number")?)
             }
             "shard.backend" => self.shard.backend = value.parse()?,
+            "shard.local_route" => self.shard.local_route = Some(value.parse()?),
             "shard.forward_chain.serve" => self.shard.forward_chain.serve = parse_bool(value)?,
             "shard.forward_chain.originate" => {
                 self.shard.forward_chain.originate = parse_bool(value)?
@@ -2286,6 +2327,27 @@ mod shard_backend_and_grpc_port_keys {
         let back: KwaaiNetConfig = serde_yaml::from_str(&y).expect("reload");
         assert_eq!(back.grpc_port, Some(0));
         assert_eq!(back.shard.backend, ShardBackend::Mlx);
+    }
+
+    #[test]
+    fn shard_local_route_defaults_sets_and_round_trips() {
+        let mut cfg = KwaaiNetConfig::default();
+        assert_eq!(cfg.shard.local_route(), LocalRoute::Prefer);
+        let y = serde_yaml::to_string(&cfg).expect("serialise");
+        assert!(!y.contains("local_route"), "unset stays out of the file");
+
+        for (text, mode) in [
+            ("never", LocalRoute::Never),
+            ("neutral", LocalRoute::Neutral),
+            ("Prefer", LocalRoute::Prefer),
+            ("only", LocalRoute::Only),
+        ] {
+            cfg.set_key("shard.local_route", text).expect("valid mode");
+            let y = serde_yaml::to_string(&cfg).expect("serialise");
+            let back: KwaaiNetConfig = serde_yaml::from_str(&y).expect("reload");
+            assert_eq!(back.shard.local_route, Some(mode), "{y}");
+        }
+        assert!(cfg.set_key("shard.local_route", "always").is_err());
     }
 
     #[test]
