@@ -2685,9 +2685,9 @@ async fn run_streaming_inner(
         .as_deref()
         .zip(opts.conversations.as_deref());
     let mut turn = CacheTurn::begin(conversation, &model_ref, mode, &token_ids);
-    if let Some(why) =
-        turn.enforce_local_route(&our_peer_id, cfg.shard.local_route(), token_ids.len())
-    {
+    // Read once: the cached-turn check and every pin below use the same mode.
+    let local_route = cfg.shard.local_route();
+    if let Some(why) = turn.enforce_local_route(&our_peer_id, local_route, token_ids.len()) {
         emit_progress(sink, || {
             InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
                 .msg(format!("{why} — discovering a new path"))
