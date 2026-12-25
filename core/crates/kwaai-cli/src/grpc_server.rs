@@ -50,9 +50,10 @@ use kwaai_rpc::v1::{
     server_frame, BlockCoverageRequest, BlockCoverageUpdate, BlockPeer, Cancel, ChatMessage,
     ChatToken, ClientFrame, ConnectReply, ConnectRequest, ConnectedPeer, DhtRecordsReply,
     DhtRecordsRequest, Done, Error as RpcError, GenerateRequest, HopFailure, InferenceEvent,
-    InferenceHop, InferencePhase, NetworkRequest, NetworkUpdate, PeerConnKind, PingReply,
-    PingRequest, RoutingPeer, SelfStatus, ServerFrame, ShardRunRequest, StatusReply,
-    StorageDiscoveryRequest, StoragePeer, StorageReachability, StorageUpdate, UpdateReason,
+    InferenceHop, InferencePhase, NetworkRequest, NetworkUpdate, PeerConnKind, PeerHelloReply,
+    PeerHelloRequest, PingReply, PingRequest, RoutingPeer, SelfStatus, ServerFrame,
+    ShardRunRequest, StatusReply, StorageDiscoveryRequest, StoragePeer, StorageReachability,
+    StorageUpdate, UpdateReason,
 };
 #[cfg(feature = "rag")]
 use kwaai_rpc::v1::{
@@ -420,6 +421,10 @@ impl KwaaiNet for KwaaiNetService {
 
                     client_frame::Body::Connect(req) => {
                         spawn_session_connect(id, req, net_slot.clone(), out_tx.clone()).await;
+                    }
+
+                    client_frame::Body::PeerHello(req) => {
+                        spawn_session_peer_hello(id, req, net_slot.clone(), out_tx.clone()).await;
                     }
 
                     client_frame::Body::DhtRecords(req) => {
@@ -3144,7 +3149,14 @@ async fn spawn_session_connect(
 
         // A bare `/p2p/<id>` has no transport, which is precisely what makes
         // the handle resolve it through the DHT rather than dial an address.
-        let reply = match handle.connect_peer(&format!("/p2p/{}", req.peer_id)).await {
+        // An explicit `addr` is dialled as given, the way the control
+        // socket's CONNECT hands a full multiaddr to the same call.
+        let target = if req.addr.is_empty() {
+            format!("/p2p/{}", req.peer_id)
+        } else {
+            req.addr.clone()
+        };
+        let reply = match handle.connect_peer(&target).await {
             Ok(_) => ConnectReply {
                 connected: true,
                 error: String::new(),
@@ -3168,6 +3180,62 @@ async fn spawn_session_connect(
             }))
             .await;
         let _ = out_tx.send(Ok(done_frame(id))).await;
+    });
+}
+
+/// `PeerHelloRequest` — one unary call on a peer's hello handler.
+///
+/// One-shot like Connect, and in its own task for the same reason: the call
+/// may have to dial (and resolve) the peer first.
+async fn spawn_session_peer_hello(
+    id: u64,
+    req: PeerHelloRequest,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    tokio::spawn(async move {
+        let Some(handle) = net.read().await.clone() else {
+            let _ = out_tx
+                .send(Ok(error_frame(
+                    id,
+                    ErrorCode::Unimplemented,
+                    "peer_hello requires the native p2p stack",
+                )))
+                .await;
+            return;
+        };
+        let peer: libp2p::PeerId = match req.peer_id.parse() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = out_tx
+                    .send(Ok(error_frame(
+                        id,
+                        ErrorCode::InvalidArgument,
+                        &format!("peer_id {:?}: {e}", req.peer_id),
+                    )))
+                    .await;
+                return;
+            }
+        };
+        match handle
+            .call_unary_handler(peer, kwaai_p2p_daemon::hello::HELLO_PROTO, &req.message)
+            .await
+        {
+            Ok(response) => {
+                let _ = out_tx
+                    .send(Ok(ServerFrame {
+                        id,
+                        body: Some(server_frame::Body::PeerHello(PeerHelloReply { response })),
+                    }))
+                    .await;
+                let _ = out_tx.send(Ok(done_frame(id))).await;
+            }
+            Err(e) => {
+                let _ = out_tx
+                    .send(Ok(error_frame(id, ErrorCode::Unavailable, &e.to_string())))
+                    .await;
+            }
+        }
     });
 }
 
@@ -4377,6 +4445,21 @@ mod tests {
         assert!(reply.resources.is_some(), "resources sampled: {reply:?}");
         assert!(reply.resources.unwrap().memory_mb > 0.0);
         assert_eq!(reply.peer_id, "", "no swarm attached yet");
+        // The hello op answers too, and like Connect needs the swarm.
+        let err = client
+            .peer_hello(&libp2p::PeerId::random().to_base58(), b"hi")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::rpc_client::RpcError::Op {
+                    code: ErrorCode::Unimplemented,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
 
         // The same daemon over its Unix socket, found with no port given.
         #[cfg(unix)]

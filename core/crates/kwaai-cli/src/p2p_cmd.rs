@@ -2,9 +2,9 @@
 //!
 //! `info`, `peers list` and `peers connect` ask the daemon over its gRPC API
 //! ([`crate::rpc_client`]): `Network` for the node's in-memory view, `Connect`
-//! for a dial by peer id. `peers find`, `peers send` and `probe` still use the
-//! control socket until they move too (#316, T3-T6), as do the two parts of
-//! `peers connect` gRPC has no operation for — see [`control_socket`].
+//! for a dial (by peer id, or at a given address), `PeerHello` for the hello
+//! DM. `peers find`, `peers send` and `probe` still use the control socket
+//! until they move too (#316, T3-T6).
 
 use anyhow::{Context, Result};
 use kwaai_p2p_daemon::P2PClient;
@@ -476,14 +476,29 @@ async fn peers_connect(
         }
     };
 
+    // A daemon that stops answering, or rejects us, ends the command; any
+    // other failure is the step's own result line.
+    let step = |r: Result<(), RpcError>| -> Result<std::result::Result<(), String>> {
+        match r {
+            Ok(()) => Ok(Ok(())),
+            Err(e @ (RpcError::NotRunning | RpcError::Auth(_))) => Err(fail(e)),
+            Err(e) => Ok(Err(e.to_string())),
+        }
+    };
+    let dialled = |reply: kwaai_rpc::v1::ConnectReply| {
+        if reply.connected {
+            Ok(())
+        } else {
+            Err(reply.error)
+        }
+    };
+
     let (multiaddr, dest_peer, dial) = match target {
         Target::Peer(dest) => {
-            // gRPC `Connect`: the daemon looks the peer up and dials it.
-            let dial = match client.connect_peer(&dest.to_base58()).await {
-                Ok(reply) if reply.connected => Ok(()),
-                Ok(reply) => Err(reply.error),
-                Err(e @ (RpcError::NotRunning | RpcError::Auth(_))) => return Err(fail(e)),
-                Err(e) => Err(e.to_string()),
+            // The daemon looks the peer up and dials it.
+            let dial = match client.connect_peer(&dest.to_base58(), None).await {
+                Ok(reply) => dialled(reply),
+                Err(e) => step(Err(e))?,
             };
             let update = match dial {
                 Ok(()) => client.network().await.ok(),
@@ -492,13 +507,32 @@ async fn peers_connect(
             (dialled_addr(update.as_ref(), &dest), dest, dial)
         }
         Target::Addr(multiaddr, dest) => {
-            let dial = control_socket::dial_addr(&multiaddr).await;
+            // Dialled as given. The peer id rides along so a daemon predating
+            // `ConnectRequest.addr` still reaches the right peer.
+            let dial = match client
+                .connect_peer(&dest.to_base58(), Some(&multiaddr))
+                .await
+            {
+                Ok(reply) => dialled(reply),
+                Err(e) => step(Err(e))?,
+            };
             (multiaddr, dest, dial)
         }
     };
 
     let hello = match (&dial, message) {
-        (Ok(()), Some(msg)) => Some(control_socket::send_hello(&dest_peer, msg.as_bytes()).await),
+        (Ok(()), Some(msg)) => Some(
+            match client
+                .peer_hello(&dest_peer.to_base58(), msg.as_bytes())
+                .await
+            {
+                Ok(resp) => Ok(resp),
+                Err(e @ (RpcError::NotRunning | RpcError::Auth(_))) => return Err(fail(e)),
+                // The daemon's own failure text, as the control socket gave it.
+                Err(RpcError::Op { message, .. }) => Err(message),
+                Err(e) => Err(e.to_string()),
+            },
+        ),
         _ => None,
     };
 
@@ -510,45 +544,6 @@ async fn peers_connect(
     })
     .emit();
     Ok(())
-}
-
-/// The two parts of `peers connect` that gRPC has no operation for, kept on
-/// the control socket so the command does what it did (#316, T2):
-///
-/// * `--addr`: `Connect` takes a peer id and dials whatever the DHT knows for
-///   it. Dialling a *given* address — through a chosen relay, say — has no
-///   gRPC equivalent.
-/// * `--message`: the hello DM is a unary call on `/kwaai/hello/1.0.0`, and
-///   gRPC has no op that calls a peer's handler.
-///
-/// The daemon is already known to be up (the gRPC connect succeeded), so a
-/// control socket that will not open is a failure of this step, reported in
-/// the step's own line.
-mod control_socket {
-    use kwaai_p2p_daemon::P2PClient;
-    use libp2p::PeerId;
-
-    async fn open() -> Result<P2PClient, String> {
-        P2PClient::connect(&crate::shard_cmd::daemon_socket())
-            .await
-            .map_err(|e| format!("control socket unavailable: {e}"))
-    }
-
-    pub(super) async fn dial_addr(multiaddr: &str) -> Result<(), String> {
-        let mut client = open().await?;
-        client
-            .connect_peer(multiaddr)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    pub(super) async fn send_hello(dest: &PeerId, msg: &[u8]) -> Result<Vec<u8>, String> {
-        let client = open().await?;
-        client
-            .call_unary_handler(&dest.to_bytes(), kwaai_p2p_daemon::hello::HELLO_PROTO, msg)
-            .await
-            .map_err(|e| e.to_string())
-    }
 }
 
 /// Parse an `--addr` multiaddr and identify the destination peer ID.

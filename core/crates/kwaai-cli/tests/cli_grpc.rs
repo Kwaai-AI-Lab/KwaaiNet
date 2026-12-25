@@ -134,6 +134,8 @@ fn storage_peers(resolved: bool) -> Vec<StoragePeer> {
 struct Stub {
     /// What a Connect reports.
     connect: ConnectReply,
+    /// Every Connect and PeerHello request received, for the test to check.
+    seen: std::sync::Arc<std::sync::Mutex<Vec<client_frame::Body>>>,
 }
 
 impl Default for Stub {
@@ -143,6 +145,7 @@ impl Default for Stub {
                 connected: true,
                 error: String::new(),
             },
+            seen: Default::default(),
         }
     }
 }
@@ -176,8 +179,17 @@ impl KwaaiNet for Stub {
                     Some(client_frame::Body::Network(_)) => {
                         vec![server_frame::Body::Network(network_update())]
                     }
-                    Some(client_frame::Body::Connect(_)) => {
+                    Some(body @ client_frame::Body::Connect(_)) => {
+                        stub.seen.lock().unwrap().push(body);
                         vec![server_frame::Body::Connect(stub.connect.clone())]
+                    }
+                    Some(body @ client_frame::Body::PeerHello(_)) => {
+                        stub.seen.lock().unwrap().push(body);
+                        vec![server_frame::Body::PeerHello(
+                            kwaai_rpc::v1::PeerHelloReply {
+                                response: b"hi back".to_vec(),
+                            },
+                        )]
                     }
                     Some(client_frame::Body::StorageDiscovery(req)) if req.skip_probes => {
                         vec![server_frame::Body::Storage(StorageUpdate {
@@ -547,6 +559,7 @@ async fn a_failed_dial_by_peer_matches_the_golden_but_for_the_address() {
             connected: false,
             error: "dial failed: no addresses".into(),
         },
+        ..Stub::default()
     };
     let d = Daemon::start(stub, Listen::Tcp, Some(TOKEN)).await;
     let port = d.port.unwrap().to_string();
@@ -576,6 +589,67 @@ async fn a_failed_dial_by_peer_matches_the_golden_but_for_the_address() {
         stderr(&o).trim_end(),
         exp_err.join("\n").trim_start_matches("[stderr] ")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_connect_by_addr_matches_the_golden() {
+    let stub = Stub::default();
+    let seen = stub.seen.clone();
+    let d = Daemon::start(stub, Listen::Tcp, Some(TOKEN)).await;
+    let port = d.port.unwrap().to_string();
+    let addr = format!("/ip4/192.0.2.2/tcp/8080/p2p/{}", peer(2));
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &["p2p", "peers", "connect", "--addr", &addr],
+    )
+    .await;
+    assert_stdout(&o, &golden("p2p_connect_ok"));
+    // The daemon was asked to dial that address, with the peer id alongside.
+    let seen = seen.lock().unwrap();
+    match seen.as_slice() {
+        [client_frame::Body::Connect(req)] => {
+            assert_eq!(req.addr, addr);
+            assert_eq!(req.peer_id, peer(2).to_base58());
+        }
+        other => panic!("expected one Connect, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_connect_with_a_message_matches_the_golden() {
+    let stub = Stub::default();
+    let seen = stub.seen.clone();
+    let d = Daemon::start(stub, Listen::Tcp, Some(TOKEN)).await;
+    let port = d.port.unwrap().to_string();
+    let addr = format!("/ip4/192.0.2.2/tcp/8080/p2p/{}", peer(2));
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &[
+            "p2p",
+            "peers",
+            "connect",
+            "--addr",
+            &addr,
+            "--message",
+            "hello there",
+        ],
+    )
+    .await;
+    // The golden's first block: a dial, then a text reply.
+    let hello = golden("p2p_connect_hello");
+    let sep = format!("{}\n", "─".repeat(69));
+    let first_end = hello.find(&sep).expect("separator") + sep.len();
+    assert_stdout(&o, &hello[..first_end]);
+    let seen = seen.lock().unwrap();
+    match seen.as_slice() {
+        [client_frame::Body::Connect(_), client_frame::Body::PeerHello(req)] => {
+            assert_eq!(req.peer_id, peer(2).to_base58());
+            assert_eq!(req.message, b"hello there");
+        }
+        other => panic!("expected Connect then PeerHello, got {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
