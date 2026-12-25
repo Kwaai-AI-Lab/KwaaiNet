@@ -6,11 +6,8 @@
 //! dependency, and a test that only exercised the happy path would not see a
 //! fallback branch quietly dialling the socket.
 //!
-//! One documented exception: `peers connect --addr` and `--message` have no
-//! gRPC operation (`Connect` takes only a peer id; nothing calls a peer's
-//! unary handler), so they stay on the control socket through the two
-//! functions of `p2p_cmd::control_socket`. That surface is pinned here so it
-//! cannot grow without this file changing.
+//! `peers connect` included: `--addr` is `ConnectRequest.addr` and
+//! `--message` is the `PeerHello` op.
 
 use std::path::PathBuf;
 
@@ -101,57 +98,23 @@ fn p2p_info_and_peers_list_use_grpc_only() {
 }
 
 #[test]
-fn peers_connect_uses_grpc_but_for_its_two_documented_steps() {
+fn peers_connect_uses_grpc_only() {
     let p2p = src("p2p_cmd.rs");
     let body = fn_body(&p2p, "peers_connect");
     assert_clean("p2p_cmd::peers_connect", body);
-    assert!(
-        body.contains("connect_peer(&dest.to_base58())"),
-        "--peer dials over gRPC"
-    );
-
-    // The only control-socket calls left are the two that gRPC cannot make.
-    let calls: Vec<&str> = body
-        .match_indices("control_socket::")
-        .map(|(i, _)| {
-            let rest = &body[i + "control_socket::".len()..];
-            &rest[..rest.find('(').unwrap()]
-        })
-        .collect();
-    assert_eq!(calls, ["dial_addr", "send_hello"], "{body}");
-
-    // And that module offers nothing else.
-    let module = &p2p[p2p
-        .find("mod control_socket {")
-        .expect("control_socket module")..];
-    let module = fn_body_like_block(module);
-    let public: Vec<&str> = module
-        .match_indices("pub(super) async fn ")
-        .map(|(i, m)| {
-            let rest = &module[i + m.len()..];
-            &rest[..rest.find('(').unwrap()]
-        })
-        .collect();
-    assert_eq!(public, ["dial_addr", "send_hello"]);
-}
-
-/// The `{ … }` block that starts at the first brace of `text`.
-fn fn_body_like_block(text: &str) -> &str {
-    let open = text.find('{').unwrap();
-    let mut depth = 0usize;
-    for (i, c) in text[open..].char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &text[..open + i + 1];
-                }
-            }
-            _ => {}
-        }
+    assert_clean("p2p_cmd::dialled_addr", fn_body(&p2p, "dialled_addr"));
+    assert_clean("p2p_cmd::render_connect", fn_body(&p2p, "render_connect"));
+    // Each step goes over gRPC: --peer, --addr and --message.
+    for call in [
+        "connect_peer(&dest.to_base58(), None)",
+        "connect_peer(&dest.to_base58(), Some(&multiaddr))",
+        "peer_hello(",
+    ] {
+        assert!(body.contains(call), "peers_connect no longer calls {call}");
     }
-    panic!("unbalanced block");
+    // And no side door back to the socket.
+    assert!(!body.contains("control_socket"), "{body}");
+    assert!(!p2p.contains("mod control_socket"));
 }
 
 #[test]

@@ -151,6 +151,15 @@ message ClientFrame {
         // DhtRecordsReply, then Done. Reads the local store only — see
         // DhtRecordsRequest for why there is no network-wide listing.
         DhtRecordsRequest dht_records = 26;
+
+        // Send a hello DM to a peer: one unary call on the peer's
+        // /kwaai/p2p/hello/1.0.0 handler, dialling it if needed. One
+        // ServerFrame.peer_hello reply, then Done; a failed call ends in
+        // Error (UNAVAILABLE). Tag 30 pairs with ServerFrame.peer_hello
+        // (27-28 are reserved by parked branches, and ServerFrame 29 is
+        // taken). A daemon predating this op answers INVALID_ARGUMENT
+        // ("ClientFrame missing body").
+        PeerHelloRequest peer_hello = 30;
     }
 }
 
@@ -238,6 +247,9 @@ message ServerFrame {
         // without a conversation_id. Tags 27-28 are reserved by
         // parked branches.
         ConversationCache conversation_cache = 29;
+
+        // Reply to a PeerHelloRequest.
+        PeerHelloReply peer_hello = 30;
     }
 }
 
@@ -995,6 +1007,13 @@ message StorageUpdate {
 message ConnectRequest {
     // libp2p peer id, base58. An address is resolved via the DHT.
     string peer_id = 1;
+
+    // A full multiaddr ending in /p2p/<peer>, dialled as given instead of
+    // resolving `peer_id` — `kwaainet p2p peers connect --addr`, for
+    // reaching a peer by a chosen path such as a particular relay. Empty
+    // means resolve. A daemon predating this field ignores it and resolves
+    // `peer_id`, so a client should set both.
+    string addr = 2;
 }
 
 message ConnectReply {
@@ -1004,6 +1023,20 @@ message ConnectReply {
 
     // Failure detail, empty on success.
     string error = 2;
+}
+
+// `kwaainet p2p peers connect --message` — a hello DM the peer logs.
+message PeerHelloRequest {
+    // libp2p peer id, base58.
+    string peer_id = 1;
+
+    // The message, sent as the call's payload unchanged.
+    bytes message = 2;
+}
+
+message PeerHelloReply {
+    // The peer handler's reply bytes, unchanged (may be empty).
+    bytes response = 1;
 }
 
 // =====================================================================

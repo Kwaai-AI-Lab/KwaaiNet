@@ -322,14 +322,18 @@ impl RpcClient {
             .ok_or_else(|| RpcError::Transport("no NetworkUpdate before Done".into()))
     }
 
-    /// `Connect`: dial `peer_id` (resolved through the DHT by the daemon).
+    /// `Connect`: dial `peer_id` — at `addr` as given when one is passed
+    /// (a full multiaddr ending in `/p2p/<peer_id>`), else resolved through
+    /// the DHT by the daemon.
     pub async fn connect_peer(
         &mut self,
         peer_id: &str,
+        addr: Option<&str>,
     ) -> Result<kwaai_rpc::v1::ConnectReply, RpcError> {
         let replies = self
             .call(client_frame::Body::Connect(kwaai_rpc::v1::ConnectRequest {
                 peer_id: peer_id.to_string(),
+                addr: addr.unwrap_or_default().to_string(),
             }))
             .await?;
         replies
@@ -339,6 +343,25 @@ impl RpcClient {
                 _ => None,
             })
             .ok_or_else(|| RpcError::Transport("no ConnectReply before Done".into()))
+    }
+
+    /// `PeerHello`: one call on `peer_id`'s hello handler; the peer's reply.
+    pub async fn peer_hello(&mut self, peer_id: &str, message: &[u8]) -> Result<Vec<u8>, RpcError> {
+        let replies = self
+            .call(client_frame::Body::PeerHello(
+                kwaai_rpc::v1::PeerHelloRequest {
+                    peer_id: peer_id.to_string(),
+                    message: message.to_vec(),
+                },
+            ))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::PeerHello(h) => Some(h.response),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no PeerHelloReply before Done".into()))
     }
 
     /// `StorageDiscovery`, one round: the last `StorageUpdate` of the round
