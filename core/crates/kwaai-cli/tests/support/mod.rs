@@ -1,0 +1,265 @@
+//! Runs the real `kwaainet` binary in a throwaway home, socket and gRPC port.
+//! Start nodes only from [`Home::sealed`]: a default config dials the production bootstraps.
+
+#![allow(dead_code)] // each test file uses its own subset
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+/// A command that takes longer than this is hung, not slow.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Dials nobody, announces nothing, ephemeral ports. `announce_self: false` keeps an
+/// empty `initial_peers` from falling back to the production bootstraps.
+pub const SEALED_CONFIG: &str = "\
+announce_self: false
+initial_peers: []
+trusted_relays: []
+enable_upnp: false
+enable_mdns: false
+port: 0
+grpc_port: 0
+vpk_enabled: false
+ollama_manage: false
+ollama_port: 1
+no_relay: true
+decentralized_dht: false
+health_monitoring:
+  enabled: false
+  api_endpoint: http://127.0.0.1:1/
+contribute:
+  storage: false
+  shards: false
+  auto_update: false
+";
+
+pub struct Home {
+    dir: tempfile::TempDir,
+}
+
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+    argv: String,
+}
+
+impl Output {
+    fn context(&self) -> String {
+        format!(
+            "`kwaainet {}` exited {:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            self.argv,
+            self.status.code(),
+            self.stdout,
+            self.stderr
+        )
+    }
+
+    pub fn ok(self) -> Self {
+        assert!(
+            self.status.success(),
+            "expected success: {}",
+            self.context()
+        );
+        self
+    }
+
+    pub fn fails(self) -> Self {
+        assert!(
+            !self.status.success(),
+            "expected failure: {}",
+            self.context()
+        );
+        self
+    }
+
+    pub fn code(self, code: i32) -> Self {
+        assert_eq!(self.status.code(), Some(code), "{}", self.context());
+        self
+    }
+
+    pub fn stdout_has(self, needle: &str) -> Self {
+        assert!(
+            self.stdout.contains(needle),
+            "stdout lacks {needle:?}: {}",
+            self.context()
+        );
+        self
+    }
+
+    pub fn stderr_has(self, needle: &str) -> Self {
+        assert!(
+            self.stderr.contains(needle),
+            "stderr lacks {needle:?}: {}",
+            self.context()
+        );
+        self
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}", self.context()))
+    }
+}
+
+impl Home {
+    /// Nothing on disk: the binary creates what it needs.
+    pub fn fresh() -> Self {
+        Self {
+            dir: tempfile::Builder::new()
+                .prefix("kn")
+                .tempdir()
+                .expect("tempdir"),
+        }
+    }
+
+    /// A config a node can be started from without touching any network.
+    pub fn sealed() -> Self {
+        let home = Self::fresh();
+        std::fs::write(home.path().join("config.yaml"), SEALED_CONFIG).expect("write config");
+        home
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn file(&self, rel: &str) -> PathBuf {
+        self.path().join(rel)
+    }
+
+    pub fn read(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.file(rel)).unwrap_or_default()
+    }
+
+    pub fn pid_file(&self) -> PathBuf {
+        self.file("run/kwaainet.pid")
+    }
+
+    pub fn recorded_pid(&self) -> Option<u32> {
+        self.read("run/kwaainet.pid").trim().parse().ok()
+    }
+
+    /// Panics unless the config on disk still keeps a node off every network.
+    pub fn assert_sealed(&self) {
+        let cfg: serde_yaml::Value =
+            serde_yaml::from_str(&self.read("config.yaml")).expect("config.yaml parses");
+        let get = |k: &str| cfg.get(k).cloned().unwrap_or(serde_yaml::Value::Null);
+        assert_eq!(
+            get("announce_self"),
+            serde_yaml::Value::Bool(false),
+            "unsealed: announce_self"
+        );
+        assert_eq!(
+            get("initial_peers").as_sequence().map(|s| s.len()),
+            Some(0),
+            "unsealed: initial_peers"
+        );
+        assert_eq!(
+            get("enable_mdns"),
+            serde_yaml::Value::Bool(false),
+            "unsealed: enable_mdns"
+        );
+        assert_eq!(
+            get("enable_upnp"),
+            serde_yaml::Value::Bool(false),
+            "unsealed: enable_upnp"
+        );
+        // `start` reads the map unless given `--model`; keep both lookups dead.
+        assert_eq!(
+            get("ollama_port"),
+            serde_yaml::Value::from(1),
+            "unsealed: ollama_port"
+        );
+        let map = cfg["health_monitoring"]["api_endpoint"].as_str();
+        assert_eq!(map, Some("http://127.0.0.1:1/"), "unsealed: map endpoint");
+    }
+
+    pub fn cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kwaainet"));
+        // Nothing from the developer's environment beyond what a process needs to run.
+        cmd.env_clear();
+        for key in [
+            "PATH",
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "WINDIR",
+            "LLVM_PROFILE_FILE",
+        ] {
+            if let Some(v) = std::env::var_os(key) {
+                cmd.env(key, v);
+            }
+        }
+        let tmp = self.path().join("tmp");
+        let _ = std::fs::create_dir_all(&tmp);
+        cmd.args(args)
+            .env("TMPDIR", &tmp)
+            .env("TEMP", &tmp)
+            .env("TMP", &tmp)
+            .env("KWAAINET_HOME", self.path())
+            .env("HOME", self.path())
+            .env("USERPROFILE", self.path())
+            .env("KWAAINET_NO_AUTO_UPDATE", "1")
+            .env("KWAAINET_GRPC_PORT", "0")
+            .stdin(Stdio::null());
+        #[cfg(unix)]
+        cmd.env("KWAAINET_SOCKET", self.path().join("ctl.sock"));
+        #[cfg(not(unix))]
+        cmd.env("KWAAINET_SOCKET", "/ip4/127.0.0.1/tcp/0");
+        cmd
+    }
+
+    /// Run to completion, killing it after [`COMMAND_TIMEOUT`].
+    pub fn run(&self, args: &[&str]) -> Output {
+        let mut child = self
+            .cmd(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kwaainet");
+        let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut s = String::new();
+                if let Some(mut r) = r {
+                    let _ = r.read_to_string(&mut s);
+                }
+                s
+            })
+        };
+        let out = drain(child.stdout.take().map(|s| Box::new(s) as _));
+        let err = drain(child.stderr.take().map(|s| Box::new(s) as _));
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait") {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!(
+                    "`kwaainet {}` hung past {COMMAND_TIMEOUT:?}",
+                    args.join(" ")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        Output {
+            status,
+            stdout: out.join().unwrap(),
+            stderr: err.join().unwrap(),
+            argv: args.join(" "),
+        }
+    }
+}
+
+/// Poll `cond` until it holds or `timeout` passes.
+pub fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    cond()
+}
