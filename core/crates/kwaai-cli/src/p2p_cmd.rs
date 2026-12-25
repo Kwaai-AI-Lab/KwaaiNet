@@ -1,8 +1,10 @@
 //! `kwaainet p2p` — live diagnostics for the local node
 //!
-//! All commands talk only to the local node over its control socket. `info` and
-//! `peers list` return the node's in-memory view; `peers find` issues an active
-//! Kademlia lookup through it.
+//! `info`, `peers list` and `peers connect` ask the daemon over its gRPC API
+//! ([`crate::rpc_client`]): `Network` for the node's in-memory view, `Connect`
+//! for a dial (by peer id, or at a given address), `PeerHello` for the hello
+//! DM. `peers find`, `peers send` and `probe` still use the control socket
+//! until they move too (#316, T3-T6).
 
 use anyhow::{Context, Result};
 use kwaai_p2p_daemon::P2PClient;
@@ -10,10 +12,10 @@ use libp2p::{Multiaddr, PeerId};
 
 use crate::cli::{P2pAction, P2pArgs, PeersAction, PeersArgs, ProbeArgs};
 use crate::display::*;
-use crate::peers_view::{
-    bootstrap_peer_ids, classify_addr, group_index, trusted_relay_peer_ids, ConnKind,
-};
+use crate::peers_view::{classify_addr, group_index, ConnKind};
+use crate::rpc_client::{fail, RpcClient, RpcError};
 use crate::shard_cmd::daemon_socket;
+use kwaai_rpc::v1::NetworkUpdate;
 
 pub async fn run(args: P2pArgs) -> Result<()> {
     match args.action {
@@ -76,15 +78,6 @@ async fn connect_node() -> Result<Option<P2PClient>> {
     }
 }
 
-/// Decode raw protobuf-bytes multiaddr into the displayable text form.
-/// Falls back to a hex preview so `peers list` never panics on a malformed
-/// addr from p2pd.
-fn fmt_addr(bytes: &[u8]) -> String {
-    Multiaddr::try_from(bytes.to_vec())
-        .map(|m| m.to_string())
-        .unwrap_or_else(|_| format!("0x{} (unparseable)", hex::encode(bytes)))
-}
-
 /// Backwards-compat shim retained so `info` keeps working unchanged.
 fn is_relayed(m: &Multiaddr) -> bool {
     classify_addr(m) == ConnKind::Relay
@@ -103,173 +96,182 @@ fn fmt_kind(k: ConnKind) -> &'static str {
 // info
 // ---------------------------------------------------------------------------
 
-async fn info() -> Result<()> {
-    let Some(mut client) = connect_node().await? else {
-        return Ok(());
-    };
+/// Everything `p2p info` prints.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InfoView {
+    /// Our peer id as printed: base58, or a hex fallback.
+    pub peer_id: String,
+    /// The swarm's listen addresses.
+    pub addrs: Vec<Multiaddr>,
+    /// The configured IPv6 mode, when config.yaml could be read.
+    pub ipv6_mode: Option<String>,
+}
 
-    let (peer_id_hex, addrs_bytes) = client
-        .identify_full()
-        .await
-        .context("IDENTIFY request to p2pd failed")?;
-
-    let peer_id = hex::decode(&peer_id_hex)
-        .ok()
-        .and_then(|b| PeerId::from_bytes(&b).ok())
-        .map(|p| p.to_base58())
-        .unwrap_or_else(|| format!("0x{} (unparseable)", peer_id_hex));
-
-    let addrs: Vec<Multiaddr> = addrs_bytes
-        .iter()
-        .filter_map(|a| Multiaddr::try_from(a.clone()).ok())
-        .collect();
-
-    print_box_header("🛰  KwaaiNet P2P — Local Node Identity");
-    println!("  Peer ID:  {}", peer_id);
-    println!();
+pub(crate) fn render_info(v: &InfoView) -> Report {
+    let mut r = Report::new();
+    let addrs = &v.addrs;
+    r.box_header("🛰  KwaaiNet P2P — Local Node Identity");
+    r.line(format!("  Peer ID:  {}", v.peer_id));
+    r.blank();
 
     if addrs.is_empty() {
-        println!("  Addresses: (none reported by p2pd)");
-        print_warning(
+        r.line("  Addresses: (none reported by p2pd)");
+        r.warning(
             "p2pd hasn't reported any listen/observed addresses yet. \
              The node may have just started — try again in a few seconds.",
         );
     } else {
-        println!("  Addresses ({}):", addrs.len());
-        for a in &addrs {
+        r.line(format!("  Addresses ({}):", addrs.len()));
+        for a in addrs {
             let kind = if is_relayed(a) { "relay" } else { "direct" };
-            println!("    [{:>6}] {}", kind, a);
+            r.line(format!("    [{:>6}] {}", kind, a));
         }
     }
 
     // The configured mode, not the running state: this reads the on-disk
     // config, and a v6 bind the OS refused shows up in `network` instead.
-    if let Ok(cfg) = crate::config::KwaaiNetConfig::load_or_create() {
-        println!("  IPv6 mode: {}", cfg.ipv6());
+    if let Some(mode) = &v.ipv6_mode {
+        r.line(format!("  IPv6 mode: {}", mode));
     }
 
-    println!();
+    r.blank();
     let direct_count = addrs.iter().filter(|a| !is_relayed(a)).count();
     let relay_count = addrs.len() - direct_count;
     if addrs.is_empty() {
-        print_info("Reachability: unknown (no addresses yet)");
+        r.info("Reachability: unknown (no addresses yet)");
     } else if direct_count > 0 && relay_count == 0 {
-        print_info("Reachability: direct addresses only — looks publicly reachable");
+        r.info("Reachability: direct addresses only — looks publicly reachable");
     } else if direct_count > 0 {
-        print_info(&format!(
+        r.info(&format!(
             "Reachability: mixed ({} direct, {} via relay) — partially reachable",
             direct_count, relay_count
         ));
     } else {
-        print_info(&format!(
+        r.info(&format!(
             "Reachability: relay-only ({} circuit addrs) — likely behind NAT",
             relay_count
         ));
     }
-    print_separator();
+    r.separator();
+    r
+}
+
+fn configured_ipv6_mode() -> Option<String> {
+    crate::config::KwaaiNetConfig::load_or_create()
+        .ok()
+        .map(|cfg| cfg.ipv6().to_string())
+}
+
+async fn info() -> Result<()> {
+    let mut client = RpcClient::connect().await.map_err(fail)?;
+    let update = client.network().await.map_err(fail)?;
+    render_info(&info_view_from_network(&update, configured_ipv6_mode())).emit();
     Ok(())
+}
+
+/// The view from the daemon's `NetworkUpdate`: our peer id and the swarm's
+/// listen addresses — the same `listeners()` set the control socket's
+/// IDENTIFY reported.
+pub(crate) fn info_view_from_network(
+    update: &NetworkUpdate,
+    ipv6_mode: Option<String>,
+) -> InfoView {
+    let (peer_id, listen) = match &update.self_status {
+        Some(s) => (s.peer_id.clone(), s.listen_addrs.as_slice()),
+        None => (String::new(), &[][..]),
+    };
+    InfoView {
+        peer_id,
+        addrs: listen.iter().filter_map(|a| a.parse().ok()).collect(),
+        ipv6_mode,
+    }
 }
 
 // ---------------------------------------------------------------------------
 // peers list / info / find
 // ---------------------------------------------------------------------------
 
-async fn peers_list() -> Result<()> {
-    let Some(mut client) = connect_node().await? else {
-        return Ok(());
-    };
+/// One live connection as `peers list` prints it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PeerRow {
+    pub id_str: String,
+    pub kind: ConnKind,
+    pub is_bootstrap: bool,
+    pub is_trusted_relay: bool,
+    /// The connection's address as printed.
+    pub preview: String,
+    /// Further addresses on the same entry, shown as `(+N more)`.
+    pub extra_count: usize,
+}
 
-    let peers = client
-        .list_peers()
-        .await
-        .context("LIST_PEERS request to p2pd failed")?;
+/// Rows from the daemon's `NetworkUpdate`: one per live connection, as the
+/// control socket's LIST_PEERS reported them. Bootstrap and trusted-relay
+/// marks are the daemon's, from the config it runs with.
+pub(crate) fn rows_from_network(update: &NetworkUpdate) -> Vec<PeerRow> {
+    update
+        .connected
+        .iter()
+        .map(|c| {
+            let kind = c
+                .addr
+                .parse::<Multiaddr>()
+                .map(|m| classify_addr(&m))
+                .unwrap_or(ConnKind::Direct);
+            PeerRow {
+                id_str: c.peer_id.clone(),
+                kind,
+                is_bootstrap: c.is_bootstrap,
+                is_trusted_relay: c.is_trusted_relay,
+                preview: if c.addr.is_empty() {
+                    "(no addrs)".to_string()
+                } else {
+                    c.addr.clone()
+                },
+                extra_count: 0,
+            }
+        })
+        .collect()
+}
 
-    print_box_header("🛰  KwaaiNet P2P — Active Connections");
+pub(crate) fn render_peers_list(mut rows: Vec<PeerRow>) -> Report {
+    let mut r = Report::new();
+    r.box_header("🛰  KwaaiNet P2P — Active Connections");
 
-    if peers.is_empty() {
-        println!("  (no active connections)");
-        print_separator();
-        return Ok(());
+    if rows.is_empty() {
+        r.line("  (no active connections)");
+        r.separator();
+        return r;
     }
-
-    let bootstraps = bootstrap_peer_ids();
-    let trusted_relays = trusted_relay_peer_ids();
 
     // Group ordering for the sort: bootstrap first (regardless of conn kind),
     // then trusted relay, then plain direct, then via-relay. Within each
     // group, sort by peer ID so output is stable across polls — useful when
     // watching the list change as peers come and go. Shared with the gRPC
     // Network op so both surfaces order the same network identically.
-    struct Row {
-        group: u8,
-        id_str: String,
-        kind: ConnKind,
-        is_bootstrap: bool,
-        is_trusted_relay: bool,
-        preview: String,
-        extra_count: usize,
-    }
-
-    let mut rows: Vec<Row> = peers
-        .iter()
-        .map(|p| {
-            let parsed_id = PeerId::from_bytes(&p.id).ok();
-            let id_str = parsed_id
-                .map(|p| p.to_base58())
-                .unwrap_or_else(|| format!("0x{}", hex::encode(&p.id)));
-            let is_bootstrap = parsed_id.is_some_and(|pid| bootstraps.contains(&pid));
-            let is_trusted_relay = parsed_id.is_some_and(|pid| trusted_relays.contains(&pid));
-
-            // Classify by the primary (first) addr. p2pd returns one PeerInfo
-            // per connection; multiple PeerInfos for the same peer ID indicate
-            // multiple simultaneous connections (e.g. relay path + direct path
-            // during a hole-punch upgrade).
-            let kind = p
-                .addrs
-                .first()
-                .and_then(|a| Multiaddr::try_from(a.clone()).ok())
-                .map(|m| classify_addr(&m))
-                .unwrap_or(ConnKind::Direct);
-
-            let preview = p
-                .addrs
-                .first()
-                .map(|a| fmt_addr(a))
-                .unwrap_or_else(|| "(no addrs)".to_string());
-            let extra_count = p.addrs.len().saturating_sub(1);
-
-            Row {
-                group: group_index(is_bootstrap, is_trusted_relay, kind),
-                id_str,
-                kind,
-                is_bootstrap,
-                is_trusted_relay,
-                preview,
-                extra_count,
-            }
-        })
-        .collect();
-
-    rows.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.id_str.cmp(&b.id_str)));
+    rows.sort_by(|a, b| {
+        group_index(a.is_bootstrap, a.is_trusted_relay, a.kind)
+            .cmp(&group_index(b.is_bootstrap, b.is_trusted_relay, b.kind))
+            .then_with(|| a.id_str.cmp(&b.id_str))
+    });
 
     let mut direct = 0usize;
     let mut relayed = 0usize;
     let mut bootstrap_hits = 0usize;
     let mut trusted_relay_hits = 0usize;
-    for r in &rows {
-        match r.kind {
+    for row in &rows {
+        match row.kind {
             ConnKind::Direct => direct += 1,
             ConnKind::Relay => relayed += 1,
         }
-        if r.is_bootstrap {
+        if row.is_bootstrap {
             bootstrap_hits += 1;
         }
-        if r.is_trusted_relay {
+        if row.is_trusted_relay {
             trusted_relay_hits += 1;
         }
 
-        let extra = if r.extra_count > 0 {
-            format!(" (+{} more)", r.extra_count)
+        let extra = if row.extra_count > 0 {
+            format!(" (+{} more)", row.extra_count)
         } else {
             String::new()
         };
@@ -277,32 +279,39 @@ async fn peers_list() -> Result<()> {
         // surface configuration that the user explicitly chose. Inline ANSI
         // avoids a colour-crate dep for two strings; if colour use spreads,
         // revisit.
-        let label = if r.is_bootstrap {
+        let label = if row.is_bootstrap {
             "  \x1b[36m(bootstrap)\x1b[0m"
-        } else if r.is_trusted_relay {
+        } else if row.is_trusted_relay {
             "  \x1b[38;5;220m(trusted relay)\x1b[0m"
         } else {
             ""
         };
-        println!("  {} {}{}", fmt_kind(r.kind), r.id_str, label);
-        println!("           {}{}", r.preview, extra);
+        r.line(format!("  {} {}{}", fmt_kind(row.kind), row.id_str, label));
+        r.line(format!("           {}{}", row.preview, extra));
     }
 
-    println!();
-    print_info(&format!(
+    r.blank();
+    r.info(&format!(
         "Total {} connection(s): {} direct, {} via relay; \
          {} to bootstrap peer(s), {} to trusted relay(s)",
-        peers.len(),
+        rows.len(),
         direct,
         relayed,
         bootstrap_hits,
         trusted_relay_hits
     ));
-    print_info(
+    r.info(
         "Each row is one live connection — a peer with both a direct and a \
          relay path (e.g. during a hole-punch upgrade) appears twice.",
     );
-    print_separator();
+    r.separator();
+    r
+}
+
+async fn peers_list() -> Result<()> {
+    let mut client = RpcClient::connect().await.map_err(fail)?;
+    let update = client.network().await.map_err(fail)?;
+    render_peers_list(rows_from_network(&update)).emit();
     Ok(())
 }
 
@@ -361,84 +370,179 @@ async fn peers_find(peer_id_str: String, timeout: i64) -> Result<()> {
 // peers connect — manual dial + optional hello DM
 // ---------------------------------------------------------------------------
 
+/// An input `peers connect` refuses before dialling: an error line, then the
+/// separator, and a clean exit.
+pub(crate) fn render_connect_rejected(msg: &str) -> Report {
+    let mut r = Report::new();
+    r.error(msg);
+    r.separator();
+    r
+}
+
+/// What a `peers connect` attempt did, as printed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConnectView {
+    pub dest_peer: String,
+    pub multiaddr: String,
+    /// The dial: `Err` carries the failure detail.
+    pub dial: std::result::Result<(), String>,
+    /// The hello DM, when `--message` was given and the dial succeeded.
+    pub hello: Option<std::result::Result<Vec<u8>, String>>,
+}
+
+pub(crate) fn render_connect(v: &ConnectView) -> Report {
+    let mut r = Report::new();
+    r.box_header("🛰  KwaaiNet P2P — Manual Dial");
+    r.line(format!("  Target peer: {}", v.dest_peer));
+    r.line(format!("  Multiaddr:   {}", v.multiaddr));
+    r.blank();
+
+    if let Err(e) = &v.dial {
+        r.error(&format!("connect_peer failed: {}", e));
+        r.separator();
+        return r;
+    }
+    r.success("Connected.");
+
+    match &v.hello {
+        Some(Ok(resp)) => {
+            r.success(&format!("Sent hello to {} — see their logs.", v.dest_peer));
+            response_lines(&mut r, resp);
+        }
+        Some(Err(e)) => r.error(&format!("hello send failed: {}", e)),
+        None => r.info("Pass --message <text> to send a hello DM that the peer logs."),
+    }
+    r.separator();
+    r
+}
+
+/// The address `peers connect --peer` reports for a dial the daemon resolved:
+/// the live connection to `target` if there is one, else the bare
+/// `/p2p/<target>` the daemon was asked to dial. Ends in `/p2p/<target>`
+/// either way, like the address the DHT lookup used to produce.
+pub(crate) fn dialled_addr(update: Option<&NetworkUpdate>, target: &PeerId) -> String {
+    let bare = format!("/p2p/{target}");
+    let Some(conn) =
+        update.and_then(|u| u.connected.iter().find(|c| c.peer_id == target.to_base58()))
+    else {
+        return bare;
+    };
+    match conn.addr.parse::<Multiaddr>() {
+        Ok(m) if matches!(m.iter().last(), Some(libp2p::multiaddr::Protocol::P2p(_))) => {
+            m.to_string()
+        }
+        Ok(m) => m
+            .with(libp2p::multiaddr::Protocol::P2p(*target))
+            .to_string(),
+        Err(_) => bare,
+    }
+}
+
 async fn peers_connect(
     addr: Option<String>,
     peer: Option<String>,
     message: Option<String>,
 ) -> Result<()> {
-    let Some(mut client) = connect_node().await? else {
-        return Ok(());
-    };
+    let mut client = RpcClient::connect().await.map_err(fail)?;
 
-    // Resolve the input form (--addr | --peer) to a (multiaddr_to_dial,
-    // dest_peer_id) pair. clap's `required_unless_present` enforces that
-    // exactly one of the two is set.
-    let (multiaddr, dest_peer) = match (addr, peer) {
+    // Resolve the input form (--addr | --peer). clap's
+    // `required_unless_present` enforces that exactly one of the two is set.
+    enum Target {
+        /// An explicit multiaddr, dialled as given.
+        Addr(String, PeerId),
+        /// A peer id the daemon resolves through the DHT.
+        Peer(PeerId),
+    }
+    let target = match (addr, peer) {
         (Some(a), None) => match resolve_addr(&a) {
-            Ok(pair) => pair,
+            Ok((multiaddr, dest)) => Target::Addr(multiaddr, dest),
             Err(e) => {
-                print_error(&format!("--addr rejected: {}", e));
-                print_separator();
+                render_connect_rejected(&format!("--addr rejected: {}", e)).emit();
                 return Ok(());
             }
         },
-        (None, Some(p)) => {
-            let target: PeerId = match p.parse() {
-                Ok(p) => p,
-                Err(e) => {
-                    print_error(&format!("--peer is not a valid base58 peer ID: {}", e));
-                    print_separator();
-                    return Ok(());
-                }
-            };
-            match resolve_peer(&mut client, target).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    print_error(&format!("--peer DHT lookup failed: {}", e));
-                    print_separator();
-                    return Ok(());
-                }
+        (None, Some(p)) => match p.parse() {
+            Ok(p) => Target::Peer(p),
+            Err(e) => {
+                render_connect_rejected(&format!("--peer is not a valid base58 peer ID: {}", e))
+                    .emit();
+                return Ok(());
             }
-        }
+        },
         // clap should make these unreachable, but be explicit.
         (Some(_), Some(_)) | (None, None) => {
-            print_error("specify exactly one of --addr or --peer");
-            print_separator();
+            render_connect_rejected("specify exactly one of --addr or --peer").emit();
             return Ok(());
         }
     };
 
-    print_box_header("🛰  KwaaiNet P2P — Manual Dial");
-    println!("  Target peer: {}", dest_peer);
-    println!("  Multiaddr:   {}", multiaddr);
-    println!();
-
-    if let Err(e) = client.connect_peer(&multiaddr).await {
-        print_error(&format!("connect_peer failed: {}", e));
-        print_separator();
-        return Ok(());
-    }
-    print_success("Connected.");
-
-    if let Some(msg) = message {
-        match client
-            .call_unary_handler(
-                &dest_peer.to_bytes(),
-                kwaai_p2p_daemon::hello::HELLO_PROTO,
-                msg.as_bytes(),
-            )
-            .await
-        {
-            Ok(resp) => {
-                print_success(&format!("Sent hello to {} — see their logs.", dest_peer));
-                print_response(&resp);
-            }
-            Err(e) => print_error(&format!("hello send failed: {}", e)),
+    // A daemon that stops answering, or rejects us, ends the command; any
+    // other failure is the step's own result line.
+    let step = |r: Result<(), RpcError>| -> Result<std::result::Result<(), String>> {
+        match r {
+            Ok(()) => Ok(Ok(())),
+            Err(e @ (RpcError::NotRunning | RpcError::Auth(_))) => Err(fail(e)),
+            Err(e) => Ok(Err(e.to_string())),
         }
-    } else {
-        print_info("Pass --message <text> to send a hello DM that the peer logs.");
-    }
-    print_separator();
+    };
+    let dialled = |reply: kwaai_rpc::v1::ConnectReply| {
+        if reply.connected {
+            Ok(())
+        } else {
+            Err(reply.error)
+        }
+    };
+
+    let (multiaddr, dest_peer, dial) = match target {
+        Target::Peer(dest) => {
+            // The daemon looks the peer up and dials it.
+            let dial = match client.connect_peer(&dest.to_base58(), None).await {
+                Ok(reply) => dialled(reply),
+                Err(e) => step(Err(e))?,
+            };
+            let update = match dial {
+                Ok(()) => client.network().await.ok(),
+                Err(_) => None,
+            };
+            (dialled_addr(update.as_ref(), &dest), dest, dial)
+        }
+        Target::Addr(multiaddr, dest) => {
+            // Dialled as given. The peer id rides along so a daemon predating
+            // `ConnectRequest.addr` still reaches the right peer.
+            let dial = match client
+                .connect_peer(&dest.to_base58(), Some(&multiaddr))
+                .await
+            {
+                Ok(reply) => dialled(reply),
+                Err(e) => step(Err(e))?,
+            };
+            (multiaddr, dest, dial)
+        }
+    };
+
+    let hello = match (&dial, message) {
+        (Ok(()), Some(msg)) => Some(
+            match client
+                .peer_hello(&dest_peer.to_base58(), msg.as_bytes())
+                .await
+            {
+                Ok(resp) => Ok(resp),
+                Err(e @ (RpcError::NotRunning | RpcError::Auth(_))) => return Err(fail(e)),
+                // The daemon's own failure text, as the control socket gave it.
+                Err(RpcError::Op { message, .. }) => Err(message),
+                Err(e) => Err(e.to_string()),
+            },
+        ),
+        _ => None,
+    };
+
+    render_connect(&ConnectView {
+        dest_peer: dest_peer.to_string(),
+        multiaddr,
+        dial,
+        hello,
+    })
+    .emit();
     Ok(())
 }
 
@@ -493,44 +597,6 @@ fn resolve_addr(addr: &str) -> Result<(String, PeerId)> {
     let dest_peer = PeerId::from_multihash(dest_hash.into())
         .map_err(|e| anyhow::anyhow!("invalid peer multihash in /p2p/: {:?}", e))?;
     Ok((maddr.to_string(), dest_peer))
-}
-
-/// Look up `target` in the DHT and pick a multiaddr to dial. Prefers a direct
-/// address; falls back to the first relay'd address. Always appends
-/// `/p2p/<target>` so the returned multiaddr names the destination
-/// (p2pd / Kademlia returns addresses without the trailing `/p2p/<self>` since
-/// the DHT entry is keyed on the peer ID anyway).
-async fn resolve_peer(
-    client: &mut kwaai_p2p_daemon::P2PClient,
-    target: PeerId,
-) -> Result<(String, PeerId)> {
-    let info = client
-        .dht_find_peer(target.to_bytes(), Some(10))
-        .await
-        .context("dht_find_peer")?;
-    if info.addrs.is_empty() {
-        anyhow::bail!("peer found in DHT but no addresses advertised");
-    }
-
-    let parsed: Vec<Multiaddr> = info
-        .addrs
-        .iter()
-        .filter_map(|a| Multiaddr::try_from(a.clone()).ok())
-        .collect();
-    if parsed.is_empty() {
-        anyhow::bail!("DHT returned addresses but none parsed as a multiaddr");
-    }
-
-    // Prefer direct over relay'd. If both kinds are present a direct dial is
-    // always faster and gives hole-punching nothing to work on.
-    let pick = parsed
-        .iter()
-        .find(|m| !is_relayed(m))
-        .or_else(|| parsed.first())
-        .expect("parsed is non-empty");
-
-    let with_dest = pick.clone().with(libp2p::multiaddr::Protocol::P2p(target));
-    Ok((with_dest.to_string(), target))
 }
 
 // ---------------------------------------------------------------------------
@@ -651,13 +717,19 @@ fn resolve_payload(
 /// (if the bytes are printable) or hex. Mirrors what curl-style tools do
 /// and avoids guessing the wire format the protocol owns.
 fn print_response(resp: &[u8]) {
+    let mut r = Report::new();
+    response_lines(&mut r, resp);
+    r.emit();
+}
+
+fn response_lines(r: &mut Report, resp: &[u8]) {
     if resp.is_empty() {
-        print_info("Response: (empty)");
+        r.info("Response: (empty)");
         return;
     }
     match std::str::from_utf8(resp) {
         Ok(s) if s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') => {
-            print_info(&format!("Response ({} bytes): {}", resp.len(), s));
+            r.info(&format!("Response ({} bytes): {}", resp.len(), s));
         }
         _ => {
             let preview: String = resp
@@ -667,7 +739,7 @@ fn print_response(resp: &[u8]) {
                 .collect::<Vec<_>>()
                 .join(" ");
             let suffix = if resp.len() > 64 { " …" } else { "" };
-            print_info(&format!(
+            r.info(&format!(
                 "Response ({} bytes): {}{}",
                 resp.len(),
                 preview,

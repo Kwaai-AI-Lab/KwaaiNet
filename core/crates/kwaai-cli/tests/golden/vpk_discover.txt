@@ -1,0 +1,37 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                        🔐 VPK Node Discovery                        │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Querying DHT for VPK-capable nodes…
+
+
+  Found 4 VPK-capable node(s) — verifying reachability…
+
+  [ 1] 🟢 relay  2 tenant(s)  120.2 GB free
+       Name:     alpha
+       PeerID:   12D3KooWDMCQbZZvLgHi…
+       Mode:     eve
+       Version:  0.3.1
+       Capacity: 250.0 GB  |  Tenants: 2
+
+  [ 2] 🟡 relay unreachable
+       Name:     bravo
+       PeerID:   12D3KooWLnZUpcaBwbz9…
+       Mode:     eve
+       Version:  0.3.1
+       Capacity: 250.0 GB  |  Tenants: 0
+
+  [ 3] 🟡 invalid peer_id
+       Name:     charlie
+       PeerID:   not-a-peer-id
+       Mode:     eve
+       Version:  0.3.1
+       Capacity: 250.0 GB  |  Tenants: 1
+
+  [ 4] ⚫ no peer_id
+       PeerID:   unknown
+       Mode:     eve
+       Capacity: 250.0 GB  |  Tenants: 0
+
+─────────────────────────────────────────────────────────────────────

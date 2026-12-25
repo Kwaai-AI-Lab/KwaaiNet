@@ -50,9 +50,10 @@ use kwaai_rpc::v1::{
     server_frame, BlockCoverageRequest, BlockCoverageUpdate, BlockPeer, Cancel, ChatMessage,
     ChatToken, ClientFrame, ConnectReply, ConnectRequest, ConnectedPeer, DhtRecordsReply,
     DhtRecordsRequest, Done, Error as RpcError, GenerateRequest, HopFailure, InferenceEvent,
-    InferenceHop, InferencePhase, NetworkRequest, NetworkUpdate, PeerConnKind, PingReply,
-    PingRequest, RoutingPeer, SelfStatus, ServerFrame, ShardRunRequest, StatusReply,
-    StorageDiscoveryRequest, StoragePeer, StorageReachability, StorageUpdate, UpdateReason,
+    InferenceHop, InferencePhase, NetworkRequest, NetworkUpdate, PeerConnKind, PeerHelloReply,
+    PeerHelloRequest, PingReply, PingRequest, RoutingPeer, SelfStatus, ServerFrame,
+    ShardRunRequest, StatusReply, StorageDiscoveryRequest, StoragePeer, StorageReachability,
+    StorageUpdate, UpdateReason,
 };
 #[cfg(feature = "rag")]
 use kwaai_rpc::v1::{
@@ -319,19 +320,19 @@ impl KwaaiNet for KwaaiNetService {
                         // peer_count is the routing-table size, matching the
                         // field's documented meaning. All three are 0 when the
                         // swarm is not up yet and there is no handle to ask.
-                        let (peer_count, bootstrap_total, bootstrap_reachable) =
-                            match net_slot.read().await.clone() {
-                                Some(handle) => match handle.network_snapshot().await {
-                                    Ok(snapshot) => {
-                                        let bootstraps = crate::peers_view::bootstrap_peer_ids();
-                                        let (total, reachable) =
-                                            bootstrap_health(&snapshot, &bootstraps);
-                                        (snapshot.routing.len() as u32, total, reachable)
-                                    }
-                                    Err(_) => (0, 0, 0),
-                                },
-                                None => (0, 0, 0),
-                            };
+                        let handle = net_slot.read().await.clone();
+                        let (peer_count, bootstrap_total, bootstrap_reachable) = match &handle {
+                            Some(handle) => match handle.network_snapshot().await {
+                                Ok(snapshot) => {
+                                    let bootstraps = crate::peers_view::bootstrap_peer_ids();
+                                    let (total, reachable) =
+                                        bootstrap_health(&snapshot, &bootstraps);
+                                    (snapshot.routing.len() as u32, total, reachable)
+                                }
+                                Err(_) => (0, 0, 0),
+                            },
+                            None => (0, 0, 0),
+                        };
 
                         let reply = StatusReply {
                             server_time: now_rfc3339(),
@@ -345,6 +346,10 @@ impl KwaaiNet for KwaaiNetService {
                             version: crate::updater::CURRENT_VERSION.to_string(),
                             bootstrap_total,
                             bootstrap_reachable,
+                            // Empty until the swarm is up, like peer_count.
+                            peer_id: handle.map(|h| h.peer_id().to_base58()).unwrap_or_default(),
+                            pid: std::process::id(),
+                            resources: sample_own_resources().await,
                         };
                         let _ = out_tx
                             .send(Ok(ServerFrame {
@@ -416,6 +421,10 @@ impl KwaaiNet for KwaaiNetService {
 
                     client_frame::Body::Connect(req) => {
                         spawn_session_connect(id, req, net_slot.clone(), out_tx.clone()).await;
+                    }
+
+                    client_frame::Body::PeerHello(req) => {
+                        spawn_session_peer_hello(id, req, net_slot.clone(), out_tx.clone()).await;
                     }
 
                     client_frame::Body::DhtRecords(req) => {
@@ -3093,6 +3102,28 @@ async fn spawn_session_network(
     });
 }
 
+/// CPU and memory of this process, for `StatusReply.resources`.
+///
+/// The same reading `kwaainet status` took from outside before it asked the
+/// daemon (sysinfo, one refresh), refreshing only this process rather than
+/// the whole table. Off the async runtime: a refresh reads /proc or calls
+/// into the kernel.
+async fn sample_own_resources() -> Option<kwaai_rpc::v1::ProcessResources> {
+    tokio::task::spawn_blocking(|| {
+        use sysinfo::{Pid, System};
+        let pid = Pid::from_u32(std::process::id());
+        let mut sys = System::new();
+        sys.refresh_process(pid);
+        sys.process(pid).map(|p| kwaai_rpc::v1::ProcessResources {
+            cpu_percent: p.cpu_usage(),
+            memory_mb: p.memory() as f64 / 1_048_576.0,
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// `ConnectRequest` — dial a peer we know of but are not connected to.
 ///
 /// One-shot: a reply then Done, with no subscription to manage. The dial
@@ -3118,7 +3149,14 @@ async fn spawn_session_connect(
 
         // A bare `/p2p/<id>` has no transport, which is precisely what makes
         // the handle resolve it through the DHT rather than dial an address.
-        let reply = match handle.connect_peer(&format!("/p2p/{}", req.peer_id)).await {
+        // An explicit `addr` is dialled as given, the way the control
+        // socket's CONNECT hands a full multiaddr to the same call.
+        let target = if req.addr.is_empty() {
+            format!("/p2p/{}", req.peer_id)
+        } else {
+            req.addr.clone()
+        };
+        let reply = match handle.connect_peer(&target).await {
             Ok(_) => ConnectReply {
                 connected: true,
                 error: String::new(),
@@ -3142,6 +3180,62 @@ async fn spawn_session_connect(
             }))
             .await;
         let _ = out_tx.send(Ok(done_frame(id))).await;
+    });
+}
+
+/// `PeerHelloRequest` — one unary call on a peer's hello handler.
+///
+/// One-shot like Connect, and in its own task for the same reason: the call
+/// may have to dial (and resolve) the peer first.
+async fn spawn_session_peer_hello(
+    id: u64,
+    req: PeerHelloRequest,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    tokio::spawn(async move {
+        let Some(handle) = net.read().await.clone() else {
+            let _ = out_tx
+                .send(Ok(error_frame(
+                    id,
+                    ErrorCode::Unimplemented,
+                    "peer_hello requires the native p2p stack",
+                )))
+                .await;
+            return;
+        };
+        let peer: libp2p::PeerId = match req.peer_id.parse() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = out_tx
+                    .send(Ok(error_frame(
+                        id,
+                        ErrorCode::InvalidArgument,
+                        &format!("peer_id {:?}: {e}", req.peer_id),
+                    )))
+                    .await;
+                return;
+            }
+        };
+        match handle
+            .call_unary_handler(peer, kwaai_p2p_daemon::hello::HELLO_PROTO, &req.message)
+            .await
+        {
+            Ok(response) => {
+                let _ = out_tx
+                    .send(Ok(ServerFrame {
+                        id,
+                        body: Some(server_frame::Body::PeerHello(PeerHelloReply { response })),
+                    }))
+                    .await;
+                let _ = out_tx.send(Ok(done_frame(id))).await;
+            }
+            Err(e) => {
+                let _ = out_tx
+                    .send(Ok(error_frame(id, ErrorCode::Unavailable, &e.to_string())))
+                    .await;
+            }
+        }
     });
 }
 
@@ -4325,6 +4419,86 @@ mod tests {
         .ping(PingRequest {})
         .await
         .expect("the right token is accepted over the socket");
+    }
+
+    /// The CLI's own client against the real server: `status` reads the new
+    /// StatusReply fields (peer_id, pid, resources) from here, so pin that
+    /// the daemon fills them — pid and resources from this process, peer_id
+    /// empty while no swarm is attached.
+    #[tokio::test]
+    async fn the_cli_client_reads_status_from_the_daemon() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("create tempdir for fake HOME");
+        let _env = EnvGuard::set(tmp.path());
+        let port = ephemeral_port();
+        let _handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+
+        let tcp = crate::rpc_client::Locator {
+            home: tmp.path().to_path_buf(),
+            port_override: Some(port),
+        };
+        let mut client = crate::rpc_client::RpcClient::connect_with(&tcp)
+            .await
+            .expect("connect over TCP with the daemon's token");
+        let reply = client.status().await.expect("status");
+        assert_eq!(reply.pid, std::process::id());
+        assert!(reply.resources.is_some(), "resources sampled: {reply:?}");
+        assert!(reply.resources.unwrap().memory_mb > 0.0);
+        assert_eq!(reply.peer_id, "", "no swarm attached yet");
+        // The hello op answers too, and like Connect needs the swarm.
+        let err = client
+            .peer_hello(&libp2p::PeerId::random().to_base58(), b"hi")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::rpc_client::RpcError::Op {
+                    code: ErrorCode::Unimplemented,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // The same daemon over its Unix socket, found with no port given.
+        #[cfg(unix)]
+        {
+            let path = unix_socket_path();
+            assert!(
+                wait_for(Duration::from_secs(2), || async {
+                    tokio::net::UnixStream::connect(&path).await.is_ok()
+                })
+                .await,
+                "Unix socket never came up"
+            );
+            let unix = crate::rpc_client::Locator {
+                home: tmp.path().to_path_buf(),
+                port_override: None,
+            };
+            assert!(matches!(
+                unix.resolve(),
+                Ok(crate::rpc_client::Endpoint::Unix(_))
+            ));
+            let mut client = crate::rpc_client::RpcClient::connect_with(&unix)
+                .await
+                .expect("connect over the Unix socket");
+            assert_eq!(
+                client.status().await.expect("status").pid,
+                std::process::id()
+            );
+        }
+
+        // A token from another start is an auth error, not "not running".
+        kwaai_rpc::auth::write_token_file(&grpc_token_file(), &"0".repeat(64)).unwrap();
+        let err = match crate::rpc_client::RpcClient::connect_with(&tcp).await {
+            Ok(mut c) => c.status().await.unwrap_err(),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, crate::rpc_client::RpcError::Auth(_)),
+            "{err:?}"
+        );
     }
 
     /// Ask the OS for a free loopback port.

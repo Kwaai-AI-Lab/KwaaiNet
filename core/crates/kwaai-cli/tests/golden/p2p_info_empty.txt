@@ -1,0 +1,12 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                🛰  KwaaiNet P2P — Local Node Identity                │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Peer ID:  12D3KooWPjceQrSwdWXPyLLeABRXmuqt69Rg3sBYbU1Nft9HyQ6X
+
+  Addresses: (none reported by p2pd)
+  ⚠️  p2pd hasn't reported any listen/observed addresses yet. The node may have just started — try again in a few seconds.
+
+  💡 Reachability: unknown (no addresses yet)
+─────────────────────────────────────────────────────────────────────
