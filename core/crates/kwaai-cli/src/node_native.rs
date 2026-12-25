@@ -680,7 +680,7 @@ pub async fn run_native_node(
                 crate::node::refresh_vpk_info(&mut server_info, &config, public_name).await;
 
                 // Auto-update — installs a new binary when available (pre-v1.0).
-                let auto_update = KwaaiNetConfig::load_or_create()
+                let auto_update = crate::config_live::current_or_load()
                     .map(|c| c.contribute_policy().auto_update)
                     .unwrap_or(false);
                 // On its own thread: a slow download or a blocking install
@@ -897,12 +897,27 @@ fn configured_announce_addr(config: &KwaaiNetConfig) -> Option<String> {
 
 /// Re-read the on-disk config for a block-range change written by
 /// `shard serve` (via `signal_reannounce`) or `kwaainet config set`.
+///
+/// This is the SIGHUP re-announce, not a config reload: it takes the block
+/// range and nothing else, and patches the node's snapshot with it so the
+/// rest of the node agrees with what is announced. A file that does not read
+/// or parse changes nothing — it is never created, migrated or rewritten here.
 fn reload_block_range(config: &mut KwaaiNetConfig) {
-    let Ok(fresh) = KwaaiNetConfig::load_or_create() else {
-        return;
+    let fresh = match KwaaiNetConfig::read_from(&crate::config::config_file()) {
+        Ok((fresh, _)) => fresh,
+        Err(e) => {
+            warn!("Re-announce: config.yaml unreadable ({e:#}); keeping the block range");
+            return;
+        }
     };
     if fresh.start_block == config.start_block && fresh.blocks == config.blocks {
         return;
+    }
+    if let Some(store) = crate::config_live::installed() {
+        store.patch_in_memory(|c| {
+            c.start_block = fresh.start_block;
+            c.blocks = fresh.blocks;
+        });
     }
     info!(
         "Block range updated: [{}–{}) → [{}–{})",

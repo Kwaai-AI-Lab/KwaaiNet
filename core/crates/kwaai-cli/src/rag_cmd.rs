@@ -382,6 +382,7 @@ pub(crate) struct InitOutcome {
 /// used to print them inline, so the CLI's output ordering is unchanged.
 #[cfg(feature = "storage")]
 pub(crate) async fn init_kb(
+    config: &crate::config_live::ConfigSource<'_>,
     name: &str,
     embed_model: String,
     rag_dir: Option<std::path::PathBuf>,
@@ -424,7 +425,7 @@ pub(crate) async fn init_kb(
 
     // If already initialised, verify the tenant exists in the DB (idempotent).
     // If the DB was wiped or rebuilt from an old format, fall through to recreate.
-    let existing_cfg = KwaaiNetConfig::load_or_create()?;
+    let existing_cfg = config.current()?;
     if let Some(existing_rag) = existing_cfg.get_rag_kb(name) {
         if existing_rag.storage_url.as_deref() == Some("local") {
             if let Some(ref tid) = existing_rag.tenant_id {
@@ -436,14 +437,14 @@ pub(crate) async fn init_kb(
                     false
                 };
                 if tenant_in_db {
-                    let mut cfg = existing_cfg;
-                    if let Some(r) = cfg.rag_kbs.get_mut(name).or(cfg.rag.as_mut()) {
-                        r.embed_model = embed_model;
-                        if rag_data_dir_str.is_some() {
-                            r.rag_data_dir = rag_data_dir_str;
+                    config.update(|cfg| {
+                        if let Some(r) = cfg.rag_kbs.get_mut(name).or(cfg.rag.as_mut()) {
+                            r.embed_model = embed_model.clone();
+                            if rag_data_dir_str.is_some() {
+                                r.rag_data_dir = rag_data_dir_str.clone();
+                            }
                         }
-                    }
-                    cfg.save()?;
+                    })?;
                     return Ok(InitOutcome {
                         tenant_id,
                         data_dir,
@@ -475,22 +476,18 @@ pub(crate) async fn init_kb(
 
     MetaStore::open(&data_dir, tenant_id)?;
 
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.set_rag_kb(
-        name,
-        RagConfig {
-            tenant_id: Some(tenant_id.to_string()),
-            eve_peer_id: None,
-            embed_model,
-            embed_dim,
-            embed_url: None,
-            inference_url: "http://localhost:8080".to_string(),
-            top_k: 5,
-            storage_url: Some("local".to_string()),
-            rag_data_dir: rag_data_dir_str,
-        },
-    );
-    cfg.save()?;
+    let kb = RagConfig {
+        tenant_id: Some(tenant_id.to_string()),
+        eve_peer_id: None,
+        embed_model,
+        embed_dim,
+        embed_url: None,
+        inference_url: "http://localhost:8080".to_string(),
+        top_k: 5,
+        storage_url: Some("local".to_string()),
+        rag_data_dir: rag_data_dir_str,
+    };
+    config.update(|cfg| cfg.set_rag_kb(name, kb.clone()))?;
 
     Ok(InitOutcome {
         tenant_id,
@@ -530,13 +527,19 @@ async fn cmd_init(
         // version is that "Embedding model OK" now lands just after
         // init_kb returns rather than immediately after the probe, which
         // puts it next to the other result lines it belongs with.
-        let outcome = init_kb(&name, embed_model, rag_dir, |msg| {
-            if msg.starts_with("Probing") {
-                print_info(msg);
-            } else {
-                print_warning(msg);
-            }
-        })
+        let outcome = init_kb(
+            &crate::config_live::ConfigSource::Disk,
+            &name,
+            embed_model,
+            rag_dir,
+            |msg| {
+                if msg.starts_with("Probing") {
+                    print_info(msg);
+                } else {
+                    print_warning(msg);
+                }
+            },
+        )
         .await?;
 
         print_success(&format!(
@@ -2733,8 +2736,14 @@ fn open_bm25(rag_cfg: &RagConfig, meta: &MetaStore, label: &str) -> Option<Arc<B
     }
 }
 
+/// `kb`'s config and tenant, read from the config file. For CLI commands; the
+/// running node uses [`rag_config_from`] with its snapshot.
 pub(crate) fn load_rag_config_for(kb: &str) -> Result<(RagConfig, Uuid)> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
+    rag_config_from(&KwaaiNetConfig::load_or_create()?, kb)
+}
+
+/// `kb`'s config and tenant as `cfg` records them.
+pub(crate) fn rag_config_from(cfg: &KwaaiNetConfig, kb: &str) -> Result<(RagConfig, Uuid)> {
     let rag = cfg
         .get_rag_kb(kb)
         .cloned()
