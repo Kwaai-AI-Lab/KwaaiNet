@@ -65,6 +65,10 @@ struct AppState {
     /// Prompt tokens per prefill step (#301).
     prefill_chunk: usize,
     our_peer_id: PeerId,
+    /// Peers a request failed to dial, kept across requests so a dead peer
+    /// costs one dial rather than one per request; a peer that answers a
+    /// later dial leaves it. Locked only while `client` is held.
+    unreached: Mutex<std::collections::HashSet<PeerId>>,
     route: crate::routing::RouteMode,
     /// `shard.local_route`, read when the API starts.
     local_route: LocalRoute,
@@ -244,18 +248,21 @@ async fn run_inference(
     let mut client_guard = state.client.lock().await;
     let mut failed_peers: std::collections::HashSet<libp2p::PeerId> =
         std::collections::HashSet::new();
-    let mut unreached =
-        crate::shard_cmd::unreached_peers(&mut client_guard, &state.chain, &state.our_peer_id)
-            .await;
+    let mut unreached = state.unreached.lock().await;
 
     // Pin peer path for this request so KV-caches stay coherent.
-    let mut pinned_path = match crate::shard_cmd::build_pinned_path_ranked(
+    let mut pinned_path = match crate::shard_cmd::pin_and_dial(
+        &mut client_guard,
         &state.chain,
         state.total_blocks,
         &failed_peers,
-        &unreached,
-        Some((&state.our_peer_id, state.local_route)),
-    ) {
+        &mut unreached,
+        &state.our_peer_id,
+        state.local_route,
+        None,
+    )
+    .await
+    {
         Ok(p) => p,
         Err(e) => {
             let _ = tx.send(Piece::Error(format!("chain error: {e}"))).await;
@@ -312,19 +319,18 @@ async fn run_inference(
             Ok(r) => r,
             Err(e) => {
                 // Try rebuilding path excluding failed peer
-                unreached = crate::shard_cmd::unreached_peers(
+                match crate::shard_cmd::pin_and_dial(
                     &mut client_guard,
-                    &state.chain,
-                    &state.our_peer_id,
-                )
-                .await;
-                match crate::shard_cmd::build_pinned_path_ranked(
                     &state.chain,
                     state.total_blocks,
                     &failed_peers,
-                    &unreached,
-                    Some((&state.our_peer_id, state.local_route)),
-                ) {
+                    &mut unreached,
+                    &state.our_peer_id,
+                    state.local_route,
+                    None,
+                )
+                .await
+                {
                     Ok(new_path) => {
                         pinned_path = new_path;
                         // Re-prefill everything so far in a fresh session.
@@ -948,13 +954,6 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     }
     println!();
 
-    // Pre-connect to all block-server peers
-    for entry in &chain {
-        let _ = client
-            .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
-            .await;
-    }
-
     // Detect llama.cpp fast path (full model on this node + GGUF available)
     #[cfg(feature = "llama-cpp")]
     let llama_model: Option<Arc<LlamaModelHolder>> = {
@@ -1000,6 +999,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         bos_id,
         prefill_chunk: crate::shard_cmd::prefill_chunk_tokens_for_model(&model_dir),
         our_peer_id,
+        unreached: Mutex::new(std::collections::HashSet::new()),
         route: crate::routing::RouteMode::resolve(None, &cfg),
         local_route: cfg.shard.local_route(),
         #[cfg(feature = "llama-cpp")]
