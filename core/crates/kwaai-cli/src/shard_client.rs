@@ -439,19 +439,68 @@ fn run_request(args: &ShardRunArgs) -> Result<ShardRunRequest> {
     })
 }
 
+/// How a `shard run` ended, when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunEnd {
+    /// The op finished (`Done`), or found nothing to run on.
+    Finished,
+    /// The interrupt fired: the op was cancelled and the caller should exit
+    /// [`EXIT_INTERRUPTED`].
+    Interrupted,
+}
+
+/// A future that resolves on SIGINT (Ctrl-C), with the handler installed
+/// *now* rather than on first poll, so an interrupt during connect is not
+/// lost to the default disposition.
+fn interrupt() -> Result<impl std::future::Future<Output = ()>> {
+    #[cfg(unix)]
+    {
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .context("installing the Ctrl-C handler")?;
+        Ok(async move {
+            sigint.recv().await;
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+    }
+}
+
 /// `kwaainet shard run` without `--local` or `--inference-url`.
 pub async fn run(args: ShardRunArgs) -> Result<()> {
-    let req = run_request(&args)?;
-    let mut client = connect_or_explain().await?;
+    let interrupted = interrupt()?;
+    let client = connect_or_explain().await?;
+    match run_with(&args, client, interrupted).await? {
+        RunEnd::Finished => Ok(()),
+        RunEnd::Interrupted => {
+            std::io::stdout().flush().ok();
+            std::process::exit(EXIT_INTERRUPTED);
+        }
+    }
+}
+
+/// One `shard run` on `client`, rendering to stdout, until the op ends or
+/// `interrupted` resolves — then a Cancel frame goes to the daemon and
+/// [`RunEnd::Interrupted`] comes back. No process exit here, so a test can
+/// drive it against a stand-in daemon (`RpcClient::connect_with`) and fire
+/// the interrupt itself.
+pub(crate) async fn run_with(
+    args: &ShardRunArgs,
+    mut client: RpcClient,
+    interrupted: impl std::future::Future<Output = ()>,
+) -> Result<RunEnd> {
+    let req = run_request(args)?;
     let mut op = match client.open(client_frame::Body::ShardRun(req)).await {
         Ok(op) => op,
         Err(RpcError::NotRunning) => return Err(explain_not_running()),
         Err(e) => return Err(fail(e)),
     };
-    let mut view = RunView::new(&args);
+    let mut view = RunView::new(args);
 
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
+    tokio::pin!(interrupted);
     loop {
         tokio::select! {
             reply = op.next() => match reply {
@@ -462,15 +511,14 @@ pub async fn run(args: ShardRunArgs) -> Result<()> {
                         return Err(e);
                     }
                 }
-                Ok(None) => return view.finish(),
-                Err(e) => return view.failed(e),
+                Ok(None) => return view.finish().map(|()| RunEnd::Finished),
+                Err(e) => return view.failed(e).map(|()| RunEnd::Finished),
             },
-            _ = &mut ctrl_c => {
+            _ = &mut interrupted => {
                 view.abandon();
                 op.cancel(CANCEL_GRACE).await;
                 println!();
-                std::io::stdout().flush().ok();
-                std::process::exit(EXIT_INTERRUPTED);
+                return Ok(RunEnd::Interrupted);
             }
         }
     }
