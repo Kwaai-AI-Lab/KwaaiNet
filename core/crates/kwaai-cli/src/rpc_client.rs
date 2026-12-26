@@ -243,52 +243,64 @@ impl RpcClient {
         body: client_frame::Body,
         mut on_reply: impl FnMut(server_frame::Body),
     ) -> Result<(), RpcError> {
-        const OP_ID: u64 = 1;
-        let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(1);
+        let mut op = self.open(body).await?;
+        while let Some(reply) = op.next().await? {
+            on_reply(reply);
+        }
+        Ok(())
+    }
+
+    /// Start one operation and hand back its reply stream, for a caller
+    /// that has to interleave the replies with something else — Ctrl-C, an
+    /// HTTP client going away — and may need to [`Op::cancel`] it.
+    pub async fn open(&mut self, body: client_frame::Body) -> Result<Op, RpcError> {
+        // Room for the request and a later Cancel, so neither waits on the
+        // daemon reading the first.
+        let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(2);
         tx.send(ClientFrame {
-            id: OP_ID,
+            id: Op::ID,
             body: Some(body),
         })
         .await
         .map_err(|_| RpcError::Transport("request channel closed".into()))?;
 
-        let mut replies = self
+        let replies = self
             .inner
             .session(tokio_stream::wrappers::ReceiverStream::new(rx))
             .await
             .map_err(from_status)?
             .into_inner();
+        Ok(Op {
+            tx,
+            replies,
+            finished: false,
+        })
+    }
 
-        // `tx` stays alive until the op ends: closing our half of the
-        // session is how a client says it is leaving.
-        loop {
-            let frame = match replies.message().await {
-                Ok(Some(frame)) => frame,
-                Ok(None) => {
-                    return Err(RpcError::Transport(
-                        "the node closed the session before the operation finished".into(),
-                    ))
-                }
-                Err(status) => return Err(from_status(status)),
-            };
-            if frame.id != OP_ID {
-                continue;
-            }
-            match frame.body {
-                Some(server_frame::Body::Done(_)) => break,
-                Some(server_frame::Body::Error(e)) => {
-                    return Err(RpcError::Op {
-                        code: kwaai_rpc::v1::error::Code::try_from(e.code)
-                            .unwrap_or(kwaai_rpc::v1::error::Code::Unknown),
-                        message: e.message,
-                    })
-                }
-                Some(other) => on_reply(other),
-                None => {}
-            }
-        }
-        drop(tx);
-        Ok(())
+    /// `BlockCoverage`, one-shot: a single `BlockCoverageUpdate`. Unset
+    /// fields are the daemon's configured model.
+    pub async fn block_coverage(
+        &mut self,
+        dht_prefix: Option<&str>,
+        total_blocks: Option<u32>,
+    ) -> Result<kwaai_rpc::v1::BlockCoverageUpdate, RpcError> {
+        let replies = self
+            .call(client_frame::Body::BlockCoverage(
+                kwaai_rpc::v1::BlockCoverageRequest {
+                    dht_prefix: dht_prefix.map(str::to_string),
+                    total_blocks,
+                    subscribe: false,
+                    interval_secs: 0,
+                },
+            ))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::BlockCoverage(u) => Some(u),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no BlockCoverageUpdate before Done".into()))
     }
 
     /// `Status`: one `StatusReply`.
@@ -387,6 +399,106 @@ impl RpcClient {
             })
             .next_back()
             .ok_or_else(|| RpcError::Transport("no StorageUpdate before Done".into()))
+    }
+}
+
+/// One operation in flight on its own `Session`.
+///
+/// Holding it keeps our half of the session open; dropping it closes that
+/// half, which the daemon reads as the client leaving and stops the op. An
+/// explicit [`Op::cancel`] says so first, and lets the caller wait for the
+/// daemon to confirm.
+pub struct Op {
+    tx: tokio::sync::mpsc::Sender<ClientFrame>,
+    replies: tonic::Streaming<kwaai_rpc::v1::ServerFrame>,
+    finished: bool,
+}
+
+impl Op {
+    /// The operation's id on its session.
+    const ID: u64 = 1;
+    /// The id the Cancel frame travels under (its own one-shot op).
+    const CANCEL_ID: u64 = 2;
+
+    /// The next reply body, `None` once the op has ended with `Done`. An
+    /// `Error` frame ends it as [`RpcError::Op`]. Cancel-safe: a `select!`
+    /// that drops this future loses no frame.
+    pub async fn next(&mut self) -> Result<Option<server_frame::Body>, RpcError> {
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            let frame = match self.replies.message().await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    self.finished = true;
+                    return Err(RpcError::Transport(
+                        "the node closed the session before the operation finished".into(),
+                    ));
+                }
+                Err(status) => {
+                    self.finished = true;
+                    return Err(from_status(status));
+                }
+            };
+            // The Cancel frame's own acknowledgement, and anything else
+            // that is not this op.
+            if frame.id != Self::ID {
+                continue;
+            }
+            match frame.body {
+                Some(server_frame::Body::Done(_)) => {
+                    self.finished = true;
+                    return Ok(None);
+                }
+                Some(server_frame::Body::Error(e)) => {
+                    self.finished = true;
+                    return Err(RpcError::Op {
+                        code: kwaai_rpc::v1::error::Code::try_from(e.code)
+                            .unwrap_or(kwaai_rpc::v1::error::Code::Unknown),
+                        message: e.message,
+                    });
+                }
+                Some(other) => return Ok(Some(other)),
+                None => {}
+            }
+        }
+    }
+
+    /// Ask the daemon to stop the op, then wait up to `grace` for it to say
+    /// it has (its `Error(CANCELLED)`, or a `Done` that crossed the Cancel).
+    /// Replies still in flight are discarded. Returns whether the daemon
+    /// confirmed in time; either way the op is over for this client.
+    pub async fn cancel(&mut self, grace: Duration) -> bool {
+        if self.finished {
+            return true;
+        }
+        let sent = self
+            .tx
+            .send(ClientFrame {
+                id: Self::CANCEL_ID,
+                body: Some(client_frame::Body::Cancel(kwaai_rpc::v1::Cancel {
+                    target_id: Self::ID,
+                })),
+            })
+            .await
+            .is_ok();
+        if !sent {
+            return false;
+        }
+        let drain = async {
+            loop {
+                match self.next().await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => return true,
+                    Err(RpcError::Op { .. }) => return true,
+                    Err(_) => return false,
+                }
+            }
+        };
+        let confirmed = tokio::time::timeout(grace, drain).await.unwrap_or(false);
+        self.finished = true;
+        confirmed
     }
 }
 

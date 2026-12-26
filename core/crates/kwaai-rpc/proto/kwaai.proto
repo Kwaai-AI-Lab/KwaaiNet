@@ -401,8 +401,62 @@ message ShardRunRequest {
     // one predating messages answers role/content afresh.
     bool continue_final = 7;
 
-    // 8-15 reserved for high-frequency metadata.
-    // 16+ reserved for sampling controls / routing hints.
+    // ── Run shape (#316 T3: `kwaainet shard run` / `shard api` are thin
+    // clients of this op). Every field below is optional in effect: absent,
+    // empty or zero means "the daemon decides", exactly as before the field
+    // existed, so an old client sends nothing new. A daemon predating these
+    // fields ignores them and runs with its defaults — a client can tell,
+    // because such a daemon's RESOLVED event carries no `max_tokens`.
+
+    // Generation cap. Unset or 0: the node's shard.max_tokens.
+    optional uint32 max_tokens = 8;
+
+    // Transformer blocks in the model. Unset or 0: the daemon's model
+    // config (num_hidden_layers).
+    optional uint32 total_blocks = 9;
+
+    // Session id (the servers' KV-cache key) for the first attempt. Unset:
+    // random. A rebuilt path always moves to a fresh one.
+    optional uint64 session_id = 10;
+
+    // 11-15 reserved for high-frequency metadata.
+
+    // Sampling. Unset: temperature 1.0, top_p 1.0, top_k 0 (disabled).
+    optional float temperature = 16;
+    optional float top_p = 17;
+    optional uint32 top_k = 18;
+
+    // How each decode step travels the path. ROUTE_DEFAULT:
+    // shard.forward_chain.originate on the daemon.
+    enum Route {
+        ROUTE_DEFAULT = 0;
+        // Back to the coordinator after every hop.
+        ROUTE_STAR = 1;
+        // Hop to hop, returning once.
+        ROUTE_CHAIN = 2;
+    }
+    Route route = 19;
+
+    // A saved circuit (`kwaainet shard circuit create`) to route over
+    // instead of fresh DHT discovery. Looked up in the daemon's
+    // run/circuits.json; unknown or expired is NOT_FOUND.
+    optional string circuit_id = 20;
+
+    // Only block servers whose announced name contains this substring.
+    // Nothing matching is NO_PEERS_FOR_MODEL.
+    optional string name_filter = 21;
+
+    // Only this block server (libp2p peer id, base58).
+    optional string peer_id = 22;
+
+    // Tokenize `content` as given — no chat template — for plain
+    // completions. Ignores `messages`.
+    bool raw_prompt = 23;
+
+    // Directory holding the model's tokenizer.json, on the daemon's host.
+    // Unset: the HF cache snapshot of the model. The Session is local
+    // (Unix socket or loopback), so client and daemon share a filesystem.
+    optional string model_path = 24;
 }
 
 // One turn of a ShardRunRequest conversation.
@@ -534,6 +588,12 @@ message BlockPeer {
 
     // This entry is the answering node's own shard.
     bool is_self = 8;
+
+    // Dialable multiaddrs from the peer's own signed DHT record, without a
+    // trailing /p2p/<peer_id>. Empty for a peer whose binary predates them
+    // or whose record failed verification, and from daemons predating this
+    // field.
+    repeated string dial_addrs = 9;
 }
 
 // Snapshot of which peers cover which blocks of the model.
@@ -1130,6 +1190,12 @@ enum InferencePhase {
     // duration_ms (whole run), message (the stop reason) and
     // dropped_events. Never itself dropped.
     INFERENCE_PHASE_COMPLETE = 12;
+
+    // The block servers this run will route over — after any circuit,
+    // name_filter or peer_id restriction, trust-enriched — emitted once
+    // before the first CHAIN_PINNED (and again if a rebuild has to look
+    // afresh). Sets: servers, total_blocks, covered_blocks, peer_count.
+    INFERENCE_PHASE_SERVERS = 14;
 }
 
 // Why a hop failed, which decides whether the peer stays eligible for
@@ -1178,6 +1244,10 @@ message InferenceHop {
 
     // Tokens/sec the peer claimed in its DHT announcement. 0 = unknown.
     double throughput = 7;
+
+    // Local trust tier label ("UNKNOWN" / "KNOWN" / "VERIFIED" /
+    // "TRUSTED"). Empty when the reputation system is disabled.
+    string trust_tier = 8;
 }
 
 // A single point-in-time event during a distributed run.
@@ -1274,6 +1344,28 @@ message InferenceEvent {
     // Progress events dropped because this client fell behind. Non-zero
     // means some earlier events are missing, not that they never happened.
     optional uint32 dropped_events = 80;
+
+    // ── Run summary (#316 T3) ──
+    // RESOLVED: the generation cap in force. Absent from a daemon that
+    // predates ShardRunRequest.max_tokens and the fields after it — which
+    // therefore ignored them.
+    optional uint32 max_tokens = 81;
+
+    // CHAIN_PINNED: prompt length in tokens (the conversation as
+    // templated). Also sets session_id, the session this pinned path runs.
+    optional uint32 input_tokens = 82;
+
+    // COMPLETE: how decode steps travelled, e.g. "star" or
+    // "forward chain (12 decode steps)".
+    string route = 83;
+
+    // COMPLETE, synthetic models only: steps whose payload was verified end
+    // to end, and the KV resets the servers reported along the way.
+    optional uint32 synthetic_steps = 84;
+    optional uint32 synthetic_kv_resets = 85;
+
+    // SERVERS: the candidate block servers, sorted by block_start.
+    repeated InferenceHop servers = 86;
 }
 
 // =====================================================================

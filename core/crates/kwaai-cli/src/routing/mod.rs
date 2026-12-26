@@ -78,43 +78,8 @@ impl Router {
         }
     }
 
-    /// Run one token step. Same contract as [`forward_through_chain`]; a
-    /// forward chain carries decode steps only.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn forward<P: PeerRpc>(
-        &mut self,
-        client: &mut P,
-        chain: &[BlockServerEntry],
-        total_blocks: usize,
-        session_id: u64,
-        seq_pos: u32,
-        first_request: InferenceRequest,
-        our_peer_id: Option<&PeerId>,
-        failed_peers: &mut HashSet<PeerId>,
-        unreached: &HashSet<PeerId>,
-        sink: Option<&dyn ProgressSink>,
-        reputation: Option<Arc<Mutex<ReputationStore>>>,
-        token_ctx: TokenContext,
-    ) -> Result<InferenceResponse> {
-        self.forward_kv(
-            client,
-            chain,
-            total_blocks,
-            session_id,
-            seq_pos,
-            first_request,
-            our_peer_id,
-            failed_peers,
-            unreached,
-            sink,
-            reputation,
-            token_ctx,
-            &mut StepKv::default(),
-        )
-        .await
-    }
-
-    /// [`Router::forward`], attaching `kv.expect` per hop and collecting each
+    /// Run one token step — same contract as [`forward_through_chain`]; a
+    /// forward chain carries decode steps only — attaching `kv.expect` per hop and collecting each
     /// hop's reported state into `kv.reported`. A step expecting state goes star.
     #[allow(clippy::too_many_arguments)]
     pub async fn forward_kv<P: PeerRpc>(
