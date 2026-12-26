@@ -187,3 +187,59 @@ fn daemon_error(e: RpcError) -> anyhow::Error {
         other => crate::rpc_client::fail(other),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(code: Code, message: &str) -> RpcError {
+        RpcError::Op {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// What a daemon from before these ops answers: prost drops the unknown
+    /// oneof arm, so the frame arrives with no body.
+    #[test]
+    fn an_old_daemon_is_refused_with_stop_it_first() {
+        for e in [
+            op(Code::InvalidArgument, "ClientFrame missing body"),
+            op(Code::Unimplemented, "not here"),
+        ] {
+            let msg = daemon_error(e).to_string();
+            assert!(msg.contains("predates live config changes"), "{msg}");
+            assert!(msg.contains("config.yaml was left unchanged"), "{msg}");
+            assert!(msg.contains("kwaainet stop"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_value_says_the_file_is_unchanged() {
+        let msg = daemon_error(op(
+            Code::InvalidArgument,
+            "max_connections: max_connections must be at least 8",
+        ))
+        .to_string();
+        assert_eq!(
+            msg,
+            "invalid config change, config.yaml unchanged: max_connections: max_connections must be at least 8"
+        );
+    }
+
+    #[test]
+    fn a_node_that_does_not_answer_is_not_written_behind() {
+        let msg = daemon_error(RpcError::NotRunning).to_string();
+        assert!(msg.contains("did not answer"), "{msg}");
+        assert!(msg.contains("left unchanged"), "{msg}");
+    }
+
+    #[test]
+    fn other_failures_pass_through() {
+        let msg = daemon_error(op(Code::Internal, "disk full")).to_string();
+        assert!(
+            msg.contains("INTERNAL") && msg.contains("disk full"),
+            "{msg}"
+        );
+    }
+}

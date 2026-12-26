@@ -881,7 +881,7 @@ fn spawn_session_config_get(
                 Err(e) => return Err(e).with_context(|| format!("reading {}", st.path.display())),
             };
             let running = st.current();
-            let effective = serde_yaml::to_value(&*running).context("serializing config")?;
+            let effective = crate::config_edit::effective_value(&running)?;
             let effective_yaml = serde_yaml::to_string(&effective).context("serializing config")?;
             let key = req.key.trim().to_string();
             let (file_value, effective_value) = if key.is_empty() {
@@ -971,9 +971,8 @@ fn spawn_session_config_reload(
             let guard = crate::config_edit::write_lock();
             // Invalid (unparseable) leaves the snapshot as it was.
             let fresh = crate::config_edit::load_file(&state.path)?;
-            let previous =
-                serde_yaml::to_value(&state.read().file).context("serializing config")?;
-            let now = serde_yaml::to_value(&fresh).context("serializing config")?;
+            let previous = crate::config_edit::effective_value(&state.read().file)?;
+            let now = crate::config_edit::effective_value(&fresh)?;
             let changed = crate::config_edit::diff_paths(&previous, &now);
             let restart_required = changed
                 .iter()
@@ -6984,5 +6983,380 @@ mod tests {
         assert_eq!(d.len(), 64);
         assert!(d.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')), "{d}");
         assert_eq!(d, &format!("{}ab", "0".repeat(62)));
+    }
+
+    // --- config ops (#316 T4) ------------------------------------------------
+
+    /// Run one config op on a fresh Session; the reply body, or the Error.
+    async fn config_op(
+        port: u16,
+        body: client_frame::Body,
+    ) -> std::result::Result<server_frame::Body, RpcError> {
+        use futures::StreamExt as _;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let mut client = authed_client(port).await;
+        let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(1);
+        tx.send(ClientFrame {
+            id: 7,
+            body: Some(body),
+        })
+        .await
+        .expect("send config frame");
+        let mut inbound = client
+            .session(ReceiverStream::new(rx))
+            .await
+            .expect("open Session")
+            .into_inner();
+        let mut reply = None;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(frame)) = inbound.next().await {
+                assert_eq!(frame.id, 7, "a reply on a foreign id");
+                match frame.body {
+                    Some(server_frame::Body::Done(_)) => return Ok(()),
+                    Some(server_frame::Body::Error(e)) => return Err(e),
+                    Some(other) => {
+                        assert!(reply.is_none(), "a config op sends one reply body");
+                        reply = Some(other);
+                    }
+                    None => {}
+                }
+            }
+            panic!("the Session ended before Done or Error");
+        })
+        .await
+        .expect("config op finished in time");
+        drop(tx);
+        outcome.map(|()| reply.expect("one reply body before Done"))
+    }
+
+    fn set_req(entries: &[(&str, &str)]) -> client_frame::Body {
+        client_frame::Body::ConfigSet(kwaai_rpc::v1::ConfigSetRequest {
+            entries: entries
+                .iter()
+                .map(|(k, v)| kwaai_rpc::v1::ConfigEntry {
+                    key: k.to_string(),
+                    value: v.to_string(),
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn change(body: server_frame::Body) -> kwaai_rpc::v1::ConfigChange {
+        match body {
+            server_frame::Body::ConfigChange(c) => c,
+            other => panic!("expected ConfigChange, got {other:?}"),
+        }
+    }
+
+    fn get_reply(body: server_frame::Body) -> kwaai_rpc::v1::ConfigGetReply {
+        match body {
+            server_frame::Body::ConfigGet(r) => r,
+            other => panic!("expected ConfigGetReply, got {other:?}"),
+        }
+    }
+
+    async fn get_key(port: u16, key: &str) -> kwaai_rpc::v1::ConfigGetReply {
+        get_reply(
+            config_op(
+                port,
+                client_frame::Body::ConfigGet(kwaai_rpc::v1::ConfigGetRequest {
+                    key: key.to_string(),
+                }),
+            )
+            .await
+            .expect("config_get succeeds"),
+        )
+    }
+
+    /// The service as `run_node` builds it: the file, then the start flags.
+    async fn spawn_config_daemon(
+        file: &str,
+        flags: impl FnOnce(&mut KwaaiNetConfig),
+    ) -> (u16, GrpcServerHandle) {
+        std::fs::write(crate::config::config_file(), file).expect("write config.yaml");
+        let mut cfg = KwaaiNetConfig::load_or_create().expect("load config");
+        flags(&mut cfg);
+        let port = ephemeral_port();
+        let handle = spawn_on_tcp_port(cfg, port);
+        let up = wait_for(Duration::from_secs(2), || tcp_accepting(port)).await;
+        assert!(up, "gRPC TCP listener never came up on 127.0.0.1:{port}");
+        (port, handle)
+    }
+
+    async fn stop_config_daemon(port: u16, handle: GrpcServerHandle) {
+        drop(handle);
+        wait_for_close(port).await.unwrap_or_else(|last| {
+            panic!("TCP listener still {last:?} {LISTENER_CLOSE_BUDGET:?} after handle drop")
+        });
+    }
+
+    #[test]
+    fn config_state_swap_takes_live_keys_and_keeps_restart_keys_and_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(&path, "blocks: 4\nmodel: from-file\n").unwrap();
+        // Started with `--model from-flag`.
+        let mut running = crate::config_edit::load_file(&path).unwrap();
+        running.model = "from-flag".into();
+        let state = ConfigState::new(running, path.clone());
+        assert!(
+            state.pending().unwrap().is_empty(),
+            "flags are not pending restarts"
+        );
+
+        let fresh = crate::config_edit::load_doc(
+            &crate::config_edit::parse_doc("blocks: 3\nmodel: other\nshard:\n  max_tokens: 99\n")
+                .unwrap(),
+        )
+        .unwrap();
+        let pending = state.swap(fresh).unwrap();
+        let cur = state.current();
+        assert_eq!(cur.shard.max_tokens, Some(99), "live key swapped in");
+        assert_eq!(cur.blocks, 4, "restart key keeps its running value");
+        assert_eq!(cur.model, "from-flag", "the start flag stays applied");
+        let mut pending = pending;
+        pending.sort();
+        assert_eq!(pending, vec!["blocks", "model"]);
+    }
+
+    /// `config_set` against the real service: a live key reaches the
+    /// snapshot, a restart key is saved and reported, an invalid value is
+    /// refused with the file untouched, and `config_get` sees all of it.
+    #[tokio::test]
+    async fn config_set_writes_swaps_and_reports_restarts() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+        let (port, handle) = spawn_config_daemon("blocks: 4\n", |c| c.port = 4321).await;
+        let path = crate::config::config_file();
+
+        // A live key: written, applied, nothing to restart.
+        let c = change(
+            config_op(port, set_req(&[("shard.max_tokens", "99")]))
+                .await
+                .expect("config_set succeeds"),
+        );
+        assert_eq!(c.changed, vec!["shard.max_tokens"]);
+        assert!(c.restart_required.is_empty(), "{:?}", c.restart_required);
+        assert!(c.restart_pending.is_empty(), "{:?}", c.restart_pending);
+        let g = get_key(port, "shard.max_tokens").await;
+        assert_eq!(g.file_value.as_deref(), Some("99"));
+        assert_eq!(
+            g.effective_value.as_deref(),
+            Some("99"),
+            "the snapshot has it"
+        );
+        let on_disk = crate::config_edit::read_doc(&path).unwrap();
+        assert_eq!(
+            on_disk,
+            crate::config_edit::parse_doc("blocks: 4\nshard:\n  max_tokens: 99\n").unwrap(),
+            "only the named key was added"
+        );
+
+        // A restart key: saved, reported, the snapshot keeps the running value.
+        let c = change(
+            config_op(port, set_req(&[("blocks", "3")]))
+                .await
+                .expect("config_set succeeds"),
+        );
+        assert_eq!(c.restart_required, vec!["blocks"]);
+        assert_eq!(c.restart_pending, vec!["blocks"]);
+        let g = get_key(port, "blocks").await;
+        assert_eq!(g.file_value.as_deref(), Some("3"));
+        assert_eq!(g.effective_value.as_deref(), Some("4"));
+        assert_eq!(g.restart_pending, vec!["blocks"]);
+
+        // The start flag is in the snapshot and never in the file.
+        let g = get_key(port, "port").await;
+        assert_eq!(g.effective_value.as_deref(), Some("4321"));
+        assert_eq!(g.file_value, None, "an unset key is absent from the file");
+        assert!(!g.file_yaml.contains("4321"));
+
+        // An invalid value: INVALID_ARGUMENT, file byte-for-byte unchanged.
+        let before = std::fs::read(&path).unwrap();
+        let e = config_op(port, set_req(&[("max_connections", "3")]))
+            .await
+            .expect_err("an invalid value is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        assert!(e.message.contains("at least 8"), "{}", e.message);
+        let e = config_op(port, set_req(&[("no_such_key", "1")]))
+            .await
+            .expect_err("an unknown key is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        let e = config_op(
+            port,
+            client_frame::Body::ConfigSet(kwaai_rpc::v1::ConfigSetRequest {
+                document: "port: [not, a, port]\n".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("a document that does not load is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        let e = config_op(port, set_req(&[]))
+            .await
+            .expect_err("an empty edit is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "file unchanged");
+
+        // A document with null unsets; the key goes back to its default.
+        let c = change(
+            config_op(
+                port,
+                client_frame::Body::ConfigSet(kwaai_rpc::v1::ConfigSetRequest {
+                    document: "shard:\n  max_tokens: null\n".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("config_set succeeds"),
+        );
+        assert_eq!(c.changed, vec!["shard.max_tokens"]);
+        let g = get_key(port, "shard.max_tokens").await;
+        assert_eq!(g.file_value, None);
+        assert_eq!(g.effective_value, None);
+
+        stop_config_daemon(port, handle).await;
+    }
+
+    /// `config_reload` adopts an external edit, and refuses one that does not
+    /// load, keeping the snapshot it had.
+    #[tokio::test]
+    async fn config_reload_adopts_an_external_edit_and_refuses_a_broken_file() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+        let (port, handle) = spawn_config_daemon("blocks: 4\n", |_| {}).await;
+        let path = crate::config::config_file();
+        let reload = || client_frame::Body::ConfigReload(kwaai_rpc::v1::ConfigReloadRequest {});
+
+        let c = change(config_op(port, reload()).await.expect("reload succeeds"));
+        assert!(c.changed.is_empty(), "nothing changed: {:?}", c.changed);
+
+        std::fs::write(
+            &path,
+            "blocks: 2\nshard:\n  max_tokens: 50\n  forward_chain:\n    originate: true\n",
+        )
+        .unwrap();
+        let c = change(config_op(port, reload()).await.expect("reload succeeds"));
+        let mut changed = c.changed.clone();
+        changed.sort();
+        assert_eq!(
+            changed,
+            vec![
+                "blocks",
+                "shard.forward_chain.originate",
+                "shard.max_tokens"
+            ],
+            "only the keys that changed, no default siblings"
+        );
+        assert_eq!(c.restart_required, vec!["blocks"]);
+        assert_eq!(
+            get_key(port, "shard.max_tokens")
+                .await
+                .effective_value
+                .as_deref(),
+            Some("50")
+        );
+        assert_eq!(
+            get_key(port, "blocks").await.effective_value.as_deref(),
+            Some("4")
+        );
+
+        std::fs::write(&path, "shard: [broken\n").unwrap();
+        let e = config_op(port, reload())
+            .await
+            .expect_err("a broken file is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        assert_eq!(
+            get_key(port, "shard.max_tokens")
+                .await
+                .effective_value
+                .as_deref(),
+            Some("50"),
+            "the snapshot survives a refused reload"
+        );
+
+        stop_config_daemon(port, handle).await;
+    }
+
+    /// The CLI's writer path end to end against the real service: with a
+    /// node running, `config_write` goes through `config_set`, and a mutation
+    /// writes only what it changed.
+    #[tokio::test]
+    async fn config_write_goes_through_a_running_daemon() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+        if std::env::var_os(GRPC_PORT_ENV).is_some() {
+            panic!("unset {GRPC_PORT_ENV} to run this test: it would point the client elsewhere");
+        }
+        let (port, handle) = spawn_config_daemon("blocks: 4\n", |_| {}).await;
+        // A node holds this home: its PID file names a live process (ours).
+        crate::daemon::DaemonManager::new()
+            .write_pid(std::process::id())
+            .unwrap();
+        assert!(crate::config_write::node_running());
+
+        let w = crate::config_write::write(crate::config_edit::Edit::set("shard.max_tokens", "42"))
+            .await
+            .expect("config_write through the daemon");
+        assert_eq!(w.via, crate::config_write::Via::Daemon);
+        assert_eq!(w.changed, vec!["shard.max_tokens"]);
+        assert!(w.restart_required.is_empty());
+        assert_eq!(
+            get_key(port, "shard.max_tokens")
+                .await
+                .effective_value
+                .as_deref(),
+            Some("42"),
+            "the daemon applied it, not a file write behind its back"
+        );
+
+        let w = crate::config_write::mutate(|c| {
+            c.vpk_enabled = true;
+            c.vpk_mode = Some("eve".into());
+            Ok(())
+        })
+        .await
+        .expect("mutation through the daemon");
+        assert_eq!(w.via, crate::config_write::Via::Daemon);
+        let mut req = w.restart_required.clone();
+        req.sort();
+        assert_eq!(req, vec!["vpk_enabled", "vpk_mode"]);
+
+        let e = crate::config_write::write(crate::config_edit::Edit::set("max_connections", "3"))
+            .await
+            .expect_err("an invalid value is refused");
+        assert!(
+            e.to_string()
+                .contains("invalid config change, config.yaml unchanged"),
+            "{e}"
+        );
+
+        crate::daemon::DaemonManager::new().remove_pid();
+        stop_config_daemon(port, handle).await;
+    }
+
+    /// With no node, `config_write` edits the file directly.
+    #[tokio::test]
+    async fn config_write_edits_the_file_when_no_node_runs() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+        assert!(!crate::config_write::node_running());
+
+        let w = crate::config_write::write(crate::config_edit::Edit::set("blocks", "6"))
+            .await
+            .expect("direct write");
+        assert_eq!(w.via, crate::config_write::Via::File);
+        assert!(w.restart_required.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(crate::config::config_file()).unwrap(),
+            "blocks: 6\n",
+            "a fresh home gets only the key that was set"
+        );
     }
 }

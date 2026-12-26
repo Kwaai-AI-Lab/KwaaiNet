@@ -159,12 +159,46 @@ pub fn merge_live(running: &KwaaiNetConfig, fresh: &KwaaiNetConfig) -> KwaaiNetC
 /// Restart-only keys whose effective value differs between two file states
 /// (what the node started with, and what the file says now).
 pub fn restart_pending(started: &KwaaiNetConfig, now: &KwaaiNetConfig) -> Result<Vec<String>> {
-    let a = serde_yaml::to_value(started).context("serializing config")?;
-    let b = serde_yaml::to_value(now).context("serializing config")?;
+    let a = effective_value(started)?;
+    let b = effective_value(now)?;
     Ok(diff_paths(&a, &b)
         .into_iter()
         .filter(|p| restart_required(p))
         .collect())
+}
+
+/// The config as a YAML value with every field present: what the node
+/// effectively runs with. Every comparison of two typed configs goes through
+/// this, never plain `to_value`.
+///
+/// Plain serialization skips some structs while they equal their default
+/// (`shard`, `shard.forward_chain`, `reputation`, `contribute`) and writes
+/// all their fields the moment one differs. Diffing that shows the default
+/// siblings as changed too — `shard.max_tokens` going from unset to 99 would
+/// also report `shard.backend`. Expanding them on both sides makes a diff
+/// list only what really changed. A struct given a new skip-when-default
+/// attribute must be added here.
+pub fn effective_value(cfg: &KwaaiNetConfig) -> Result<Value> {
+    let mut v = serde_yaml::to_value(cfg).context("serializing config")?;
+    let mut shard = serde_yaml::to_value(&cfg.shard).context("serializing config")?;
+    shard
+        .as_mapping_mut()
+        .context("shard serializes as a mapping")?
+        .insert(
+            Value::String("forward_chain".into()),
+            serde_yaml::to_value(&cfg.shard.forward_chain).context("serializing config")?,
+        );
+    let reputation = serde_yaml::to_value(&cfg.reputation).context("serializing config")?;
+    let contribute = serde_yaml::to_value(&cfg.contribute).context("serializing config")?;
+    let map = v
+        .as_mapping_mut()
+        .context("config serializes as a mapping")?;
+    // Replace, not fill: a struct that is present may still have skipped a
+    // default sub-struct (`shard.forward_chain`).
+    map.insert(Value::String("shard".into()), shard);
+    map.insert(Value::String("reputation".into()), reputation);
+    map.insert(Value::String("contribute".into()), contribute);
+    Ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +264,7 @@ pub fn apply(doc: &Value, edit: &Edit) -> Result<Applied> {
         return Err(invalid("nothing to change"));
     }
     let before = load_doc(doc)?;
-    let before_val = serde_yaml::to_value(&before).context("serializing config")?;
+    let before_val = effective_value(&before)?;
     let mut out = doc.clone();
 
     // 1. Key/value entries, through `config set`'s validation.
@@ -241,7 +275,7 @@ pub fn apply(doc: &Value, edit: &Edit) -> Result<Applied> {
                 .set_key(key, value)
                 .map_err(|e| invalid(format!("{key}: {e:#}")))?;
         }
-        let typed_val = serde_yaml::to_value(&typed).context("serializing config")?;
+        let typed_val = effective_value(&typed)?;
         let mut paths = diff_paths(&before_val, &typed_val);
         for (key, _) in &edit.entries {
             if !paths.contains(key) {
@@ -264,7 +298,7 @@ pub fn apply(doc: &Value, edit: &Edit) -> Result<Applied> {
         let named: Vec<String> = edit.entries.iter().map(|(k, _)| k.clone()).collect();
         prune_defaults(doc, &mut out, &named)?;
         let reloaded = load_doc(&out)?;
-        if serde_yaml::to_value(&reloaded).context("serializing config")? != typed_val {
+        if effective_value(&reloaded)? != typed_val {
             return Err(invalid(format!(
                 "{} could not be written as a value that loads back unchanged",
                 edit.entries
@@ -306,7 +340,7 @@ pub fn apply(doc: &Value, edit: &Edit) -> Result<Applied> {
 
     // 4. The result must load as a config, exactly as the loader parses it.
     let config = load_doc(&out)?;
-    let after_val = serde_yaml::to_value(&config).context("serializing config")?;
+    let after_val = effective_value(&config)?;
 
     let changed = diff_paths(doc, &out);
     let restart_required = changed
@@ -351,8 +385,8 @@ pub fn edit_from_mutation(
     let before = load_doc(doc)?;
     let mut after = before.clone();
     mutate(&mut after)?;
-    let a = serde_yaml::to_value(&before).context("serializing config")?;
-    let b = serde_yaml::to_value(&after).context("serializing config")?;
+    let a = effective_value(&before)?;
+    let b = effective_value(&after)?;
     let mut merged = doc.clone();
     for path in diff_paths(&a, &b) {
         match get_path(&b, &path) {
@@ -381,7 +415,7 @@ pub fn edit_from_mutation(
 /// `contribute`, …) from dragging all its default fields into the file the
 /// first time one of its fields changes.
 fn prune_defaults(original: &Value, out: &mut Value, keep: &[String]) -> Result<()> {
-    let target = serde_yaml::to_value(load_doc(out)?).context("serializing config")?;
+    let target = effective_value(&load_doc(out)?)?;
     let added: Vec<String> = leaves(out)
         .into_iter()
         .map(|(p, _)| p)
@@ -392,7 +426,7 @@ fn prune_defaults(original: &Value, out: &mut Value, keep: &[String]) -> Result<
         remove_path(&mut trial, &path);
         let same = load_doc(&trial)
             .ok()
-            .and_then(|c| serde_yaml::to_value(c).ok())
+            .and_then(|c| effective_value(&c).ok())
             .is_some_and(|v| v == target);
         if same {
             *out = trial;
@@ -604,5 +638,589 @@ fn merge(doc: &mut Value, partial: &Value, prefix: &str) {
             Value::Mapping(_) => merge(doc, v, &path),
             other => set_path(doc, &path, other.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(yaml: &str) -> Value {
+        parse_doc(yaml).expect("test YAML parses")
+    }
+
+    fn yaml(v: &Value) -> String {
+        serde_yaml::to_string(v).unwrap()
+    }
+
+    fn set(doc_in: &Value, key: &str, value: &str) -> Result<Applied> {
+        apply(doc_in, &Edit::set(key, value))
+    }
+
+    // --- set/unset semantics ------------------------------------------------
+
+    #[test]
+    fn a_set_on_an_empty_file_writes_only_that_key() {
+        let a = set(&doc(""), "blocks", "4").unwrap();
+        assert_eq!(a.doc, doc("blocks: 4\n"), "got:\n{}", yaml(&a.doc));
+        assert_eq!(a.changed, vec!["blocks".to_string()]);
+        assert_eq!(a.config.blocks, 4);
+    }
+
+    #[test]
+    fn a_value_equal_to_the_default_is_still_written_when_named() {
+        let default_blocks = KwaaiNetConfig::default().blocks.to_string();
+        let a = set(&doc(""), "blocks", &default_blocks).unwrap();
+        assert_eq!(
+            a.doc,
+            doc(&format!("blocks: {default_blocks}\n")),
+            "a named key is the operator's intent, default or not"
+        );
+        // Present in the file now, but the node runs with the same value.
+        assert_eq!(a.changed, vec!["blocks".to_string()]);
+        assert!(a.restart_required.is_empty(), "{:?}", a.restart_required);
+    }
+
+    /// Regression: the first version wrote `shard.backend: auto` alongside
+    /// `shard.max_tokens`, because `shard` is skipped while default and
+    /// serializes every field once it is not.
+    #[test]
+    fn a_nested_key_does_not_drag_its_struct_defaults_into_the_file() {
+        let a = set(&doc(""), "shard.max_tokens", "77").unwrap();
+        assert_eq!(
+            a.doc,
+            doc("shard:\n  max_tokens: 77\n"),
+            "got:\n{}",
+            yaml(&a.doc)
+        );
+        assert_eq!(a.changed, vec!["shard.max_tokens".to_string()]);
+    }
+
+    #[test]
+    fn a_named_default_inside_a_skipped_struct_is_written() {
+        let backend = serde_yaml::to_value(KwaaiNetConfig::default().shard.backend)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let a = set(&doc(""), "shard.backend", &backend).unwrap();
+        assert_eq!(
+            get_path(&a.doc, "shard.backend").and_then(Value::as_str),
+            Some(backend.as_str())
+        );
+    }
+
+    #[test]
+    fn other_keys_and_keys_this_binary_does_not_know_are_kept() {
+        let before = doc("port: 9000\nsome_future_key: keep me\nblocks: 2\n");
+        let a = set(&before, "blocks", "3").unwrap();
+        assert_eq!(
+            a.doc,
+            doc("port: 9000\nsome_future_key: keep me\nblocks: 3\n")
+        );
+        assert_eq!(a.changed, vec!["blocks".to_string()]);
+    }
+
+    #[test]
+    fn a_side_effect_of_set_key_is_written_too() {
+        // `start_block` by hand also clears `start_block_auto`.
+        let a = set(
+            &doc("start_block: 4\nstart_block_auto: true\n"),
+            "start_block",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(a.doc, doc("start_block: 0\n"), "got:\n{}", yaml(&a.doc));
+        assert!(!a.config.start_block_auto);
+    }
+
+    #[test]
+    fn unset_removes_the_key_and_any_mapping_it_leaves_empty() {
+        let a = apply(
+            &doc("blocks: 3\nshard:\n  max_tokens: 5\n"),
+            &Edit {
+                unset: vec!["shard.max_tokens".into()],
+                ..Edit::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(a.doc, doc("blocks: 3\n"), "got:\n{}", yaml(&a.doc));
+        assert_eq!(a.changed, vec!["shard.max_tokens".to_string()]);
+        assert_eq!(a.config.shard.max_tokens, None);
+    }
+
+    #[test]
+    fn unsetting_an_absent_key_changes_nothing() {
+        let before = doc("blocks: 3\n");
+        let a = apply(
+            &before,
+            &Edit {
+                unset: vec!["port".into()],
+                ..Edit::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(a.doc, before);
+        assert!(a.changed.is_empty());
+    }
+
+    #[test]
+    fn a_document_merges_key_by_key_and_null_removes() {
+        let a = apply(
+            &doc("blocks: 3\nshard:\n  max_tokens: 5\n  backend: candle\n"),
+            &Edit {
+                document: Some(doc("shard:\n  max_tokens: null\nport: 9001\n")),
+                ..Edit::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            a.doc,
+            doc("blocks: 3\nshard:\n  backend: candle\nport: 9001\n"),
+            "got:\n{}",
+            yaml(&a.doc)
+        );
+        let mut changed = a.changed.clone();
+        changed.sort();
+        assert_eq!(changed, vec!["port", "shard.max_tokens"]);
+    }
+
+    #[test]
+    fn the_three_parts_of_an_edit_apply_in_order() {
+        let a = apply(
+            &doc("port: 9000\n"),
+            &Edit {
+                entries: vec![("blocks".into(), "3".into())],
+                document: Some(doc("blocks: 5\n")),
+                unset: vec!["port".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(a.doc, doc("blocks: 5\n"));
+    }
+
+    // --- validation -----------------------------------------------------------
+
+    #[test]
+    fn a_bad_value_is_invalid_and_says_why() {
+        let e = set(&doc(""), "max_connections", "3").unwrap_err();
+        assert!(is_invalid(&e), "{e:#}");
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains("max_connections") && msg.contains("at least 8"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_is_invalid() {
+        let e = set(&doc(""), "no_such_key", "1").unwrap_err();
+        assert!(is_invalid(&e));
+        assert!(format!("{e:#}").contains("Unknown config key 'no_such_key'"));
+    }
+
+    #[test]
+    fn one_bad_entry_rejects_the_whole_edit() {
+        let e = apply(
+            &doc(""),
+            &Edit {
+                entries: vec![
+                    ("blocks".into(), "3".into()),
+                    ("port".into(), "not-a-port".into()),
+                ],
+                ..Edit::default()
+            },
+        )
+        .unwrap_err();
+        assert!(is_invalid(&e), "{e:#}");
+    }
+
+    #[test]
+    fn a_document_scalar_gets_config_sets_validation() {
+        let e = apply(
+            &doc(""),
+            &Edit {
+                document: Some(doc("max_connections: 3\n")),
+                ..Edit::default()
+            },
+        )
+        .unwrap_err();
+        assert!(is_invalid(&e), "{e:#}");
+        assert!(format!("{e:#}").contains("at least 8"));
+    }
+
+    #[test]
+    fn a_document_value_of_the_wrong_type_is_invalid() {
+        let e = apply(
+            &doc(""),
+            &Edit {
+                document: Some(doc("health_monitoring:\n  enabled: [1, 2]\n")),
+                ..Edit::default()
+            },
+        )
+        .unwrap_err();
+        assert!(is_invalid(&e), "{e:#}");
+    }
+
+    #[test]
+    fn a_document_that_is_not_a_mapping_is_invalid() {
+        let e = apply(
+            &doc(""),
+            &Edit {
+                document: Some(Value::Sequence(vec![])),
+                ..Edit::default()
+            },
+        )
+        .unwrap_err();
+        assert!(is_invalid(&e));
+    }
+
+    #[test]
+    fn an_empty_edit_is_invalid() {
+        assert!(is_invalid(&apply(&doc(""), &Edit::default()).unwrap_err()));
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(&path, "blocks: [unterminated\n").unwrap();
+        let e = read_doc(&path).unwrap_err();
+        assert!(is_invalid(&e), "{e:#}");
+        assert!(is_invalid(
+            &load_doc(&doc("blocks: not-a-number\n")).unwrap_err()
+        ));
+    }
+
+    // --- the file -------------------------------------------------------------
+
+    #[test]
+    fn an_invalid_edit_leaves_the_file_byte_for_byte_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        let original = "# operator's comment\nblocks: 3\n";
+        std::fs::write(&path, original).unwrap();
+        let guard = write_lock();
+        for edit in [
+            Edit::set("max_connections", "3"),
+            Edit::set("nope", "1"),
+            Edit {
+                document: Some(doc("port: not-a-port\n")),
+                ..Edit::default()
+            },
+        ] {
+            assert!(apply_to_file(&path, &edit, &guard).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn an_unparseable_file_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        let original = "blocks: [unterminated\n";
+        std::fs::write(&path, original).unwrap();
+        let guard = write_lock();
+        assert!(apply_to_file(&path, &Edit::set("blocks", "3"), &guard).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_valid_edit_is_written_and_loads_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(&path, "blocks: 3\n").unwrap();
+        let guard = write_lock();
+        apply_to_file(&path, &Edit::set("shard.max_tokens", "64"), &guard).unwrap();
+        let back = load_file(&path).unwrap();
+        assert_eq!(back.blocks, 3);
+        assert_eq!(back.shard.max_tokens, Some(64));
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_does_not_create_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        let edit = edit_from_mutation(&empty_doc(), |_| Ok(())).unwrap();
+        let guard = write_lock();
+        let a = apply_to_file(&path, &edit, &guard).unwrap();
+        assert!(a.changed.is_empty());
+        assert!(!path.exists(), "a no-op must not create config.yaml");
+    }
+
+    #[test]
+    fn a_missing_file_reads_as_nothing_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        assert_eq!(read_doc(&path).unwrap(), empty_doc());
+        // Serde's defaults, not `Default::default()` (which also fills in
+        // `public_name` from the host name).
+        assert_eq!(
+            effective_value(&load_file(&path).unwrap()).unwrap(),
+            effective_value(&load_doc(&empty_doc()).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_bom_and_an_empty_file_parse() {
+        assert_eq!(
+            parse_doc("\u{feff}blocks: 2\n").unwrap(),
+            doc("blocks: 2\n")
+        );
+        assert_eq!(parse_doc("").unwrap(), empty_doc());
+        assert!(parse_doc("- a list\n").is_err());
+    }
+
+    #[test]
+    fn write_atomic_replaces_the_file_and_leaves_no_temp_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(&path, "old\n").unwrap();
+        write_atomic(&path, "blocks: 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "blocks: 1\n");
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["config.yaml".to_string()],
+            "temp file left behind"
+        );
+    }
+
+    #[test]
+    fn write_atomic_creates_missing_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a/b/config.yaml");
+        write_atomic(&path, "blocks: 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "blocks: 1\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_the_files_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&path, "new\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // --- mutations (the structured writers) -------------------------------------
+
+    #[test]
+    fn a_mutation_becomes_an_edit_of_only_the_leaves_it_changed() {
+        let edit = edit_from_mutation(&empty_doc(), |c| {
+            c.vpk_enabled = true;
+            c.vpk_mode = Some("eve".into());
+            c.vpk_local_port = Some(7555);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            edit.document,
+            Some(doc(
+                "vpk_enabled: true\nvpk_mode: eve\nvpk_local_port: 7555\n"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_mutation_inside_a_struct_does_not_fold_its_other_defaults() {
+        let edit = edit_from_mutation(&empty_doc(), |c| {
+            c.health_monitoring.enabled = false;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            edit.document,
+            Some(doc("health_monitoring:\n  enabled: false\n")),
+            "api_endpoint, check_interval, … must stay absent"
+        );
+    }
+
+    #[test]
+    fn a_mutation_that_clears_an_option_removes_the_key() {
+        let before = doc("vpk_enabled: true\nvpk_mode: eve\nvpk_local_port: 7432\n");
+        let edit = edit_from_mutation(&before, |c| {
+            c.vpk_enabled = false;
+            c.vpk_mode = None;
+            c.vpk_local_port = None;
+            Ok(())
+        })
+        .unwrap();
+        let a = apply(&before, &edit).unwrap();
+        // vpk_enabled was present, so it stays as a concrete `false`.
+        assert_eq!(a.doc, doc("vpk_enabled: false\n"), "got:\n{}", yaml(&a.doc));
+    }
+
+    #[test]
+    fn a_mutation_error_is_returned_and_nothing_is_built() {
+        let e = edit_from_mutation(&empty_doc(), |_| anyhow::bail!("KB 'x' not initialised"))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("not initialised"));
+    }
+
+    #[test]
+    fn a_mutation_of_a_rag_kb_touches_only_that_kb() {
+        let before = doc(
+            "rag_kbs:\n  docs:\n    tenant_id: t1\n    storage_url: local\n  other:\n    tenant_id: t2\n",
+        );
+        let edit = edit_from_mutation(&before, |c| {
+            let kb = c.rag_kbs.get_mut("docs").unwrap();
+            kb.eve_peer_id = Some("peer".into());
+            kb.storage_url = None;
+            Ok(())
+        })
+        .unwrap();
+        let a = apply(&before, &edit).unwrap();
+        assert_eq!(
+            a.doc,
+            doc("rag_kbs:\n  docs:\n    tenant_id: t1\n    eve_peer_id: peer\n  other:\n    tenant_id: t2\n"),
+            "got:\n{}",
+            yaml(&a.doc)
+        );
+        assert!(a.restart_required.is_empty(), "RAG KBs apply live");
+    }
+
+    // --- restart classification -------------------------------------------------
+
+    #[test]
+    fn live_keys_need_no_restart_and_everything_else_does() {
+        for live in [
+            "shard.max_tokens",
+            "shard.forward_chain.originate",
+            "reputation.enabled",
+            "rag_kbs",
+            "rag_kbs.docs.eve_peer_id",
+            "rag.storage_url",
+        ] {
+            assert!(!restart_required(live), "{live} applies live");
+        }
+        for restart in [
+            "blocks",
+            "model",
+            "port",
+            "log_level",
+            "vpk_enabled",
+            "storage.capacity_gb",
+            "shard.kv_idle_secs",
+            "shard.forward_chain.serve",
+            "shard",
+            // A prefix match is on whole segments, not characters.
+            "shard.max_tokens_extra",
+            "rag_kbsx",
+            "a_key_nobody_has_classified",
+        ] {
+            assert!(restart_required(restart), "{restart} needs a restart");
+        }
+    }
+
+    #[test]
+    fn apply_reports_only_restart_keys_whose_value_changed() {
+        let live = set(&doc(""), "shard.max_tokens", "99").unwrap();
+        assert!(
+            live.restart_required.is_empty(),
+            "{:?}",
+            live.restart_required
+        );
+
+        let restart = set(&doc("blocks: 4\n"), "blocks", "3").unwrap();
+        assert_eq!(restart.restart_required, vec!["blocks".to_string()]);
+
+        let same = set(&doc("blocks: 3\n"), "blocks", "3").unwrap();
+        assert!(same.changed.is_empty() && same.restart_required.is_empty());
+    }
+
+    #[test]
+    fn merge_live_takes_live_keys_and_keeps_the_running_rest() {
+        let running = KwaaiNetConfig {
+            blocks: 10,
+            model: "running-model".into(),
+            ..KwaaiNetConfig::default()
+        };
+        let fresh = load_doc(&doc(
+            "blocks: 3\nmodel: other\nshard:\n  max_tokens: 99\n  forward_chain:\n    originate: true\nreputation:\n  enabled: false\nrag_kbs:\n  docs:\n    tenant_id: t1\n",
+        ))
+        .unwrap();
+        let next = merge_live(&running, &fresh);
+        assert_eq!(next.blocks, 10);
+        assert_eq!(next.model, "running-model");
+        assert_eq!(next.shard.max_tokens, Some(99));
+        assert!(next.shard.forward_chain.originate);
+        assert!(!next.reputation.enabled);
+        assert!(next.rag_kbs.contains_key("docs"));
+    }
+
+    /// `merge_live` and `LIVE_KEYS` must agree: every key merge_live copies
+    /// is classified live, and a change to anything it does not copy is not.
+    #[test]
+    fn merge_live_copies_exactly_what_live_keys_names() {
+        let running = load_doc(&empty_doc()).unwrap();
+        let fresh = load_doc(&doc(
+            "blocks: 3\nport: 1234\nshard:\n  max_tokens: 99\n  kv_idle_secs: 600\n  forward_chain:\n    originate: true\n    serve: false\nreputation:\n  enabled: false\nrag_kbs:\n  docs:\n    tenant_id: t1\n",
+        ))
+        .unwrap();
+        let next = merge_live(&running, &fresh);
+        let a = effective_value(&running).unwrap();
+        let b = effective_value(&next).unwrap();
+        let copied = diff_paths(&a, &b);
+        assert!(!copied.is_empty());
+        for p in &copied {
+            assert!(!restart_required(p), "merge_live copied restart-only {p}");
+        }
+        let c = effective_value(&fresh).unwrap();
+        for p in diff_paths(&b, &c) {
+            assert!(restart_required(&p), "live key {p} was not copied");
+        }
+    }
+
+    /// Regression: a skipped-when-default struct turning non-default made
+    /// every default sibling look changed.
+    #[test]
+    fn effective_value_diffs_report_only_real_changes() {
+        let a = load_doc(&empty_doc()).unwrap();
+        let b = load_doc(&doc("shard:\n  max_tokens: 9\nreputation:\n  enabled: false\ncontribute:\n  storage: false\n")).unwrap();
+        let mut d = diff_paths(&effective_value(&a).unwrap(), &effective_value(&b).unwrap());
+        d.sort();
+        assert_eq!(
+            d,
+            vec![
+                "contribute.storage",
+                "reputation.enabled",
+                "shard.max_tokens"
+            ]
+        );
+    }
+
+    #[test]
+    fn restart_pending_lists_restart_keys_that_differ_from_start() {
+        let started = load_doc(&doc("blocks: 4\n")).unwrap();
+        let now = load_doc(&doc("blocks: 3\nshard:\n  max_tokens: 9\n")).unwrap();
+        assert_eq!(restart_pending(&started, &now).unwrap(), vec!["blocks"]);
+        assert!(restart_pending(&started, &started).unwrap().is_empty());
+    }
+
+    // --- document helpers ---------------------------------------------------------
+
+    #[test]
+    fn diff_paths_reports_leaves() {
+        let mut d = diff_paths(
+            &doc("a: 1\nb:\n  c: 2\n  d: 3\n"),
+            &doc("a: 1\nb:\n  c: 5\ne:\n  f: true\n"),
+        );
+        d.sort();
+        assert_eq!(d, vec!["b.c", "b.d", "e.f"]);
+    }
+
+    #[test]
+    fn render_key_gives_yaml_or_none() {
+        let d = doc("shard:\n  max_tokens: 7\n");
+        assert_eq!(render_key(&d, "shard.max_tokens").as_deref(), Some("7"));
+        assert_eq!(render_key(&d, "shard.backend"), None);
     }
 }
