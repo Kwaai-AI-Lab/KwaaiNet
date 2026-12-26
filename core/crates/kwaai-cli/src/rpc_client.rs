@@ -364,6 +364,61 @@ impl RpcClient {
             .ok_or_else(|| RpcError::Transport("no PeerHelloReply before Done".into()))
     }
 
+    /// `ConfigGet`: the file, the running snapshot, and pending restarts.
+    /// An empty `key` asks for the whole document.
+    #[allow(dead_code)] // the GUI's call today; `config show` stays file-only
+    pub async fn config_get(
+        &mut self,
+        key: &str,
+    ) -> Result<kwaai_rpc::v1::ConfigGetReply, RpcError> {
+        let replies = self
+            .call(client_frame::Body::ConfigGet(
+                kwaai_rpc::v1::ConfigGetRequest {
+                    key: key.to_string(),
+                },
+            ))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::ConfigGet(r) => Some(r),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no ConfigGetReply before Done".into()))
+    }
+
+    /// `ConfigSet`: validate, write config.yaml, swap the daemon's snapshot.
+    pub async fn config_set(
+        &mut self,
+        req: kwaai_rpc::v1::ConfigSetRequest,
+    ) -> Result<kwaai_rpc::v1::ConfigChange, RpcError> {
+        let replies = self.call(client_frame::Body::ConfigSet(req)).await?;
+        Self::config_change(replies)
+    }
+
+    /// `ConfigReload`: the daemon re-reads config.yaml.
+    #[allow(dead_code)] // the GUI's call after its own edits
+    pub async fn config_reload(&mut self) -> Result<kwaai_rpc::v1::ConfigChange, RpcError> {
+        let replies = self
+            .call(client_frame::Body::ConfigReload(
+                kwaai_rpc::v1::ConfigReloadRequest {},
+            ))
+            .await?;
+        Self::config_change(replies)
+    }
+
+    fn config_change(
+        replies: Vec<server_frame::Body>,
+    ) -> Result<kwaai_rpc::v1::ConfigChange, RpcError> {
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::ConfigChange(c) => Some(c),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no ConfigChange before Done".into()))
+    }
+
     /// `StorageDiscovery`, one round: the last `StorageUpdate` of the round
     /// (the resolved one, unless `skip_probes`, when there is only one).
     pub async fn storage_discovery(

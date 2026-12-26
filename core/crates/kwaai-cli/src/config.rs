@@ -921,6 +921,31 @@ fn from_yaml<T: serde::de::DeserializeOwned>(text: &str) -> serde_yaml::Result<T
     serde_yaml::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
 }
 
+/// Parse config.yaml text exactly as [`KwaaiNetConfig::load_or_create`]
+/// does, without its side effects. Used to validate an edit before it is
+/// written (see [`crate::config_edit`]).
+pub(crate) fn parse_config_text(text: &str) -> serde_yaml::Result<KwaaiNetConfig> {
+    from_yaml(text)
+}
+
+/// [`KwaaiNetConfig::set_key`] was given a key it does not know. A distinct
+/// type so a caller validating a partial document can tell "not a
+/// `config set` key" from "a bad value for one".
+#[derive(Debug)]
+pub struct UnknownKey(pub String);
+
+impl std::fmt::Display for UnknownKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Unknown config key '{}'. Run `kwaainet config set --help` to see valid keys.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnknownKey {}
+
 /// Returns true when the running binary is a pre-v1.0 build (major version == 0).
 pub fn is_pre_release() -> bool {
     crate::updater::CURRENT_VERSION
@@ -1283,8 +1308,9 @@ impl KwaaiNetConfig {
             out.rag_kbs.entry("default".to_string()).or_insert(legacy);
         }
         let text = serde_yaml::to_string(&out).context("serializing config")?;
-        std::fs::write(&cfg_file, text)
-            .with_context(|| format!("writing {}", cfg_file.display()))?;
+        // Atomic, so the daemon's config_reload or a concurrent reader never
+        // parses a half-written file.
+        crate::config_edit::write_atomic(&cfg_file, &text)?;
         debug!("Saved config to {}", cfg_file.display());
         Ok(())
     }
@@ -1551,10 +1577,7 @@ impl KwaaiNetConfig {
                     anyhow::anyhow!("identify_timeout_secs must be a positive integer")
                 })?
             }
-            _ => anyhow::bail!(
-                "Unknown config key '{}'. Run `kwaainet config set --help` to see valid keys.",
-                key
-            ),
+            _ => return Err(UnknownKey(key.to_string()).into()),
         }
         Ok(())
     }

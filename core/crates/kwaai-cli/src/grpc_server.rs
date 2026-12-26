@@ -106,7 +106,10 @@ struct InferenceState {
 }
 
 pub struct KwaaiNetService {
-    config: Arc<KwaaiNetConfig>,
+    /// The config the node runs with, swapped by config_set / config_reload.
+    /// Read it per operation through [`ConfigState::current`], never once
+    /// per Session: a Session can outlive a swap.
+    config: Arc<ConfigState>,
     inference: Arc<Mutex<Option<Arc<Mutex<InferenceState>>>>>,
     /// The native swarm handle, filled in once the p2p node is up.
     ///
@@ -163,7 +166,7 @@ struct RagShared {
 impl KwaaiNetService {
     pub fn new(config: KwaaiNetConfig) -> Self {
         Self {
-            config: Arc::new(config),
+            config: Arc::new(ConfigState::new(config, crate::config::config_file())),
             inference: Arc::new(Mutex::new(None)),
             net: Arc::new(RwLock::new(None)),
             dht: Arc::new(RwLock::new(None)),
@@ -186,7 +189,7 @@ impl KwaaiNetService {
             return Ok(existing.clone());
         }
 
-        let cfg = self.config.clone();
+        let cfg = self.config.current();
         // `InferenceEngine::new` and `load_model` are sync + CPU-heavy, so do
         // the work on the blocking pool and not on the gRPC reactor thread.
         let state = tokio::task::spawn_blocking(move || build_inference_state(&cfg))
@@ -262,8 +265,9 @@ impl KwaaiNet for KwaaiNetService {
         let cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        // Clone the bits each per-frame task captures.
-        let cfg = self.config.clone();
+        // Clone the bits each per-frame task captures. The config snapshot
+        // is taken per frame below, so a config_set applies to the next op.
+        let config_state = self.config.clone();
         let inference_slot = self.inference.clone();
         let net_slot = self.net.clone();
         let dht_slot = self.dht.clone();
@@ -303,6 +307,7 @@ impl KwaaiNet for KwaaiNetService {
                     }
                 };
 
+                let cfg = config_state.current();
                 match body {
                     client_frame::Body::Ping(_) => {
                         let _ = out_tx
@@ -436,6 +441,18 @@ impl KwaaiNet for KwaaiNetService {
                             out_tx.clone(),
                         )
                         .await;
+                    }
+
+                    client_frame::Body::ConfigGet(req) => {
+                        spawn_session_config_get(id, req, config_state.clone(), out_tx.clone());
+                    }
+
+                    client_frame::Body::ConfigSet(req) => {
+                        spawn_session_config_set(id, req, config_state.clone(), out_tx.clone());
+                    }
+
+                    client_frame::Body::ConfigReload(_) => {
+                        spawn_session_config_reload(id, config_state.clone(), out_tx.clone());
                     }
 
                     client_frame::Body::Cancel(Cancel { target_id }) => {
@@ -753,11 +770,238 @@ fn classify_shard_error(msg: &str) -> ErrorCode {
 }
 
 // ---------------------------------------------------------------------------
+// Config: the daemon's snapshot and the config ops (#316 T4)
+// ---------------------------------------------------------------------------
+
+/// The config a running daemon holds.
+///
+/// `running` is what operations read: config.yaml as it was at start-up plus
+/// the start flags, with the keys a running node can pick up live
+/// ([`crate::config_edit::merge_live`]) refreshed on every config_set and
+/// config_reload. Restart-only keys keep their start-up values, so the
+/// snapshot keeps describing the node that is actually running.
+pub(crate) struct ConfigState {
+    path: PathBuf,
+    inner: std::sync::RwLock<ConfigFiles>,
+}
+
+struct ConfigFiles {
+    running: Arc<KwaaiNetConfig>,
+    /// config.yaml as the node started with it (no start flags).
+    started: KwaaiNetConfig,
+    /// config.yaml as last read or written by this daemon.
+    file: KwaaiNetConfig,
+}
+
+impl ConfigState {
+    /// `running` is the start-up config with the start flags applied; the
+    /// file itself is re-read here, flag-free, to compare later edits with.
+    fn new(running: KwaaiNetConfig, path: PathBuf) -> Self {
+        let file = crate::config_edit::load_file(&path).unwrap_or_else(|_| running.clone());
+        Self {
+            path,
+            inner: std::sync::RwLock::new(ConfigFiles {
+                running: Arc::new(running),
+                started: file.clone(),
+                file,
+            }),
+        }
+    }
+
+    /// The snapshot an operation should use.
+    fn current(&self) -> Arc<KwaaiNetConfig> {
+        self.read().running.clone()
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ConfigFiles> {
+        self.inner.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Install a new file state. Returns every restart-only key now pending.
+    /// Call with [`crate::config_edit::write_lock`] held, so swaps land in
+    /// the order the writes did.
+    fn swap(&self, fresh: KwaaiNetConfig) -> Result<Vec<String>> {
+        let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        g.running = Arc::new(crate::config_edit::merge_live(&g.running, &fresh));
+        g.file = fresh;
+        crate::config_edit::restart_pending(&g.started, &g.file)
+    }
+
+    fn pending(&self) -> Result<Vec<String>> {
+        let g = self.read();
+        crate::config_edit::restart_pending(&g.started, &g.file)
+    }
+}
+
+fn config_error_frame(id: u64, e: &anyhow::Error) -> ServerFrame {
+    let code = if crate::config_edit::is_invalid(e) {
+        ErrorCode::InvalidArgument
+    } else {
+        ErrorCode::Internal
+    };
+    error_frame(id, code, &format!("{e:#}"))
+}
+
+/// Send one reply body then Done, or the error.
+async fn send_config_reply(
+    id: u64,
+    out_tx: &mpsc::Sender<Result<ServerFrame, Status>>,
+    result: Result<server_frame::Body>,
+) {
+    match result {
+        Ok(body) => {
+            let _ = out_tx
+                .send(Ok(ServerFrame {
+                    id,
+                    body: Some(body),
+                }))
+                .await;
+            let _ = out_tx.send(Ok(done_frame(id))).await;
+        }
+        Err(e) => {
+            warn!(id, "config op failed: {e:#}");
+            let _ = out_tx.send(Ok(config_error_frame(id, &e))).await;
+        }
+    }
+}
+
+/// `config_get`: the file as written, the running snapshot, pending restarts.
+fn spawn_session_config_get(
+    id: u64,
+    req: kwaai_rpc::v1::ConfigGetRequest,
+    state: Arc<ConfigState>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    tokio::spawn(async move {
+        let st = state.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<server_frame::Body> {
+            let file_yaml = match std::fs::read_to_string(&st.path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e).with_context(|| format!("reading {}", st.path.display())),
+            };
+            let running = st.current();
+            let effective = serde_yaml::to_value(&*running).context("serializing config")?;
+            let effective_yaml = serde_yaml::to_string(&effective).context("serializing config")?;
+            let key = req.key.trim().to_string();
+            let (file_value, effective_value) = if key.is_empty() {
+                (None, None)
+            } else {
+                // A file that no longer parses still has its text returned
+                // above; it just has no per-key answer.
+                let doc = crate::config_edit::parse_doc(&file_yaml).ok();
+                (
+                    doc.and_then(|d| crate::config_edit::render_key(&d, &key)),
+                    crate::config_edit::render_key(&effective, &key),
+                )
+            };
+            Ok(server_frame::Body::ConfigGet(
+                kwaai_rpc::v1::ConfigGetReply {
+                    file_yaml,
+                    effective_yaml,
+                    restart_pending: st.pending()?,
+                    key,
+                    file_value,
+                    effective_value,
+                },
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("config_get task failed: {e}")));
+        send_config_reply(id, &out_tx, result).await;
+    });
+}
+
+/// `config_set`: validate, write config.yaml atomically, swap the snapshot.
+fn spawn_session_config_set(
+    id: u64,
+    req: kwaai_rpc::v1::ConfigSetRequest,
+    state: Arc<ConfigState>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || -> Result<server_frame::Body> {
+            let document = if req.document.trim().is_empty() {
+                None
+            } else {
+                let doc =
+                    serde_yaml::from_str::<serde_yaml::Value>(&req.document).map_err(|e| {
+                        anyhow::Error::new(crate::config_edit::Invalid(format!(
+                            "document does not parse: {e}"
+                        )))
+                    })?;
+                (!doc.is_null()).then_some(doc)
+            };
+            let edit = crate::config_edit::Edit {
+                entries: req.entries.into_iter().map(|e| (e.key, e.value)).collect(),
+                document,
+                unset: req.unset,
+            };
+            let guard = crate::config_edit::write_lock();
+            let applied = crate::config_edit::apply_to_file(&state.path, &edit, &guard)?;
+            let restart_pending = state.swap(applied.config)?;
+            drop(guard);
+            info!(
+                changed = ?applied.changed,
+                restart_required = ?applied.restart_required,
+                "config_set applied"
+            );
+            Ok(server_frame::Body::ConfigChange(
+                kwaai_rpc::v1::ConfigChange {
+                    changed: applied.changed,
+                    restart_required: applied.restart_required,
+                    restart_pending,
+                },
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("config_set task failed: {e}")));
+        send_config_reply(id, &out_tx, result).await;
+    });
+}
+
+/// `config_reload`: re-read config.yaml, validate, swap the snapshot.
+fn spawn_session_config_reload(
+    id: u64,
+    state: Arc<ConfigState>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || -> Result<server_frame::Body> {
+            let guard = crate::config_edit::write_lock();
+            // Invalid (unparseable) leaves the snapshot as it was.
+            let fresh = crate::config_edit::load_file(&state.path)?;
+            let previous =
+                serde_yaml::to_value(&state.read().file).context("serializing config")?;
+            let now = serde_yaml::to_value(&fresh).context("serializing config")?;
+            let changed = crate::config_edit::diff_paths(&previous, &now);
+            let restart_required = changed
+                .iter()
+                .filter(|p| crate::config_edit::restart_required(p))
+                .cloned()
+                .collect::<Vec<_>>();
+            let restart_pending = state.swap(fresh)?;
+            drop(guard);
+            info!(?changed, ?restart_required, "config_reload applied");
+            Ok(server_frame::Body::ConfigChange(
+                kwaai_rpc::v1::ConfigChange {
+                    changed,
+                    restart_required,
+                    restart_pending,
+                },
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("config_reload task failed: {e}")));
+        send_config_reply(id, &out_tx, result).await;
+    });
+}
+
+// ---------------------------------------------------------------------------
 // RAG session ops
 // ---------------------------------------------------------------------------
 //
-// Config freshness: the service holds an `Arc<KwaaiNetConfig>` captured at
-// startup, but `rag_init` *writes* config (it persists a new KB and calls
+// Config freshness: the service holds a config snapshot (`ConfigState`), but `rag_init` *writes* config (it persists a new KB and calls
 // `cfg.save()`). If these handlers read the startup snapshot, an init would
 // be invisible to every later op in the same daemon process. So each handler
 // loads config from disk itself, exactly as the CLI does — the snapshot is
