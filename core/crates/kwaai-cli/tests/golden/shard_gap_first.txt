@@ -1,0 +1,4 @@
+  Other nodes visible: 0
+
+  ✅ Would serve [0, 16) — first node on network
+─────────────────────────────────────────────────────────────────────

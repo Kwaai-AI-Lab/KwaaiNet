@@ -1066,4 +1066,299 @@ mod tests {
         assert_eq!(err["error"]["message"], "inference error: boom");
         assert_eq!(events[2], "[DONE]");
     }
+
+    // ── router(state) against a stand-in daemon ──────────────────────────────
+
+    use kwaai_rpc::v1::{
+        client_frame, error::Code, kwaai_net_server::KwaaiNet, kwaai_net_server::KwaaiNetServer,
+        ChatMessage as WireChatMessage, ChatToken, ClientFrame, PingReply, PingRequest,
+        ServerFrame,
+    };
+    use tower::ServiceExt as _;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A daemon whose every ShardRun streams "Hello", " world" and ends, and
+    /// rejects one whose prompt is "reject" the way the daemon rejects a bad
+    /// request (INVALID_ARGUMENT). It records each ShardRun.
+    #[derive(Clone, Default)]
+    struct StubDaemon {
+        runs: Arc<std::sync::Mutex<Vec<ShardRunRequest>>>,
+    }
+
+    #[tonic::async_trait]
+    impl KwaaiNet for StubDaemon {
+        type SessionStream =
+            tokio_stream::wrappers::ReceiverStream<Result<ServerFrame, tonic::Status>>;
+        type ChatStream = tokio_stream::wrappers::ReceiverStream<Result<ChatToken, tonic::Status>>;
+
+        async fn session(
+            &self,
+            request: tonic::Request<tonic::Streaming<ClientFrame>>,
+        ) -> Result<tonic::Response<Self::SessionStream>, tonic::Status> {
+            let mut inbound = request.into_inner();
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let runs = self.runs.clone();
+            tokio::spawn(async move {
+                while let Ok(Some(f)) = inbound.message().await {
+                    let send = |body| {
+                        tx.send(Ok(ServerFrame {
+                            id: f.id,
+                            body: Some(body),
+                        }))
+                    };
+                    let error = |code: Code, message: &str| {
+                        server_frame::Body::Error(kwaai_rpc::v1::Error {
+                            code: code as i32,
+                            message: message.into(),
+                        })
+                    };
+                    let token = |text: &str, done: bool| {
+                        server_frame::Body::Token(ChatToken {
+                            text: text.into(),
+                            done,
+                            finish_reason: done.then(|| "stop".into()),
+                        })
+                    };
+                    match f.body {
+                        Some(client_frame::Body::ShardRun(req)) => {
+                            let reject = req.content == "reject";
+                            runs.lock().unwrap().push(req);
+                            if reject {
+                                let _ = send(error(Code::InvalidArgument, "bad request")).await;
+                                continue;
+                            }
+                            for t in ["Hello", " world"] {
+                                let _ = send(token(t, false)).await;
+                            }
+                            let _ = send(token("", true)).await;
+                            let _ = send(server_frame::Body::Done(kwaai_rpc::v1::Done {})).await;
+                        }
+                        _ => {
+                            let _ = send(error(Code::Unimplemented, "not in the stand-in")).await;
+                        }
+                    }
+                }
+            });
+            Ok(tonic::Response::new(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            ))
+        }
+
+        async fn chat(
+            &self,
+            _request: tonic::Request<tonic::Streaming<WireChatMessage>>,
+        ) -> Result<tonic::Response<Self::ChatStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not in the stand-in"))
+        }
+
+        async fn ping(
+            &self,
+            _request: tonic::Request<PingRequest>,
+        ) -> Result<tonic::Response<PingReply>, tonic::Status> {
+            Ok(tonic::Response::new(PingReply::default()))
+        }
+    }
+
+    /// The API's state for a home served by `stub` (or by nothing).
+    struct Bed {
+        state: Arc<AppState>,
+        _home: tempfile::TempDir,
+        _shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    fn state_for(home: &std::path::Path, port: u16) -> AppState {
+        AppState {
+            locator: crate::rpc_client::Locator {
+                home: home.to_path_buf(),
+                port_override: Some(port),
+            },
+            model_id: "kwaai-test/model".into(),
+            default_temp: 0.7,
+            run_template: ShardRunRequest {
+                model: Some("kwaai-test/model".into()),
+                name_filter: Some("alpha".into()),
+                ..Default::default()
+            },
+            #[cfg(feature = "llama-cpp")]
+            llama_model: None,
+        }
+    }
+
+    async fn bed(stub: Option<StubDaemon>) -> Bed {
+        let home = tempfile::tempdir().unwrap();
+        let run = home.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        kwaai_rpc::auth::write_token_file(&kwaai_rpc::auth::token_path(&run), TOKEN).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut port = listener.local_addr().unwrap().port();
+        let shutdown = match stub {
+            Some(stub) => {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                let svc = KwaaiNetServer::with_interceptor(
+                    stub,
+                    kwaai_rpc::auth::RequireBearer::new(TOKEN),
+                );
+                tokio::spawn(
+                    tonic::transport::Server::builder()
+                        .add_service(svc)
+                        .serve_with_incoming_shutdown(
+                            tokio_stream::wrappers::TcpListenerStream::new(listener),
+                            async {
+                                let _ = rx.await;
+                            },
+                        ),
+                );
+                Some(tx)
+            }
+            // A port nobody listens on: the daemon is not running. Taken
+            // from below every OS's ephemeral range, so no parallel test's
+            // port-0 bind is given it.
+            None => {
+                drop(listener);
+                port = (21_000..32_000)
+                    .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+                    .expect("a free port below the ephemeral range");
+                None
+            }
+        };
+        Bed {
+            state: Arc::new(state_for(home.path(), port)),
+            _home: home,
+            _shutdown: shutdown,
+        }
+    }
+
+    async fn post(state: Arc<AppState>, path: &str, body: serde_json::Value) -> Response {
+        let req = axum::http::Request::post(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        router(state).oneshot(req).await.unwrap()
+    }
+
+    fn chat_body(stream: bool) -> serde_json::Value {
+        serde_json::json!({
+            "model": "kwaai-test/model",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "hi"}
+            ],
+            "max_tokens": 7,
+            "temperature": 0.2,
+            "stream": stream
+        })
+    }
+
+    #[tokio::test]
+    async fn a_chat_completion_is_a_shard_run_on_the_daemon() {
+        let stub = StubDaemon::default();
+        let runs = stub.runs.clone();
+        let b = bed(Some(stub)).await;
+        let resp = post(b.state.clone(), "/v1/chat/completions", chat_body(false)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(body["model"], "kwaai-test/model");
+        assert_eq!(body["choices"][0]["message"]["role"], "assistant");
+        assert_eq!(body["choices"][0]["message"]["content"], "Hello world");
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+
+        // One ShardRun carrying the conversation, the request's sampling and
+        // the server's own flags.
+        let runs = runs.lock().unwrap();
+        let [req] = runs.as_slice() else {
+            panic!("expected one ShardRun, got {runs:?}")
+        };
+        let turns: Vec<(&str, &str)> = req
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        assert_eq!(turns, [("system", "Be brief."), ("user", "hi")]);
+        assert_eq!((req.role.as_str(), req.content.as_str()), ("user", "hi"));
+        assert_eq!(req.max_tokens, Some(7));
+        assert_eq!(req.temperature, Some(0.2));
+        assert_eq!(req.model.as_deref(), Some("kwaai-test/model"));
+        assert_eq!(req.name_filter.as_deref(), Some("alpha"));
+        assert!(!req.raw_prompt);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_chat_sends_each_token_then_done() {
+        let b = bed(Some(StubDaemon::default())).await;
+        let resp = post(b.state.clone(), "/v1/chat/completions", chat_body(true)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = body_text(resp).await;
+        let events: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .collect();
+        let content: String = events
+            .iter()
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(e).ok())
+            .filter_map(|v| {
+                v["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(String::from)
+            })
+            .collect();
+        assert_eq!(content, "Hello world", "{text}");
+        assert_eq!(events.last(), Some(&"[DONE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_completion_is_a_raw_prompt_shard_run() {
+        let stub = StubDaemon::default();
+        let runs = stub.runs.clone();
+        let b = bed(Some(stub)).await;
+        let resp = post(
+            b.state.clone(),
+            "/v1/completions",
+            serde_json::json!({"model": "m", "prompt": "Once upon"}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_text(resp).await.contains("Hello world"));
+        let runs = runs.lock().unwrap();
+        let [req] = runs.as_slice() else {
+            panic!("expected one ShardRun, got {runs:?}")
+        };
+        assert!(req.raw_prompt);
+        assert_eq!(req.content, "Once upon");
+        assert!(req.messages.is_empty());
+        assert_eq!(req.max_tokens, Some(200), "the API's default");
+    }
+
+    #[tokio::test]
+    async fn a_request_the_daemon_rejects_is_a_400() {
+        let b = bed(Some(StubDaemon::default())).await;
+        let resp = post(
+            b.state.clone(),
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "reject"}]
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body.get("choices").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn with_the_daemon_gone_a_chat_is_a_503() {
+        let b = bed(None).await;
+        let resp = post(b.state.clone(), "/v1/chat/completions", chat_body(false)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not running"),
+            "{body}"
+        );
+    }
 }
