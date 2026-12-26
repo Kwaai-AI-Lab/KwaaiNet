@@ -54,7 +54,10 @@ unsafe impl Sync for LlamaModelHolder {}
 
 // ── Shared server state ───────────────────────────────────────────────────────
 
-struct AppState {
+pub(crate) struct AppState {
+    /// Where the node's gRPC API is: this process's KWAAINET_HOME in
+    /// production, a stand-in daemon in a test.
+    locator: crate::rpc_client::Locator,
     model_id: String,
     default_temp: f32,
     /// What every request's `ShardRun` carries besides its own prompt and
@@ -284,7 +287,7 @@ async fn run_inference(
     tx: tokio::sync::mpsc::Sender<Piece>,
 ) {
     let req = shard_run_request(&state, &prompt, &sampling);
-    let mut client = match RpcClient::connect().await {
+    let mut client = match RpcClient::connect_with(&state.locator).await {
         Ok(c) => c,
         Err(e) => {
             let _ = tx.send(Piece::Error(e.to_string())).await;
@@ -757,6 +760,16 @@ fn detect_gguf_path(
     None
 }
 
+/// The OpenAI-compatible routes over `state`. Split out so a test can serve
+/// them against a stand-in daemon without the startup discovery.
+pub(crate) fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(completions))
+        .with_state(state)
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 pub async fn run(args: ShardApiArgs) -> Result<()> {
@@ -933,6 +946,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     };
 
     let state: Arc<AppState> = Arc::new(AppState {
+        locator: crate::rpc_client::Locator::from_env(),
         model_id: model_ref.clone(),
         default_temp: args.temperature,
         run_template,
@@ -940,11 +954,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         llama_model,
     });
 
-    let app = Router::new()
-        .route("/v1/models", get(list_models))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/completions", post(completions))
-        .with_state(state);
+    let app = router(state);
 
     let ipv6 = crate::net::configured_ipv6_mode();
     let listeners =
