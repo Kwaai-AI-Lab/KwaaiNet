@@ -645,6 +645,17 @@ fn progress_to_proto(p: crate::shard_cmd::InferenceProgress) -> InferenceEvent {
         ProgressPhase::PathRebuild => InferencePhase::PathRebuild,
         ProgressPhase::TokenSampled => InferencePhase::TokenSampled,
         ProgressPhase::Complete => InferencePhase::Complete,
+        ProgressPhase::Servers => InferencePhase::Servers,
+    };
+    let hop_to_proto = |h: crate::shard_cmd::ProgressHop| InferenceHop {
+        peer_id: h.peer_id,
+        peer_name: h.peer_name,
+        block_start: h.block_start as u32,
+        block_end: h.block_end as u32,
+        is_self: h.is_self,
+        trust_score: h.trust_score,
+        throughput: h.throughput,
+        trust_tier: h.trust_tier.unwrap_or_default(),
     };
 
     let failure = match p.failure {
@@ -680,23 +691,21 @@ fn progress_to_proto(p: crate::shard_cmd::InferenceProgress) -> InferenceEvent {
         dht_prefix: p.dht_prefix.unwrap_or_default(),
         peer_count: p.peer_count.map(|v| v as u32),
         circuit_id: p.circuit_id.unwrap_or_default(),
-        hops: p
-            .hops
-            .into_iter()
-            .map(|h| InferenceHop {
-                peer_id: h.peer_id,
-                peer_name: h.peer_name,
-                block_start: h.block_start as u32,
-                block_end: h.block_end as u32,
-                is_self: h.is_self,
-                trust_score: h.trust_score,
-                throughput: h.throughput,
-            })
-            .collect(),
+        hops: p.hops.into_iter().map(hop_to_proto).collect(),
         dropped_events: p
             .dropped_events
             .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+        max_tokens: p.max_tokens.map(saturating_u32),
+        input_tokens: p.input_tokens.map(saturating_u32),
+        route: p.route.unwrap_or_default(),
+        synthetic_steps: p.synthetic_steps.map(saturating_u32),
+        synthetic_kv_resets: p.synthetic_kv_resets.map(saturating_u32),
+        servers: p.servers.into_iter().map(hop_to_proto).collect(),
     }
+}
+
+fn saturating_u32(v: usize) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
 }
 
 /// Map the originator's conversation-cache report onto the wire type.
@@ -748,6 +757,10 @@ fn classify_shard_error(msg: &str) -> ErrorCode {
     // fails for every candidate).
     if msg.contains("candidate(s) for block") {
         return ErrorCode::AllCandidatesFailed;
+    }
+    // A circuit_id naming no live circuit (`load_circuit_by_id`).
+    if msg.contains("not found (expired or never created)") {
+        return ErrorCode::NotFound;
     }
     ErrorCode::Internal
 }
@@ -2075,7 +2088,8 @@ async fn spawn_session_generate(
 /// The conversation a ShardRun asks for: `messages` when set, else `content`
 /// as one user turn (`role` has always been ignored there).
 fn shard_run_turns(req: &ShardRunRequest) -> Result<Vec<crate::shard_cmd::Turn>, String> {
-    if req.messages.is_empty() && !req.continue_final {
+    // A raw prompt is plain text to complete, not a conversation.
+    if req.raw_prompt || (req.messages.is_empty() && !req.continue_final) {
         return Ok(vec![crate::shard_cmd::Turn::user(req.content.as_str())]);
     }
     crate::shard_cmd::parse_conversation(
@@ -2084,6 +2098,63 @@ fn shard_run_turns(req: &ShardRunRequest) -> Result<Vec<crate::shard_cmd::Turn>,
             .map(|m| (m.role.as_str(), m.content.as_str())),
         req.continue_final,
     )
+}
+
+/// The run a ShardRun asks for. Absent, empty and zero all mean "the node
+/// decides", so a request from a client predating a field runs as before.
+fn shard_run_options(
+    req: ShardRunRequest,
+    turns: Vec<crate::shard_cmd::Turn>,
+    conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
+) -> Result<crate::shard_cmd::ShardRunOptions, String> {
+    use kwaai_rpc::v1::shard_run_request::Route;
+    let non_empty = |s: Option<String>| s.filter(|s| !s.is_empty());
+    let peer_id = match non_empty(req.peer_id.clone()) {
+        Some(p) => Some(
+            p.parse::<libp2p::PeerId>()
+                .map_err(|e| format!("peer_id {p:?} is not a peer id: {e}"))?,
+        ),
+        None => None,
+    };
+    let route = match Route::try_from(req.route) {
+        Ok(Route::Default) => None,
+        Ok(Route::Star) => Some(crate::routing::RouteMode::Star),
+        Ok(Route::Chain) => Some(crate::routing::RouteMode::Chain),
+        // A route from a newer client: the node's own choice, as for absent.
+        Err(_) => {
+            warn!(
+                route = req.route,
+                "ShardRun: unknown route, using the node default"
+            );
+            None
+        }
+    };
+    let sampling =
+        (req.temperature.is_some() || req.top_p.is_some() || req.top_k.is_some()).then(|| {
+            crate::block_rpc::SamplingParams {
+                temperature: req.temperature.unwrap_or(1.0),
+                top_k: req.top_k.unwrap_or(0),
+                top_p: req.top_p.unwrap_or(1.0),
+            }
+        });
+    let mut opts = crate::shard_cmd::ShardRunOptions::new(turns);
+    opts.model = non_empty(req.model);
+    opts.max_tokens = req.max_tokens.filter(|&n| n > 0).map(|n| n as usize);
+    opts.total_blocks = req.total_blocks.filter(|&n| n > 0).map(|n| n as usize);
+    opts.session_id = req.session_id;
+    opts.sampling = sampling;
+    opts.route = route;
+    opts.circuit_id = non_empty(req.circuit_id);
+    opts.name_filter = non_empty(req.name_filter);
+    opts.peer_id = peer_id;
+    opts.raw_prompt = req.raw_prompt;
+    opts.model_path = non_empty(req.model_path).map(std::path::PathBuf::from);
+    // Opt-in per request: the client asks for routing telemetry only when it
+    // has somewhere to show it.
+    opts.events = req.events;
+    opts.conversation_id = non_empty(req.conversation_id);
+    opts.conversations = Some(conversations);
+    Ok(opts)
 }
 
 /// Drive a distributed `shard run` within a Session. Pipes events from
@@ -2123,24 +2194,23 @@ async fn spawn_session_shard_run(
         .clone()
         .ok_or_else(|| anyhow::anyhow!(P2P_STARTING));
 
+    // Validated before the cancel entry exists, so a rejected request leaves
+    // nothing behind for a later Cancel to find.
+    let opts = match shard_run_options(req, turns, conversations) {
+        Ok(opts) => opts,
+        Err(msg) => {
+            warn!(op_id = id, "Session shard_run rejected its options: {msg}");
+            let _ = out_tx
+                .send(Ok(error_frame(id, ErrorCode::InvalidArgument, &msg)))
+                .await;
+            return;
+        }
+    };
+
     // Register the cancel channel up-front so a Cancel arriving immediately
     // after this frame still finds an entry to fire.
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     cancels.lock().await.insert(id, cancel_tx);
-
-    let opts = crate::shard_cmd::ShardRunOptions {
-        turns,
-        model: req.model,
-        // The length is the node's shard.max_tokens, which run_streaming
-        // reads per run; no circuit id travels on the wire yet.
-        max_tokens: None,
-        circuit_id: None,
-        // Opt-in per request: the client asks for routing telemetry only when
-        // it has somewhere to show it.
-        events: req.events,
-        conversation_id: req.conversation_id.filter(|c| !c.is_empty()),
-        conversations: Some(conversations),
-    };
 
     let cancels_for_cleanup = cancels.clone();
     tokio::spawn(async move {
@@ -2484,6 +2554,7 @@ fn build_coverage_update(
                 trust_score,
                 trust_tier,
                 is_self: e.peer_id == *our_peer_id,
+                dial_addrs: e.dial_addrs.iter().map(|a| a.to_string()).collect(),
             }
         })
         .collect();
@@ -4873,6 +4944,7 @@ mod tests {
             trust_score: 0.5,
             trust_tier: String::new(),
             is_self: false,
+            dial_addrs: vec![],
         };
         let update = |time: &str, peers: Vec<BlockPeer>| BlockCoverageUpdate {
             server_time: time.to_string(),
@@ -5224,6 +5296,7 @@ mod tests {
                 events: true,
                 messages: vec![],
                 continue_final: false,
+                ..Default::default()
             })),
         })
         .await
@@ -5295,6 +5368,7 @@ mod tests {
                 events: false,
                 messages: vec![],
                 continue_final: false,
+                ..Default::default()
             })),
         })
         .await
@@ -5348,6 +5422,7 @@ mod tests {
             events: false,
             messages,
             continue_final: false,
+            ..Default::default()
         }
     }
 

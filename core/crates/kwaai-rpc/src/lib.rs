@@ -31,6 +31,11 @@
 /// Re-exported under `v1` so callers write `kwaai_rpc::v1::ChatMessage`
 /// rather than the (longer, less discoverable) `kwaai_rpc::kwaai::v1::…`
 /// path that prost would otherwise emit.
+// Generated code. A frame's `body` oneof is as large as its largest request
+// (ShardRunRequest, with its run options); frames are built, sent and
+// dropped one at a time, never stored in bulk, so boxing variants would buy
+// nothing but a `Box::new` at every call site.
+#[allow(clippy::large_enum_variant)]
 pub mod v1 {
     tonic::include_proto!("kwaai.v1");
 }

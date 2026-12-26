@@ -167,12 +167,14 @@ fn the_grpc_call_graph_never_opens_a_control_socket_client() {
 #[test]
 fn the_guard_sees_a_cli_command_that_still_dials_the_socket() {
     let code = code_only(SHARD_CMD);
-    let body = fn_source(&code, "cmd_shard_chain").expect("cmd_shard_chain exists");
+    // `shard serve` registers its handlers over the socket. (`shard chain`
+    // was the control until it moved to gRPC in T3.)
+    let body = fn_source(&code, "cmd_shard_serve").expect("cmd_shard_serve exists");
     assert!(
         !offences(body).is_empty(),
         "the guard no longer detects P2PClient in a CLI command — if \
-         `shard chain` has moved to gRPC (T3), point this control at another \
-         command that still uses the socket"
+         `shard serve` has moved off the socket, point this control at another \
+         command that still uses it"
     );
     // And the comment stripper does not hide code: an offence on a line with
     // a trailing comment still counts.
