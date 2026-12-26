@@ -172,6 +172,23 @@ impl Home {
             serde_yaml::Value::from(1),
             "unsealed: ollama_port"
         );
+        assert_eq!(get("port"), serde_yaml::Value::from(0), "unsealed: port");
+        assert_eq!(
+            get("no_relay"),
+            serde_yaml::Value::Bool(true),
+            "unsealed: no_relay"
+        );
+        assert_eq!(
+            get("trusted_relays").as_sequence().map(|s| s.len()),
+            Some(0),
+            "unsealed: trusted_relays"
+        );
+        // Gates the read of the peer cache, which would dial its peers.
+        assert_eq!(
+            get("decentralized_dht"),
+            serde_yaml::Value::Bool(false),
+            "unsealed: decentralized_dht"
+        );
         let map = cfg["health_monitoring"]["api_endpoint"].as_str();
         assert_eq!(map, Some("http://127.0.0.1:1/"), "unsealed: map endpoint");
     }

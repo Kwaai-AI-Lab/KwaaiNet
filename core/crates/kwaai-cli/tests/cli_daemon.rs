@@ -21,6 +21,22 @@ fn alive(pid: u32) -> bool {
         .is_some_and(|p| p.status() != sysinfo::ProcessStatus::Zombie)
 }
 
+/// The arguments a running process was started with, as the OS reports them.
+fn cmdline(pid: u32) -> Vec<String> {
+    let mut sys = sysinfo::System::new();
+    let pid = sysinfo::Pid::from_u32(pid);
+    sys.refresh_process_specifics(
+        pid,
+        sysinfo::ProcessRefreshKind::new().with_cmd(sysinfo::UpdateKind::Always),
+    );
+    let cmd = sys
+        .process(pid)
+        .map(|p| p.cmd().to_vec())
+        .unwrap_or_default();
+    assert!(!cmd.is_empty(), "no argv readable for {pid}");
+    cmd
+}
+
 /// SIGKILLs whatever node a test left running, even when it panicked.
 struct Reaper<'a> {
     home: &'a Home,
@@ -29,6 +45,8 @@ struct Reaper<'a> {
     pids: Vec<u32>,
     /// A `start` ran: its daemon may exist before anything learned its PID.
     detached: bool,
+    /// The child, once waited on: its PID is free for reuse, so never signal it.
+    reaped: Option<u32>,
 }
 
 impl Reaper<'_> {
@@ -45,7 +63,7 @@ impl Drop for Reaper<'_> {
                 self.home.recorded_pid().is_some()
             });
         }
-        let recorded = self.home.recorded_pid();
+        let recorded = self.home.recorded_pid().filter(|&p| Some(p) != self.reaped);
         for pid in self.pids.iter().copied().chain(recorded) {
             if alive(pid) {
                 let _ = nix::sys::signal::kill(
@@ -107,6 +125,7 @@ fn run_node_holds_the_home_until_stop() {
         child: Some(spawn_run_node(&home)),
         pids: vec![],
         detached: false,
+        reaped: None,
     };
     let pid = reaper.child.as_ref().unwrap().id();
     wait_until_running(&home, pid, 1);
@@ -139,6 +158,7 @@ fn run_node_holds_the_home_until_stop() {
     let mut child = reaper.child.take().unwrap();
     let exited = wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some());
     assert!(exited, "run-node outlived stop");
+    reaper.reaped = Some(pid);
     assert!(child.wait().unwrap().success(), "SIGTERM is a clean exit");
     assert!(!home.pid_file().exists());
     assert!(
@@ -173,6 +193,7 @@ fn start_daemon_restart_and_stop() {
         child: None,
         pids: vec![],
         detached: true,
+        reaped: None,
     };
     // `--model` skips start's read of the network map.
     let flags = [
@@ -197,6 +218,16 @@ fn start_daemon_restart_and_stop() {
     assert_eq!(recorded["model"], "kwaai-test/no-such-model");
     assert_eq!(recorded["no_contribute"], true);
     assert!(!home.read("config.yaml").contains("no-such-model"));
+    // What the node was actually given, not just what was written down.
+    let node_flags = |pid| cmdline(pid).into_iter().skip(1).collect::<Vec<_>>();
+    let given = node_flags(first);
+    assert_eq!(given.first().map(String::as_str), Some("run-node"));
+    for flag in flags {
+        assert!(
+            given.iter().any(|a| a == flag),
+            "run-node lacks {flag}: {given:?}"
+        );
+    }
 
     // A second start is refused while the first runs.
     home.run(&argv).code(1).stdout_has("already running");
@@ -218,6 +249,9 @@ fn start_daemon_restart_and_stop() {
     wait_until_running(&home, second, 2);
     let after: serde_json::Value = serde_json::from_str(&home.read("run/start-args.json")).unwrap();
     assert_eq!(after, recorded, "restart keeps the recorded flags");
+    // start-args.json is rewritten from what restart read back, so it alone
+    // cannot show the new node got the flags; its own argv can.
+    assert_eq!(node_flags(second), given, "restart passes the same flags");
 
     home.run(&["stop"])
         .ok()
@@ -249,6 +283,7 @@ fn a_node_stopped_by_signal_cleans_up_its_run_files() {
             child: Some(spawn_run_node(&home)),
             pids: vec![],
             detached: false,
+            reaped: None,
         };
         let pid = reaper.child.as_ref().unwrap().id();
         wait_until_running(&home, pid, 1);
@@ -264,6 +299,7 @@ fn a_node_stopped_by_signal_cleans_up_its_run_files() {
             wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
             "{how}: the node outlived the signal"
         );
+        reaper.reaped = Some(pid);
         assert!(child.wait().unwrap().success(), "{how}: a clean exit");
         assert!(!home.pid_file().exists(), "{how}: PID file left behind");
         assert!(
