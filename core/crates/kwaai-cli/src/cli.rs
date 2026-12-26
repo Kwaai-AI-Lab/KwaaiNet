@@ -3075,7 +3075,13 @@ mod sign_binding_args {
 }
 
 /// Pins every command and flag, so a refactor that drops or renames one fails here.
-/// After an intended change: `KWAAINET_BLESS=1 cargo test -p kwaainet --bin kwaainet cli_surface`
+/// Also pinned: arg groups that constrain parsing, the args a long option
+/// `requires`, and which of [`cli_surface::SAMPLES`] each long option's value
+/// parser accepts. Ranges are pinned only as far as those samples reach, and
+/// positionals get no value or `requires` probe.
+/// After an intended change: `KWAAINET_BLESS=1 cargo test -p kwaainet --bin kwaainet cli_surface`.
+/// With `KWAAINET_BLESS=1` set the test rewrites the fixture and passes, so never
+/// leave it exported in a shell.
 #[cfg(test)]
 mod cli_surface {
     use super::*;
@@ -3097,7 +3103,113 @@ mod cli_surface {
             .unwrap_or_else(|e| std::panic::resume_unwind(e))
     }
 
-    fn describe_arg(cmd: &clap::Command, arg: &clap::Arg) -> String {
+    /// Values tried against each long option, to pin what its parser accepts:
+    /// sign, 16/32-bit bounds, fractions and non-numbers.
+    pub(super) const SAMPLES: [&str; 9] = [
+        "",
+        "0",
+        "1",
+        "-1",
+        "65535",
+        "65536",
+        "4294967296",
+        "1.5",
+        "x",
+    ];
+
+    /// `cmd` with nothing required, so a parse fails only on what the probed arg brings.
+    fn loosened(cmd: &clap::Command) -> clap::Command {
+        let mut c = cmd
+            .clone()
+            .subcommand_required(false)
+            .arg_required_else_help(false)
+            .mut_args(|a| a.required(false));
+        let groups: Vec<String> = cmd.get_groups().map(|g| g.get_id().to_string()).collect();
+        for g in groups {
+            c = c.mut_group(g, |g| g.required(false));
+        }
+        c
+    }
+
+    /// The args a parse of `argv` reports missing; empty when it reports none.
+    fn missing(c: &clap::Command, argv: &[&str]) -> std::collections::BTreeSet<String> {
+        use clap::error::{ContextKind, ContextValue, ErrorKind};
+        let Err(e) = c.clone().try_get_matches_from(argv) else {
+            return Default::default();
+        };
+        if e.kind() != ErrorKind::MissingRequiredArgument {
+            return Default::default();
+        }
+        match e.get(ContextKind::InvalidArg) {
+            Some(ContextValue::Strings(v)) => v.iter().cloned().collect(),
+            Some(ContextValue::String(v)) => [v.clone()].into(),
+            other => panic!("missing-argument error without its args: {other:?}"),
+        }
+    }
+
+    /// Notes from parsing with `arg` alone on the loosened `probe`: which
+    /// samples its value parser accepts, and what else it requires.
+    fn probe_arg(probe: &clap::Command, arg: &clap::Arg) -> Vec<String> {
+        use clap::error::ErrorKind;
+        let Some(long) = arg.get_long() else {
+            return vec![];
+        };
+        let mut notes = Vec::new();
+        let form = if arg.get_action().takes_values() {
+            let accepted: Vec<&str> = SAMPLES
+                .iter()
+                .copied()
+                .filter(|s| {
+                    let r = probe
+                        .clone()
+                        .try_get_matches_from(["p", &format!("--{long}={s}")]);
+                    !matches!(
+                        r.map_err(|e| e.kind()),
+                        Err(ErrorKind::InvalidValue | ErrorKind::ValueValidation)
+                    )
+                })
+                .collect();
+            let shown: Vec<&str> = accepted
+                .iter()
+                .map(|s| if s.is_empty() { "''" } else { s })
+                .collect();
+            notes.push(format!(
+                "accepts={}",
+                if shown.is_empty() {
+                    "none".to_string()
+                } else {
+                    shown.join(",")
+                }
+            ));
+            let value = accepted.first().map(|s| s.to_string()).or_else(|| {
+                arg.get_possible_values()
+                    .first()
+                    .map(|v| v.get_name().to_string())
+            });
+            match value {
+                Some(v) => format!("--{long}={v}"),
+                None => return notes,
+            }
+        } else {
+            format!("--{long}")
+        };
+        let baseline = missing(probe, &["p"]);
+        let needs: Vec<String> = missing(probe, &["p", &form])
+            .difference(&baseline)
+            .cloned()
+            .collect();
+        if !needs.is_empty() {
+            notes.push(format!("requires={}", needs.join(",")));
+        }
+        notes
+    }
+
+    fn describe_arg(
+        cmd: &clap::Command,
+        probe: &clap::Command,
+        groups: &[clap::ArgGroup],
+        arg: &clap::Arg,
+    ) -> String {
         let mut s = match (arg.get_long(), arg.get_short()) {
             (Some(l), Some(c)) => format!("--{l} -{c}"),
             (Some(l), None) => format!("--{l}"),
@@ -3156,6 +3268,25 @@ mod cli_surface {
         if !conflicts.is_empty() {
             notes.push(format!("conflicts={}", conflicts.join(",")));
         }
+        // A group that allows several members and is not required constrains
+        // nothing (clap derive adds one per struct); anything using it as a
+        // target shows on that arg instead.
+        for g in groups {
+            let mut g = g.clone();
+            let (multiple, required) = (g.is_multiple(), g.is_required_set());
+            if !g.get_args().any(|id| id == arg.get_id()) || (multiple && !required) {
+                continue;
+            }
+            let mut note = format!("group={}", g.get_id());
+            if multiple {
+                note += "(multiple)";
+            }
+            if required {
+                note += "(required)";
+            }
+            notes.push(note);
+        }
+        notes.extend(probe_arg(probe, arg));
         if notes.is_empty() {
             s
         } else {
@@ -3178,13 +3309,21 @@ mod cli_surface {
         }
         out.push_str(&line);
         out.push('\n');
+        let probe = loosened(cmd);
+        // `#[arg(group = ..)]` groups exist only once the command is built.
+        let mut built = cmd.clone();
+        built.build();
+        let groups: Vec<clap::ArgGroup> = built.get_groups().cloned().collect();
         for arg in cmd.get_arguments() {
             // Built-ins, and `--synthetic`: the only flag a feature adds, so
             // every build describes the same surface.
             if matches!(arg.get_id().as_str(), "help" | "version" | "synthetic") {
                 continue;
             }
-            out.push_str(&format!("    {}\n", describe_arg(cmd, arg)));
+            out.push_str(&format!(
+                "    {}\n",
+                describe_arg(cmd, &probe, &groups, arg)
+            ));
         }
         for sub in cmd.get_subcommands() {
             describe(sub, &format!("{path} "), out);
