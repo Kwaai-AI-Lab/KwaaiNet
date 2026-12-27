@@ -74,6 +74,9 @@ pub async fn run_node(
     } else {
         NodeIdentity::load_or_create().context("loading node identity")?
     };
+    // The daemon's RAG writes record this identity as a local tenant's
+    // owner; they never load or create a key of their own.
+    grpc_handle.attach_identity(node_identity.peer_id);
     let node_did = node_identity.did();
     info!("Node DID: {}", node_did);
 

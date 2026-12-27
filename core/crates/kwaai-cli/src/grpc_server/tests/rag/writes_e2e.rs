@@ -192,6 +192,9 @@ struct Bed {
     port: u16,
     embed: String,
     grpc: GrpcServerHandle,
+    /// The identity the bed's node runs with, attached as the node does at
+    /// start. In memory only: the home holds no identity.key.
+    peer: libp2p::PeerId,
     // Drop order: the server goes before the env guard, so its files under
     // the temporary home are cleaned up while that home is still current.
     _ollama: OllamaGuard,
@@ -217,6 +220,10 @@ impl Bed {
         let ollama = OllamaGuard::set(&embed);
         let port = ephemeral_port();
         let grpc = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+        let peer = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        grpc.attach_identity(peer);
         let up = wait_for(Duration::from_secs(5), || tcp_accepting(port)).await;
         assert!(up, "the daemon never came up on 127.0.0.1:{port}");
         Self {
@@ -224,6 +231,7 @@ impl Bed {
             port,
             embed,
             grpc,
+            peer,
             _ollama: ollama,
             _env: env,
             _serial: serial,
@@ -1968,6 +1976,109 @@ async fn a_half_closed_session_still_gets_its_uploaded_ingest() {
     assert_eq!(
         bed.status().await,
         vec![(KB.to_string(), vec![("handbook.txt".to_string(), 9)])]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// the node's identity
+// ---------------------------------------------------------------------------
+
+/// The owner a KB's local tenant records, read straight from its store.
+async fn tenant_owner(data_dir: &Path, tenant: uuid::Uuid) -> Option<String> {
+    let db = kwaai_storage::StorageDb::open(data_dir).expect("open the KB's store");
+    kwaai_storage::TenantManager::new(db)
+        .get(tenant)
+        .await
+        .expect("read the tenant")
+        .map(|t| t.peer_id)
+}
+
+/// On a home with no identity.key, the daemon's RAG writes record the
+/// identity the node runs with — attached at start, never loaded from disk —
+/// as the owner of a KB's tenant: at init, and when reembed-vectors restores
+/// a tenant record the store lost. No key is ever created.
+#[tokio::test(flavor = "multi_thread")]
+async fn rag_writes_record_the_nodes_identity_and_never_create_a_key() {
+    let bed = Bed::new().await;
+    let key = bed.home().join("identity.key");
+    // The probe looks where a created key would land.
+    assert_eq!(crate::identity::NodeIdentity::key_file_path(), key);
+    assert!(!key.exists(), "the bed's home already holds a key");
+
+    bed.init_and_ingest().await;
+    let data_dir = bed.home().join("rag").join(KB);
+    let (_, tenant) = crate::rag_cmd::load_rag_config_for(KB).expect("the KB's config");
+    assert_eq!(
+        tenant_owner(&data_dir, tenant).await,
+        Some(bed.peer.to_base58()),
+        "init recorded another owner"
+    );
+    assert!(!key.exists(), "init created an identity key");
+
+    // Lose the tenant record; reembed-vectors restores it.
+    let db = kwaai_storage::StorageDb::open(&data_dir).unwrap();
+    kwaai_storage::TenantManager::new(db)
+        .delete(tenant)
+        .await
+        .expect("delete the tenant record");
+    assert_eq!(tenant_owner(&data_dir, tenant).await, None);
+    let o = bed.cli(&["rag", "reembed-vectors", "--kb", KB]).await;
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("Tenant record missing"),
+        "the restore path did not run: {}",
+        text(&o)
+    );
+    assert_eq!(
+        tenant_owner(&data_dir, tenant).await,
+        Some(bed.peer.to_base58()),
+        "the restored tenant records another owner"
+    );
+    assert!(!key.exists(), "the tenant restore created an identity key");
+}
+
+/// Before the node has attached its identity (and with no swarm), a write
+/// that must record an owner is refused as UNAVAILABLE — the daemon does not
+/// fall back to loading, or creating, a key of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_identity_attached_rag_init_is_refused_and_creates_no_key() {
+    let _serial = TEST_LOCK.lock().await;
+    let embed = spawn_fake_embedder().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _env = EnvGuard::set(tmp.path());
+    let _ollama = OllamaGuard::set(&embed);
+    let key = tmp.path().join("identity.key");
+    assert_eq!(crate::identity::NodeIdentity::key_file_path(), key);
+    let port = ephemeral_port();
+    let _grpc = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+    assert!(wait_for(Duration::from_secs(5), || tcp_accepting(port)).await);
+
+    let mut rpc = RpcClient::connect_with(&Locator {
+        home: tmp.path().to_path_buf(),
+        port_override: Some(port),
+    })
+    .await
+    .expect("connect");
+    let e = within(
+        "rag_init with no identity",
+        rpc.call(client_frame::Body::RagInit(RagInitRequest {
+            kb: KB.into(),
+            ..Default::default()
+        })),
+    )
+    .await
+    .expect_err("init must wait for the node's identity");
+    match &e {
+        RpcError::Op { code, message } => {
+            assert_eq!(*code, ErrorCode::Unavailable, "{message}");
+            assert!(message.contains("identity is not loaded yet"), "{message}");
+        }
+        other => panic!("expected UNAVAILABLE, got {other:?}"),
+    }
+    assert!(!key.exists(), "the daemon created an identity key");
+    assert!(
+        !tmp.path().join("rag").join(KB).exists(),
+        "the refused init wrote the KB"
     );
 }
 
