@@ -517,6 +517,19 @@ impl MediaManager {
             .and_then(|t| t.trim().parse().ok())
     }
 
+    /// Writes the port whole (temp file, then rename): never a prefix of it.
+    #[cfg_attr(not(voice), allow(dead_code))]
+    pub fn write_port(&self, port: u16) -> std::io::Result<()> {
+        let tmp = self.port_file.with_extension("port.tmp");
+        std::fs::write(&tmp, port.to_string())?;
+        std::fs::rename(&tmp, &self.port_file)
+    }
+
+    #[cfg_attr(not(voice), allow(dead_code))]
+    pub fn remove_port(&self) {
+        let _ = std::fs::remove_file(&self.port_file);
+    }
+
     /// Removes the PID, port and token files.
     pub fn clear(&self) {
         for f in [&self.pid_file, &self.port_file, &self.token_file] {

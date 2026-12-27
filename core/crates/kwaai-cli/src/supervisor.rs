@@ -149,6 +149,8 @@ struct ChildSpec {
     log: &'static str,
     /// Stops the instance its PID file names, if one is running.
     stop_orphan: fn() -> bool,
+    /// Runs when the child exits on its own, before the restart backoff.
+    on_exit: fn(),
 }
 
 const SHARD: ChildSpec = ChildSpec {
@@ -162,6 +164,7 @@ const SHARD: ChildSpec = ChildSpec {
             true
         }
     },
+    on_exit: || {},
 };
 const MEDIA: ChildSpec = ChildSpec {
     name: "media serve",
@@ -174,6 +177,9 @@ const MEDIA: ChildSpec = ChildSpec {
             true
         }
     },
+    // A crash skips the child's own cleanup: its port is free for anyone to
+    // bind until the restart, so no relay may read it in the meantime.
+    on_exit: || crate::daemon::MediaManager::new().clear(),
 };
 const STORAGE: ChildSpec = ChildSpec {
     name: "storage serve",
@@ -186,6 +192,7 @@ const STORAGE: ChildSpec = ChildSpec {
             true
         }
     },
+    on_exit: || {},
 };
 
 /// Handle on the running children. Dropping it without `shutdown` stops them
@@ -295,6 +302,7 @@ async fn supervise(spec: &'static ChildSpec, stop: watch::Receiver<bool>) {
 
         tokio::select! {
             status = child.wait() => {
+                (spec.on_exit)();
                 let ran = started.elapsed();
                 backoff = if ran >= STABLE_AFTER { BACKOFF_MIN } else { (backoff * 2).min(BACKOFF_MAX) };
                 warn!(
@@ -640,5 +648,34 @@ mod tests {
             assert!(s.tasks.is_empty());
             s.shutdown().await;
         });
+    }
+
+    /// A media child that crashes leaves its port free for anyone to bind:
+    /// its exit must take the port and token files with it.
+    #[test]
+    fn media_exit_clears_the_port_and_token() {
+        let _env_lock = crate::config::HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("KWAAINET_HOME");
+        std::env::set_var("KWAAINET_HOME", tmp.path());
+
+        let m = crate::daemon::MediaManager::new();
+        m.write_pid(1);
+        m.write_port(4242).unwrap();
+        std::fs::write(&m.token_file, "t").unwrap();
+        assert_eq!(m.read_port(), Some(4242));
+        (MEDIA.on_exit)();
+        let left: Vec<_> = [&m.pid_file, &m.port_file, &m.token_file]
+            .into_iter()
+            .filter(|f| f.exists())
+            .collect();
+
+        match prev {
+            Some(v) => std::env::set_var("KWAAINET_HOME", v),
+            None => std::env::remove_var("KWAAINET_HOME"),
+        }
+        assert!(left.is_empty(), "left behind: {left:?}");
     }
 }

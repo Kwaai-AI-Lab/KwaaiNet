@@ -52,11 +52,14 @@ async fn connect() -> Result<Client, (ErrorCode, String)> {
         )
     };
     let mgr = crate::daemon::MediaManager::new();
+    // Token before port. A worker removes the port file before it writes a
+    // new token, so a token from the current worker is never paired with a
+    // stale port; a stale token sent to a stale port is already dead.
+    let token = kwaai_rpc::auth::read_token_file(&mgr.token_file)
+        .map_err(|e| unavailable(format!("token: {e}")))?;
     let port = mgr
         .read_port()
         .ok_or_else(|| unavailable("no port file".into()))?;
-    let token = kwaai_rpc::auth::read_token_file(&mgr.token_file)
-        .map_err(|e| unavailable(format!("token: {e}")))?;
     let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
         .map_err(|e| unavailable(e.to_string()))?
         .connect()

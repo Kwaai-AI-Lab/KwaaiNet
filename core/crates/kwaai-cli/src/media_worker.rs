@@ -461,6 +461,9 @@ fn audio_out(pcm: &[i16], rate: u32, samples_before: u64) -> WorkerOut {
 
 pub async fn serve(media: MediaConfig) -> Result<()> {
     let mgr = crate::daemon::MediaManager::new();
+    // A port file a crashed predecessor left names a freed port anyone on
+    // this machine may now hold; no relay may dial it again.
+    mgr.remove_port();
     crate::supervisor::watch_parent_from_start();
     mgr.write_pid(std::process::id());
 
@@ -489,8 +492,9 @@ pub async fn serve(media: MediaConfig) -> Result<()> {
     let token = kwaai_rpc::auth::generate().context("generating media worker token")?;
     kwaai_rpc::auth::write_token_file(&mgr.token_file, &token)
         .context("writing media worker token")?;
-    // Port last: a relay that can read it can also read the token.
-    std::fs::write(&mgr.port_file, port.to_string()).context("writing media worker port")?;
+    // Port last, and only after the old one was removed above: a relay reads
+    // the token first, so a token from this run is never paired with an old port.
+    mgr.write_port(port).context("writing media worker port")?;
     info!("media worker listening on 127.0.0.1:{port}");
 
     let svc = MediaWorkerServer::with_interceptor(
