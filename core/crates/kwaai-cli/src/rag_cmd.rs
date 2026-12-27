@@ -380,11 +380,16 @@ pub(crate) struct InitOutcome {
 ///
 /// `progress` is invoked with short status strings at the points the CLI
 /// used to print them inline, so the CLI's output ordering is unchanged.
+///
+/// `local_peer_id` is recorded as the owner of a new local tenant. The
+/// caller (the daemon) passes the identity the node runs with; init never
+/// loads or creates a key itself.
 #[cfg(feature = "storage")]
 pub(crate) async fn init_kb(
     name: &str,
     embed_model: String,
     rag_dir: Option<std::path::PathBuf>,
+    local_peer_id: libp2p::PeerId,
     progress: impl Fn(&str),
 ) -> Result<InitOutcome> {
     crate::config::validate_kb_name(name)?;
@@ -461,7 +466,6 @@ pub(crate) async fn init_kb(
         .await
         .context("opening local vector store")?;
     let tm = kwaai_storage::TenantManager::new(db);
-    let local_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
     let info = tm
         .create(
             &local_peer_id.to_base58(),

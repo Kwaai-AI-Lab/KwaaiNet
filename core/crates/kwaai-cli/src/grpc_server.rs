@@ -122,6 +122,11 @@ pub struct KwaaiNetService {
     /// This node's own hivemind DHT store, filled in alongside `net`. Late-bound
     /// for the same reason, and empty means the same two things.
     dht: Arc<RwLock<Option<DHTStorage>>>,
+    /// This node's peer id, as the node loaded it (`--identity-key` or the
+    /// default key). Late-bound like `net`: the node loads its identity
+    /// just after this service binds. The daemon never loads or creates a
+    /// key itself — a fresh or relocated home must not grow a stray one.
+    identity: IdentitySlot,
     /// Captured at service construction so StatusReply.uptime_secs can
     /// report a process-level uptime without a separate clock.
     started_at: Instant,
@@ -172,20 +177,28 @@ struct RagShared {
     /// The node's swarm, for writes into a KB outsourced to an Eve over P2P.
     /// The same late-bound slot as [`KwaaiNetService::net`].
     net: Arc<RwLock<Option<NetworkHandle>>>,
+    /// The node's peer id, recorded as the owner of a KB's local tenant.
+    /// The same late-bound slot as [`KwaaiNetService::identity`].
+    identity: IdentitySlot,
     /// What destroy did to the store cache and the disk, in order, so a test
     /// can check that the cached store is gone before any file is.
     #[cfg(test)]
     events: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+/// See [`KwaaiNetService::identity`].
+type IdentitySlot = Arc<std::sync::RwLock<Option<libp2p::PeerId>>>;
+
 impl KwaaiNetService {
     pub fn new(config: KwaaiNetConfig) -> Self {
         let net: Arc<RwLock<Option<NetworkHandle>>> = Arc::new(RwLock::new(None));
+        let identity: IdentitySlot = Arc::default();
         Self {
             config: Arc::new(config),
             inference: Arc::new(Mutex::new(None)),
             net: net.clone(),
             dht: Arc::new(RwLock::new(None)),
+            identity: identity.clone(),
             started_at: Instant::now(),
             conversations: Arc::default(),
             #[cfg(feature = "rag")]
@@ -196,6 +209,7 @@ impl KwaaiNetService {
                 upload_slots: Arc::new(tokio::sync::Semaphore::new(RAG_MAX_UPLOADS)),
                 writers: Arc::default(),
                 net,
+                identity,
                 #[cfg(test)]
                 events: Arc::default(),
             },
@@ -1053,6 +1067,20 @@ impl Drop for DestroyGuard {
 
 #[cfg(feature = "rag")]
 impl RagShared {
+    /// This node's peer id: the identity the node attached, else its
+    /// swarm's. Never loaded from disk here, so no key is ever created.
+    async fn local_peer(&self) -> Result<libp2p::PeerId> {
+        if let Some(peer) = *self.identity.read().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(peer);
+        }
+        if let Some(net) = self.net.read().await.as_ref() {
+            return Ok(net.peer_id());
+        }
+        anyhow::bail!(
+            "this node's identity is not loaded yet (it is still starting); retry in a moment"
+        )
+    }
+
     /// Register a write into `kb`, unless it is being destroyed.
     fn begin_write(&self, kb: &str) -> Result<WriteGuard> {
         let mut map = self.writers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1280,7 +1308,10 @@ fn classify_rag_error(msg: &str) -> ErrorCode {
         return ErrorCode::NotFound;
     }
     // A write that would interleave with a destroy of the same KB: retry.
-    if msg.contains("write(s) in flight") || msg.contains("is being destroyed") {
+    if msg.contains("write(s) in flight")
+        || msg.contains("is being destroyed")
+        || msg.contains("identity is not loaded yet")
+    {
         return ErrorCode::Unavailable;
     }
     // Caller-supplied arguments we rejected before touching any store,
@@ -1533,8 +1564,12 @@ fn spawn_session_rag_init(
         // the corpus, run on the blocking pool inside it. Its status lines
         // are the CLI's: "Probing…" is informational, anything else a
         // warning. They are sent once it returns, before the outcome.
+        let peer = match rag.local_peer().await {
+            Ok(peer) => peer,
+            Err(e) => return send_rag_error(id, &e, &out_tx).await,
+        };
         let lines = std::sync::Mutex::new(Vec::<String>::new());
-        let outcome = crate::rag_cmd::init_kb(&kb, embed_model, rag_dir, |line| {
+        let outcome = crate::rag_cmd::init_kb(&kb, embed_model, rag_dir, peer, |line| {
             info!(kb = %kb, "{line}");
             lines
                 .lock()
@@ -3149,7 +3184,7 @@ async fn reopen_with_tenant(
         .context("opening local vector store")?;
     let tm = kwaai_storage::TenantManager::new(db.clone());
     let restored = if tm.get(tenant_id).await?.is_none() {
-        let peer = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+        let peer = rag.local_peer().await?;
         tm.create_with_id(
             tenant_id,
             &peer.to_base58(),
@@ -5570,6 +5605,7 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
     let svc_state = KwaaiNetService::new(config);
     let net_slot = svc_state.net.clone();
     let dht_slot = svc_state.dht.clone();
+    let identity_slot = svc_state.identity.clone();
     #[cfg(all(test, feature = "rag"))]
     let rag_state = svc_state.rag.clone();
     let token = kwaai_rpc::auth::generate().context("generating gRPC token")?;
@@ -5655,6 +5691,7 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
             shutdown_unix: Some(shutdown_unix_tx),
             net: net_slot,
             dht: dht_slot,
+            identity: identity_slot,
             #[cfg(all(test, feature = "rag"))]
             rag: rag_state,
             port_file,
@@ -5668,6 +5705,7 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
             shutdown_tcp,
             net: net_slot,
             dht: dht_slot,
+            identity: identity_slot,
             #[cfg(all(test, feature = "rag"))]
             rag: rag_state,
             port_file,
@@ -5777,6 +5815,8 @@ pub struct GrpcServerHandle {
     net: Arc<RwLock<Option<NetworkHandle>>>,
     /// The service's DHT-store slot; see [`GrpcServerHandle::attach_dht_storage`].
     dht: Arc<RwLock<Option<DHTStorage>>>,
+    /// The service's identity slot; see [`GrpcServerHandle::attach_identity`].
+    identity: IdentitySlot,
     /// The service's RAG state, so a test can see its store cache, writes in
     /// flight and destroy's order of work.
     #[cfg(all(test, feature = "rag"))]
@@ -5797,6 +5837,14 @@ impl GrpcServerHandle {
     /// "unsupported" distinguishable from "still starting".
     pub async fn attach_network(&self, handle: NetworkHandle) {
         *self.net.write().await = Some(handle);
+    }
+
+    /// Hand this node's peer id to the gRPC service, as the node loaded it.
+    /// What a RAG write records as the owner of a local tenant; until it is
+    /// attached (and no swarm is), such a write is refused, never served
+    /// with a key the daemon would have to load or create on its own.
+    pub fn attach_identity(&self, peer: libp2p::PeerId) {
+        *self.identity.write().unwrap_or_else(|e| e.into_inner()) = Some(peer);
     }
 
     /// Hand this node's DHT store to the gRPC service, so the records op can
@@ -7344,6 +7392,12 @@ pub(crate) mod tests {
         async fn spawn_test_server() -> (GrpcServerHandle, u16) {
             let port = ephemeral_port();
             let handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+            // As the node does at start: an identity in memory, no key file.
+            handle.attach_identity(
+                libp2p::identity::Keypair::generate_ed25519()
+                    .public()
+                    .to_peer_id(),
+            );
             // The TCP bind happens on a spawned task, so the listener is not
             // up yet when `spawn_on_tcp_port` returns. `round_trip` connects
             // immediately, and would see ConnectionRefused without this.

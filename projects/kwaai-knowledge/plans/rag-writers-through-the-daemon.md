@@ -99,6 +99,20 @@ holds. `rag_destroy` is its own frame and does not overload `rag_delete`.
 - `connect-eve` still writes config locally. The daemon reads config on each
   operation, so it picks the change up.
 
+## The node's identity
+
+A KB's local tenant records an owner peer id: at `init`, and again when
+`reembed-vectors` restores a tenant record the store lost. The daemon uses
+the identity the node itself loaded at start (`--identity-key`, or the
+default key), which `node.rs` attaches to the gRPC service right after
+loading it (`GrpcServerHandle::attach_identity`). Failing that, it uses the
+swarm's peer id. The daemon never loads or creates a key. Before the
+identity is attached (a moment during start-up, with no swarm yet), such a
+write is refused with `UNAVAILABLE`. So a fresh or relocated
+`KWAAINET_HOME`, or a node running on a bootstrap key from elsewhere, never
+grows a stray `identity.key` or records the wrong owner. `rag_cmd::init_kb`
+now takes the peer id as a parameter.
+
 ## Seams left for T0
 
 The daemon's RAG handlers read config through `rag_cmd::load_rag_config_for`,
