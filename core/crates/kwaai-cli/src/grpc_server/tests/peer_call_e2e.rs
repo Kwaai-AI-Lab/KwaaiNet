@@ -43,10 +43,13 @@ struct Swarm {
 }
 
 fn swarm() -> Swarm {
+    swarm_with(NetworkConfig::for_tests())
+}
+
+fn swarm_with(config: NetworkConfig) -> Swarm {
     let keypair = Keypair::generate_ed25519();
     let id = keypair.public().to_peer_id();
-    let (handle, task) =
-        NetworkService::spawn(NetworkConfig::for_tests(), keypair).expect("swarm starts");
+    let (handle, task) = NetworkService::spawn(config, keypair).expect("swarm starts");
     Swarm {
         handle,
         id,
@@ -955,4 +958,192 @@ async fn a_reset_during_concurrent_recording_is_not_lost() {
         &crate::reputation::ReputationStore::load(),
         "reputation.json",
     );
+}
+
+// ---------------------------------------------------------------------------
+// vpk bench across two NATs, through the bootstrap relay
+// ---------------------------------------------------------------------------
+
+/// The bed's `vpk bench` node-f → node-g case, in one process: both nodes are
+/// private and hold reservations on one public relay that is also their DHT
+/// bootstrap. The daemon (f) has never met the Eve (g) and is given no address
+/// for it. Loopback listeners are never tabled, so the only route the
+/// daemon's routed dial can find is g's circuit through the relay, which is
+/// the relay fallback the bed exercises across real NATs.
+///
+/// The bench itself is `vpk bench`'s: its corpus and queries, its storage
+/// RPCs through the CLI's `GrpcPeer`, its sharded search, and its recall
+/// against a local store holding the same corpus.
+///
+/// What this cannot show is real NAT behaviour (port mapping, hole-punch
+/// timing over the internet). DCUtR may upgrade the connection to direct on
+/// loopback, as it would where hole punching works; the test checks that the
+/// first connection went through the relay either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn vpk_bench_between_two_natted_nodes_through_a_relay_has_full_recall() {
+    use crate::storage_rpc::*;
+    use crate::vpk_bench::{gen_corpus, gen_query_vecs, search_sharded, EveShard};
+    use kwaai_storage::{StorageDb, TenantManager, VectorStore};
+
+    let _serial = TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _env = EnvGuard::set(tmp.path());
+
+    // The bootstrap relay: public, at an address it declares, as a relay
+    // operator configures one.
+    let relay_listen = format!("/ip4/127.0.0.1/tcp/{}", ephemeral_port());
+    let relay = swarm_with(NetworkConfig {
+        listen_addrs: vec![relay_listen.clone()],
+        relay_server: true,
+        external_addr: Some(relay_listen.clone()),
+        ..NetworkConfig::for_tests()
+    });
+    let relay_addr = format!("{relay_listen}/p2p/{}", relay.id);
+
+    // node-g (the Eve) and node-f (the daemon): private from the start, with
+    // the relay as their only way in.
+    let natted = || NetworkConfig {
+        force_private: true,
+        trusted_relays: vec![relay_addr.clone()],
+        ..NetworkConfig::for_tests()
+    };
+    let g = swarm_with(natted());
+    let f = swarm_with(natted());
+    for (name, node) in [("g", &g), ("f", &f)] {
+        within(&format!("{name}'s reservation on the relay"), async {
+            loop {
+                let addrs = node.handle.listen_addrs().await.unwrap_or_default();
+                if addrs.iter().any(kwaai_p2p::is_circuit) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        within(
+            &format!("{name} joins the DHT at the relay"),
+            node.handle.connect_peer(&relay_addr),
+        )
+        .await
+        .expect("dial the bootstrap");
+    }
+
+    let db = StorageDb::open(&tmp.path().join("eve")).expect("eve db");
+    // Room for the 2048 MB tenant `vpk bench` asks each Eve for.
+    let h = make_storage_rpc_handler(db, 4.0, g.id.to_base58());
+    g.handle
+        .add_unary_handler(STORAGE_PROTO, move |d| {
+            let fut = h(d);
+            async move { fut.await.map_err(|e| e.to_string()) }
+        })
+        .await
+        .expect("g serves storage");
+
+    let port = ephemeral_port();
+    let grpc = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+    grpc.attach_network(f.handle.clone()).await;
+    let loc = Locator {
+        home: tmp.path().to_path_buf(),
+        port_override: Some(port),
+    };
+    let daemon = GrpcPeer::connect_with(&loc).await.expect("GrpcPeer");
+    let my_peer_id = daemon.local_peer_id().await.expect("daemon id");
+    assert_eq!(my_peer_id, f.id);
+
+    let f_to_g = || async {
+        f.handle
+            .network_snapshot()
+            .await
+            .expect("snapshot")
+            .peers
+            .into_iter()
+            .filter(|p| p.peer_id == g.id)
+            .collect::<Vec<_>>()
+    };
+    assert!(f_to_g().await.is_empty(), "f must not have met g yet");
+
+    // vpk bench's parameters at its smallest scale.
+    let (n, dim, top_k, n_queries, batch) = (1000usize, 32usize, 10usize, 20usize, 250usize);
+    let corpus = gen_corpus(0xdead_beef_cafe_u64, n, dim);
+    let queries = gen_query_vecs(0xcafe_f00d_dead_u64, n_queries, dim);
+
+    // The local reference.
+    let local_db = StorageDb::open(&tmp.path().join("local")).expect("local db");
+    let local_vs = VectorStore::new(local_db.clone());
+    let local_tid = TenantManager::new(local_db)
+        .create(&my_peer_id.to_base58(), 8192, Some("bench-local"), dim)
+        .await
+        .expect("local tenant")
+        .tenant_id;
+    for chunk in corpus.chunks(batch) {
+        local_vs
+            .upload(local_tid, chunk)
+            .await
+            .expect("local upload");
+    }
+
+    // The shard on g, created through the daemon's routed dial.
+    let info = within(
+        "create tenant on g through the relay",
+        rpc_create_tenant(
+            &daemon,
+            &g.id,
+            CreateTenantPayload {
+                peer_id: my_peer_id.to_base58(),
+                capacity_limit_mb: 2048,
+                display_name: Some("bench-s0-0".into()),
+                vector_dimension: dim,
+            },
+        ),
+    )
+    .await
+    .expect("create tenant");
+
+    // The first connection f made to g went through the relay: either it is
+    // still the circuit, or DCUtR upgraded it from one.
+    let conns = f_to_g().await;
+    assert!(
+        conns
+            .iter()
+            .any(|p| kwaai_p2p::is_circuit(&p.addr) || p.dcutr),
+        "f reached g without the relay: {:?}",
+        conns.iter().map(|p| (&p.addr, p.dcutr)).collect::<Vec<_>>()
+    );
+
+    let shards = vec![EveShard {
+        peer_id: g.id,
+        tenant_id: info.tenant_id,
+        client: Arc::new(tokio::sync::Mutex::new(daemon.clone())),
+    }];
+    for chunk in corpus.chunks(batch) {
+        let uploaded = within(
+            "upload to g",
+            rpc_upload_vectors(&daemon, &g.id, info.tenant_id, chunk.to_vec()),
+        )
+        .await
+        .expect("upload");
+        assert_eq!(uploaded, chunk.len());
+    }
+
+    let mut recall_sum = 0.0f64;
+    for q in &queries {
+        let local: std::collections::HashSet<i64> = local_vs
+            .search(local_tid, q, top_k)
+            .await
+            .expect("local search")
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(local.len(), top_k);
+        let remote = within("sharded search", search_sharded(&shards, q, top_k))
+            .await
+            .expect("sharded search");
+        let hits = remote.iter().filter(|r| local.contains(&r.id)).count();
+        recall_sum += hits as f64 / top_k as f64;
+    }
+    let recall_pct = recall_sum / n_queries as f64 * 100.0;
+    assert_eq!(recall_pct, 100.0, "recall@{top_k} over {n_queries} queries");
+
+    drop(grpc);
+    drop(relay);
 }
