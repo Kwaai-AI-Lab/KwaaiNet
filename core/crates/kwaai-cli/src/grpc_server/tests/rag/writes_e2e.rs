@@ -94,6 +94,14 @@ const KB: &str = "chartest";
 /// A per-step cap, so a lost reply fails the test instead of hanging it.
 const STEP: Duration = Duration::from_secs(60);
 
+/// The fixture's bytes in a new file at `to`. Not `fs::copy`: that copies
+/// the fixture's permission bits, and a checkout may hold it read-only,
+/// which a test that later rewrites the file must not inherit.
+fn place_fixture(to: &Path) {
+    std::fs::write(to, std::fs::read(FIXTURE).expect("read the fixture"))
+        .expect("place the fixture");
+}
+
 async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(STEP, f)
         .await
@@ -936,7 +944,7 @@ async fn with_no_daemon_every_writer_fails_clearly_and_writes_nothing() {
     let _serial = TEST_LOCK.lock().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let folder = tempfile::tempdir().expect("sync folder");
-    std::fs::copy(FIXTURE, folder.path().join("a.txt")).unwrap();
+    place_fixture(&folder.path().join("a.txt"));
     {
         // A KB in config, so the commands that read it first get past that.
         let _env = EnvGuard::set(tmp.path());
@@ -1076,7 +1084,7 @@ async fn against_a_daemon_without_the_writer_frames_every_writer_says_too_old() 
     let _serial = TEST_LOCK.lock().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let folder = tempfile::tempdir().expect("sync folder");
-    std::fs::copy(FIXTURE, folder.path().join("a.txt")).unwrap();
+    place_fixture(&folder.path().join("a.txt"));
     {
         let _env = EnvGuard::set(tmp.path());
         save_local_kb(tmp.path(), None);
@@ -1614,8 +1622,8 @@ async fn sync_goes_through_the_daemon_and_the_query_sees_each_pass() {
     assert!(o.status.success(), "{}", text(&o));
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path().to_string_lossy().into_owned();
-    std::fs::copy(FIXTURE, folder.path().join("a.txt")).unwrap();
-    std::fs::copy(FIXTURE, folder.path().join("b.txt")).unwrap();
+    place_fixture(&folder.path().join("a.txt"));
+    place_fixture(&folder.path().join("b.txt"));
 
     let o = bed.cli(&["rag", "sync", &dir, "--kb", KB]).await;
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -1695,7 +1703,7 @@ async fn sigint_between_sync_watch_passes_ends_the_cli() {
     let o = bed.cli(&["rag", "init", "--kb", KB]).await;
     assert!(o.status.success(), "{}", text(&o));
     let folder = tempfile::tempdir().unwrap();
-    std::fs::copy(FIXTURE, folder.path().join("a.txt")).unwrap();
+    place_fixture(&folder.path().join("a.txt"));
     let dir = folder.path().to_string_lossy().into_owned();
 
     let mut cmd = bed.command(&[
