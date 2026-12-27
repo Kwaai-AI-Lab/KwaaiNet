@@ -1,0 +1,5 @@
+  Other nodes visible: 1
+    12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3 → [0, 16)
+
+  ✅ Would serve [16, 32) — fills a genuine gap
+─────────────────────────────────────────────────────────────────────

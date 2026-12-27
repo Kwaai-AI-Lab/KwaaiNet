@@ -642,3 +642,113 @@ mod vpk_discover {
         assert_golden("vpk_discover_json", &text);
     }
 }
+
+// ---------------------------------------------------------------------------
+// shard chain / shard gap (#316 T3)
+// ---------------------------------------------------------------------------
+//
+// These two commands moved from the CLI's own DHT reads to the daemon's
+// `BlockCoverage` op. Their output was compared byte for byte, old binary
+// against new, on a three-node bed (full coverage, an oversized
+// `--total-blocks`, an empty prefix, and `shard gap`); the goldens below were
+// generated from the gRPC-side renderers after that comparison and pin the
+// layout from here on. They are not captures from the control-socket code.
+
+mod shard {
+    use super::*;
+    use crate::shard_client::{entry_from_peer, render_chain, render_gap};
+    use kwaai_rpc::v1::BlockPeer;
+
+    fn block_peer(n: u8, start: u32, end: u32, name: &str, tier: &str) -> BlockPeer {
+        BlockPeer {
+            peer_id: peer(n).to_base58(),
+            start_block: start,
+            end_block: end,
+            public_name: name.into(),
+            throughput: 12.5,
+            trust_score: if tier.is_empty() { 0.0 } else { 0.9 },
+            trust_tier: tier.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Two servers covering 32 blocks between them; one has no trust tier
+    /// (reputation off) and a name long enough to be truncated.
+    fn covering() -> Vec<BlockPeer> {
+        vec![
+            block_peer(2, 0, 16, "alpha", "Verified"),
+            block_peer(3, 16, 32, "bravo-with-a-very-long-public-name", ""),
+        ]
+    }
+
+    #[test]
+    fn chain_full_coverage() {
+        assert_report("shard_chain_full", &render_chain(&covering(), 32));
+    }
+
+    #[test]
+    fn chain_with_more_blocks_than_served_reports_the_gap() {
+        assert_report("shard_chain_oversized", &render_chain(&covering(), 40));
+    }
+
+    #[test]
+    fn chain_with_a_hole_in_the_middle() {
+        let peers = vec![
+            block_peer(2, 0, 10, "alpha", "Verified"),
+            block_peer(3, 20, 32, "bravo", "Known"),
+        ];
+        assert_report("shard_chain_gap", &render_chain(&peers, 32));
+    }
+
+    #[test]
+    fn chain_with_no_servers() {
+        assert_report("shard_chain_empty", &render_chain(&[], 32));
+    }
+
+    /// Out-of-range blocks are clamped, not a panic.
+    #[test]
+    fn chain_clamps_a_range_past_the_total() {
+        let peers = vec![block_peer(2, 8, 64, "alpha", "")];
+        let text = render_chain(&peers, 16).transcript();
+        assert!(text.contains("8/16 blocks covered"), "{text}");
+    }
+
+    fn chain_entries(peers: &[BlockPeer]) -> Vec<crate::shard_cmd::BlockServerEntry> {
+        peers.iter().filter_map(entry_from_peer).collect()
+    }
+
+    #[test]
+    fn gap_first_node_on_the_network() {
+        // Only ourselves in the DHT: not counted as another node.
+        let chain = chain_entries(&[block_peer(1, 0, 16, "me", "")]);
+        assert_report("shard_gap_first", &render_gap(&chain, &peer(1), 32, 16));
+    }
+
+    #[test]
+    fn gap_fills_a_genuine_gap() {
+        let chain = chain_entries(&[block_peer(2, 0, 16, "alpha", "Verified")]);
+        assert_report("shard_gap_genuine", &render_gap(&chain, &peer(1), 32, 16));
+    }
+
+    #[test]
+    fn gap_joins_as_redundant_when_covered() {
+        let chain = chain_entries(&covering());
+        assert_report("shard_gap_redundant", &render_gap(&chain, &peer(1), 32, 16));
+    }
+
+    /// The wire form keeps what routing needs; a bad peer id is dropped.
+    #[test]
+    fn coverage_peers_become_routing_entries() {
+        let mut p = block_peer(2, 4, 8, "alpha", "Verified");
+        p.dial_addrs = vec!["/ip4/192.0.2.2/tcp/8080".into(), "not an addr".into()];
+        let e = entry_from_peer(&p).expect("valid peer");
+        assert_eq!(e.peer_id, peer(2));
+        assert_eq!((e.start_block, e.end_block), (4, 8));
+        assert_eq!(e.trust_score, Some(0.9));
+        assert_eq!(e.dial_addrs.len(), 1);
+        let untiered = entry_from_peer(&block_peer(3, 0, 1, "b", "")).unwrap();
+        assert_eq!(untiered.trust_score, None);
+        p.peer_id = "not-a-peer-id".into();
+        assert!(entry_from_peer(&p).is_none());
+    }
+}

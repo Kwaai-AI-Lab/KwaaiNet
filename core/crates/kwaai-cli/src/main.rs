@@ -50,6 +50,7 @@ mod rpc_client;
 mod run_cmd;
 mod service;
 mod shard_api;
+mod shard_client;
 mod shard_cmd;
 mod status_cmd;
 #[cfg(feature = "storage")]
