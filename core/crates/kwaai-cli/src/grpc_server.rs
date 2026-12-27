@@ -6707,6 +6707,43 @@ mod tests {
         }
     }
 
+    /// A worker that accepts connections and never answers: the op is stuck
+    /// opening. A Cancel must still end it, well before the open timeout.
+    #[tokio::test]
+    async fn media_cancel_ends_an_op_still_opening() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(tmp.path());
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mgr = crate::daemon::MediaManager::new();
+        mgr.write_port(silent.local_addr().unwrap().port()).unwrap();
+        kwaai_rpc::auth::write_token_file(&mgr.token_file, &kwaai_rpc::auth::generate().unwrap())
+            .unwrap();
+        let held = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Ok((c, _)) = silent.accept().await {
+                conns.push(c);
+            }
+        });
+        let port = ephemeral_port();
+        let _handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+        assert!(wait_for(Duration::from_secs(2), || tcp_accepting(port)).await);
+        let (tx, mut inbound) = media_session(port).await;
+
+        send(&tx, 3, stt_open()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        send(&tx, 4, client_frame::Body::Cancel(Cancel { target_id: 3 })).await;
+        let r = tokio::time::timeout(Duration::from_secs(5), replies_for(&mut inbound, 3))
+            .await
+            .expect("the cancel ends the op within 5 s");
+        assert_eq!(
+            error_code(r.last().unwrap()),
+            Some(ErrorCode::Cancelled),
+            "{r:?}"
+        );
+        held.abort();
+    }
+
     /// Starts `media serve` in-process against this test's KWAAINET_HOME.
     #[cfg(voice)]
     async fn start_worker(media: crate::config::MediaConfig) -> tokio::task::JoinHandle<()> {

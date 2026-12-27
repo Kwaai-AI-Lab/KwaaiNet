@@ -6,13 +6,14 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kwaai_rpc::tonic::{self, service::interceptor::InterceptedService, transport::Channel, Code};
 use kwaai_rpc::v1::error::Code as ErrorCode;
 use kwaai_rpc::v1::media_worker_client::MediaWorkerClient;
 use kwaai_rpc::v1::{
-    server_frame, worker_in, worker_out, MediaOpen, MediaStatus, MediaStatusRequest, ServerFrame,
-    WorkerIn, WorkerOut,
+    media_chunk, server_frame, worker_in, worker_out, MediaOpen, MediaStatus, MediaStatusRequest,
+    ServerFrame, WorkerIn, WorkerOut,
 };
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tonic::Status;
@@ -21,6 +22,15 @@ use crate::grpc_server::{done_frame, error_frame};
 
 /// Frames queued for the worker per op: ~6 s of 100 ms microphone chunks.
 const INPUT_QUEUE: usize = 64;
+/// Largest payload one `media_chunk` may carry: 2 s of 16 kHz mono s16.
+/// With both queues full that bounds an op's buffered input near 8 MiB.
+const MAX_CHUNK_BYTES: usize = 64 * 1024;
+/// Text one TTS op may be given in all, across its `media_text` frames.
+const MAX_TTS_TEXT_BYTES: usize = 256 * 1024;
+/// Media ops one Session may have open at once; each holds an engine thread.
+const MAX_OPS_PER_SESSION: usize = 8;
+/// How long the worker has to accept an op before it fails as unavailable.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// TTS sends a sentence per message; allow long ones through.
 const MAX_WORKER_MESSAGE: usize = 16 * 1024 * 1024;
 
@@ -31,6 +41,28 @@ struct Op {
     input: mpsc::Sender<WorkerIn>,
     /// Ends the op with this error; the op's own task reports it.
     abort: Option<oneshot::Sender<(ErrorCode, String)>>,
+    /// The client has sent its end marker: the op needs no more input and
+    /// finishes on its own, even if the Session's inbound side closes.
+    ended: bool,
+    /// `media_text` bytes given to this op so far.
+    text_bytes: usize,
+}
+
+impl Op {
+    fn new(input: mpsc::Sender<WorkerIn>, abort: oneshot::Sender<(ErrorCode, String)>) -> Self {
+        Self {
+            input,
+            abort: Some(abort),
+            ended: false,
+            text_bytes: 0,
+        }
+    }
+
+    fn abort(&mut self, code: ErrorCode, msg: String) {
+        if let Some(abort) = self.abort.take() {
+            let _ = abort.send((code, msg));
+        }
+    }
 }
 
 /// Open media ops on one Session, by op id.
@@ -96,71 +128,74 @@ fn reply(id: u64, out: WorkerOut) -> Option<ServerFrame> {
 pub async fn open(id: u64, open: MediaOpen, ops: MediaOps, out_tx: OutTx, cancels: Cancels) {
     let (input, rx) = mpsc::channel(INPUT_QUEUE);
     let (abort, mut abort_rx) = oneshot::channel();
-    {
+    let refused = {
         let mut map = ops.0.lock().await;
-        if map.contains_key(&id) {
-            let _ = out_tx
-                .send(Ok(error_frame(
-                    id,
-                    ErrorCode::InvalidArgument,
-                    "op id already open",
-                )))
-                .await;
-            return;
+        // The cancel registry is shared with every other op type: a reused
+        // id would replace that op's cancel sender and cancel it silently.
+        if map.contains_key(&id) || cancels.lock().await.contains_key(&id) {
+            Some((
+                ErrorCode::InvalidArgument,
+                format!("op id {id} is already in flight"),
+            ))
+        } else if map.len() >= MAX_OPS_PER_SESSION {
+            Some((
+                ErrorCode::Unavailable,
+                format!("{MAX_OPS_PER_SESSION} media ops already open on this session; retry when one ends"),
+            ))
+        } else {
+            let _ = input.try_send(WorkerIn {
+                body: Some(worker_in::Body::Open(open)),
+            });
+            map.insert(id, Op::new(input, abort));
+            None
         }
-        let _ = input.try_send(WorkerIn {
-            body: Some(worker_in::Body::Open(open)),
-        });
-        map.insert(
-            id,
-            Op {
-                input,
-                abort: Some(abort),
-            },
-        );
+    };
+    if let Some((code, msg)) = refused {
+        let _ = out_tx.send(Ok(error_frame(id, code, &msg))).await;
+        return;
     }
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     cancels.lock().await.insert(id, cancel_tx);
 
     tokio::spawn(async move {
-        let ended = async {
-            let mut client = connect().await?;
-            let mut replies = client
-                .open(tokio_stream::wrappers::ReceiverStream::new(rx))
+        let work = async {
+            let opening = async {
+                let mut client = connect().await?;
+                client
+                    .open(tokio_stream::wrappers::ReceiverStream::new(rx))
+                    .await
+                    .map_err(|s| (code_of(&s), s.message().to_string()))
+            };
+            let mut replies = tokio::time::timeout(OPEN_TIMEOUT, opening)
                 .await
-                .map_err(|s| (code_of(&s), s.message().to_string()))?
+                .map_err(|_| {
+                    (
+                        ErrorCode::Unavailable,
+                        format!("media worker did not accept the op within {OPEN_TIMEOUT:?}"),
+                    )
+                })??
                 .into_inner();
-            // A oneshot must not be polled again once it has resolved.
-            let (mut cancel_live, mut abort_live) = (true, true);
             loop {
-                tokio::select! {
-                    msg = replies.message() => match msg {
-                        Ok(Some(m)) => {
-                            if let Some(f) = reply(id, m) {
-                                if out_tx.send(Ok(f)).await.is_err() {
-                                    return Ok(());
-                                }
+                match replies.message().await {
+                    Ok(Some(m)) => {
+                        if let Some(f) = reply(id, m) {
+                            if out_tx.send(Ok(f)).await.is_err() {
+                                return Ok(());
                             }
                         }
-                        Ok(None) => return Ok(()),
-                        Err(s) => return Err((code_of(&s), s.message().to_string())),
-                    },
-                    r = &mut cancel_rx, if cancel_live => {
-                        cancel_live = false;
-                        if r.is_ok() {
-                            return Err((ErrorCode::Cancelled, "cancelled by client".into()));
-                        }
                     }
-                    why = &mut abort_rx, if abort_live => {
-                        abort_live = false;
-                        if let Ok(why) = why {
-                            return Err(why);
-                        }
-                    }
+                    Ok(None) => return Ok(()),
+                    Err(s) => return Err((code_of(&s), s.message().to_string())),
                 }
             }
-        }
-        .await;
+        };
+        // Cancel and abort apply from the start, while the op is still
+        // opening too. A dropped sender disables its branch.
+        let ended = tokio::select! {
+            r = work => r,
+            Ok(()) = &mut cancel_rx => Err((ErrorCode::Cancelled, "cancelled by client".into())),
+            Ok(why) = &mut abort_rx => Err(why),
+        };
         // Dropping the input sender here ends the worker's stream, which
         // is how a cancel or abort reaches it.
         cancels.lock().await.remove(&id);
@@ -175,25 +210,46 @@ pub async fn open(id: u64, open: MediaOpen, ops: MediaOps, out_tx: OutTx, cancel
 
 /// `media_chunk` / `media_text`: input for an open op. Never waits: a full
 /// queue means the engine has fallen behind real time, which ends the op.
+/// So does input past the size limits.
 pub async fn route(id: u64, body: worker_in::Body, ops: &MediaOps) {
     let mut map = ops.0.lock().await;
     // Input racing the op's end is expected; it has nowhere to go.
     let Some(op) = map.get_mut(&id) else {
         return;
     };
-    let full = match op.input.try_send(WorkerIn { body: Some(body) }) {
-        Ok(()) => false,
-        Err(mpsc::error::TrySendError::Full(_)) => true,
-        // The op is ending; its task reports how.
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
-    };
-    if full {
-        if let Some(abort) = op.abort.take() {
-            let _ = abort.send((
-                ErrorCode::InvalidArgument,
-                format!("media input overran the {INPUT_QUEUE}-chunk queue: the engine is slower than real time"),
-            ));
+    let (end, too_big) = match &body {
+        worker_in::Body::Chunk(c) => {
+            let bytes = match &c.payload {
+                Some(media_chunk::Payload::Data(d)) => d.len(),
+                None => 0,
+            };
+            let too_big = (bytes > MAX_CHUNK_BYTES).then(|| {
+                format!("media_chunk of {bytes} bytes is over the {MAX_CHUNK_BYTES}-byte limit")
+            });
+            (c.end, too_big)
         }
+        worker_in::Body::Text(t) => {
+            op.text_bytes = op.text_bytes.saturating_add(t.text.len());
+            let too_big = (op.text_bytes > MAX_TTS_TEXT_BYTES).then(|| {
+                format!("text-to-speech text is over the {MAX_TTS_TEXT_BYTES}-byte limit per op")
+            });
+            (t.end, too_big)
+        }
+        worker_in::Body::Open(_) => (false, None),
+    };
+    if let Some(msg) = too_big {
+        op.abort(ErrorCode::InvalidArgument, msg);
+        return;
+    }
+    op.ended |= end;
+    match op.input.try_send(WorkerIn { body: Some(body) }) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => op.abort(
+            ErrorCode::InvalidArgument,
+            format!("media input overran the {INPUT_QUEUE}-chunk queue: the engine is slower than real time"),
+        ),
+        // The op is ending; its task reports how.
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
     }
 }
 
@@ -244,13 +300,15 @@ pub async fn status(id: u64, req: MediaStatusRequest, out_tx: OutTx) {
     });
 }
 
-/// The Session ended: ops still open can never receive more input.
+/// The Session's inbound side closed: ops still waiting for input can never
+/// get it. Ops that have their end marker finish and report as usual.
 pub async fn end_session(ops: &MediaOps) {
-    for (_, mut op) in ops.0.lock().await.drain() {
-        if let Some(abort) = op.abort.take() {
-            let _ = abort.send((ErrorCode::Cancelled, "session closed".into()));
+    ops.0.lock().await.retain(|_, op| {
+        if !op.ended {
+            op.abort(ErrorCode::Cancelled, "session closed".into());
         }
-    }
+        op.ended
+    });
 }
 
 #[cfg(test)]
@@ -263,13 +321,7 @@ mod tests {
         let ops = MediaOps::default();
         let (input, _unread) = mpsc::channel(INPUT_QUEUE);
         let (abort, mut abort_rx) = oneshot::channel();
-        ops.0.lock().await.insert(
-            9,
-            Op {
-                input,
-                abort: Some(abort),
-            },
-        );
+        ops.0.lock().await.insert(9, Op::new(input, abort));
         let chunk = || worker_in::Body::Chunk(MediaChunk::default());
 
         for _ in 0..INPUT_QUEUE {
@@ -283,5 +335,126 @@ mod tests {
         let (code, msg) = abort_rx.try_recv().expect("the next chunk aborts the op");
         assert_eq!(code, ErrorCode::InvalidArgument);
         assert!(msg.contains("overran"), "{msg}");
+    }
+
+    type Queue = mpsc::Receiver<WorkerIn>;
+    type AbortRx = oneshot::Receiver<(ErrorCode, String)>;
+
+    /// An op in `ops`; hold the queue to keep it open.
+    fn op_in(ops: &mut HashMap<u64, Op>, id: u64) -> (Queue, AbortRx) {
+        let (input, queue) = mpsc::channel(INPUT_QUEUE);
+        let (abort, abort_rx) = oneshot::channel();
+        ops.insert(id, Op::new(input, abort));
+        (queue, abort_rx)
+    }
+
+    fn audio(bytes: usize, end: bool) -> worker_in::Body {
+        worker_in::Body::Chunk(MediaChunk {
+            end,
+            payload: Some(media_chunk::Payload::Data(vec![0; bytes])),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn closing_the_session_spares_ops_that_have_their_end() {
+        let ops = MediaOps::default();
+        let ((_q1, mut finished), (_q2, mut waiting)) = {
+            let mut map = ops.0.lock().await;
+            (op_in(&mut map, 1), op_in(&mut map, 2))
+        };
+        route(1, audio(3200, true), &ops).await;
+        route(2, audio(3200, false), &ops).await;
+
+        end_session(&ops).await;
+        assert!(
+            finished.try_recv().is_err(),
+            "an op with its end marker must finish, not be cancelled"
+        );
+        let (code, msg) = waiting
+            .try_recv()
+            .expect("an op still waiting is cancelled");
+        assert_eq!(code, ErrorCode::Cancelled);
+        assert_eq!(msg, "session closed");
+        let left: Vec<u64> = ops.0.lock().await.keys().copied().collect();
+        assert_eq!(left, [1], "the ended op stays until its task removes it");
+    }
+
+    #[tokio::test]
+    async fn oversized_input_aborts_the_op() {
+        let ops = MediaOps::default();
+        let ((_q1, mut chunk_op), (_q2, mut text_op)) = {
+            let mut map = ops.0.lock().await;
+            (op_in(&mut map, 1), op_in(&mut map, 2))
+        };
+        route(1, audio(MAX_CHUNK_BYTES, false), &ops).await;
+        assert!(chunk_op.try_recv().is_err(), "at the limit is allowed");
+        route(1, audio(MAX_CHUNK_BYTES + 2, false), &ops).await;
+        let (code, msg) = chunk_op.try_recv().expect("over the limit aborts");
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        assert!(msg.contains("byte limit"), "{msg}");
+
+        // The text limit is per op, across frames.
+        let text = |n: usize| {
+            worker_in::Body::Text(kwaai_rpc::v1::MediaText {
+                text: "a".repeat(n),
+                end: false,
+            })
+        };
+        route(2, text(MAX_TTS_TEXT_BYTES / 2), &ops).await;
+        route(2, text(MAX_TTS_TEXT_BYTES / 2), &ops).await;
+        assert!(text_op.try_recv().is_err(), "at the limit is allowed");
+        route(2, text(1), &ops).await;
+        let (code, msg) = text_op.try_recv().expect("past the limit aborts");
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        assert!(msg.contains("per op"), "{msg}");
+    }
+
+    fn stt() -> MediaOpen {
+        MediaOpen {
+            task: Some(kwaai_rpc::v1::media_open::Task::Stt(Default::default())),
+        }
+    }
+
+    async fn refusal(rx: &mut mpsc::Receiver<Result<ServerFrame, Status>>) -> (u64, i32, String) {
+        let f = rx.try_recv().expect("a reply").expect("ok frame");
+        match f.body {
+            Some(server_frame::Body::Error(e)) => (f.id, e.code, e.message),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn open_refuses_an_id_another_op_type_holds() {
+        let ops = MediaOps::default();
+        let cancels: Cancels = Default::default();
+        let (chat_cancel, mut chat_rx) = oneshot::channel();
+        cancels.lock().await.insert(5, chat_cancel);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+
+        open(5, stt(), ops.clone(), out_tx, cancels.clone()).await;
+        let (id, code, msg) = refusal(&mut out_rx).await;
+        assert_eq!((id, code), (5, ErrorCode::InvalidArgument as i32), "{msg}");
+        assert!(ops.0.lock().await.is_empty());
+        // The chat op's cancel sender is still the one registered.
+        let tx = cancels.lock().await.remove(&5).expect("still registered");
+        tx.send(()).unwrap();
+        assert!(chat_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_refuses_past_the_per_session_limit() {
+        let ops = MediaOps::default();
+        let _held: Vec<_> = {
+            let mut map = ops.0.lock().await;
+            (0..MAX_OPS_PER_SESSION as u64)
+                .map(|id| op_in(&mut map, id))
+                .collect()
+        };
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        open(99, stt(), ops.clone(), out_tx, Default::default()).await;
+        let (id, code, msg) = refusal(&mut out_rx).await;
+        assert_eq!((id, code), (99, ErrorCode::Unavailable as i32), "{msg}");
+        assert_eq!(ops.0.lock().await.len(), MAX_OPS_PER_SESSION);
     }
 }
