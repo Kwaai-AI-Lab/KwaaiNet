@@ -33,6 +33,8 @@ On macOS the only extra link is the system `libc++`, which every Mac ships.
 
 `any-tts`'s `kokoro` feature depends on `lindera` with `embed-ipadic` forced on, so the `lindera-ipadic` build script downloads a Japanese dictionary from `lindera.dev` (checked by MD5 only) and embeds it. Nothing on our side can switch it off. Set `LINDERA_DICTIONARIES_PATH` to a directory to build it there once and reuse it; CI caches that directory per `lindera-ipadic` version.
 
+What it costs, measured on macOS arm64 (release profile, default features, without `mlx`): the binary is 40.7 MB without `voice` and 79.8 MB with it. 15.8 MB of that 39.1 MB increase is the IPADIC dictionary, embedded byte for byte, for an English-only default voice. Removing it needs an `any-tts` change that makes `embed-ipadic` optional; that belongs with the follow-up that enables `voice` in releases.
+
 ## Models
 
 The crate never downloads anything. `models::ModelSet` names the files and where they go. kwaai-cli fetches them into `$KWAAINET_HOME/models/media`, using `kwaainet media models --fetch` or a Session `media_status` request with `fetch_models` set.
