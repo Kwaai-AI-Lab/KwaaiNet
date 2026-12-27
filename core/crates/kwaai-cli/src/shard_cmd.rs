@@ -2652,7 +2652,9 @@ async fn run_streaming_inner<P: PeerRpc>(
         reputation: cfg
             .reputation
             .enabled
-            .then(|| Arc::new(std::sync::Mutex::new(ReputationStore::load()))),
+            // The process's one store: in the daemon, the same copy the
+            // announce loop and `reputation_reset` write.
+            .then(ReputationStore::shared),
         started: run_started,
     };
     let reputation = route.reputation.clone();
@@ -3618,8 +3620,8 @@ pub const INFERENCE_NODES_DHT_KEY: &str = "_kwaai.inference.nodes";
 ///
 /// Returns `None` when no reachable peers are found (caller should fall back
 /// to localhost Ollama or surface an error).
-pub async fn discover_inference_peer(
-    client: &mut P2PClient,
+pub async fn discover_inference_peer<P: PeerRpc>(
+    client: &mut P,
     our_peer_id: &PeerId,
     bootstrap_peers: &[String],
     dht_prefix: Option<&str>,
@@ -3665,7 +3667,7 @@ pub async fn discover_inference_peer(
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
         let resp_bytes = match client
-            .call_unary_handler(&bp.to_bytes(), "DHTProtocol.rpc_find", &req_bytes)
+            .call_unary(&bp, "DHTProtocol.rpc_find", &req_bytes)
             .await
         {
             Ok(b) => b,

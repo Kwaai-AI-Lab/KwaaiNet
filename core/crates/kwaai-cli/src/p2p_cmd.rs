@@ -1,20 +1,22 @@
 //! `kwaainet p2p` — live diagnostics for the local node
 //!
-//! `info`, `peers list` and `peers connect` ask the daemon over its gRPC API
-//! ([`crate::rpc_client`]): `Network` for the node's in-memory view, `Connect`
-//! for a dial (by peer id, or at a given address), `PeerHello` for the hello
-//! DM. `peers find`, `peers send` and `probe` still use the control socket
-//! until they move too (#316, T3-T6).
+//! Every subcommand asks the daemon over its gRPC API ([`crate::rpc_client`]):
+//! `Network` for the node's in-memory view, `Connect` for a dial (by peer id,
+//! or at a given address), `PeerHello` for the hello DM, `DhtLookup` for
+//! `peers find`, and `PeerCall` for `peers send` and `probe` (#316). None of
+//! them opens the control socket.
+//!
+//! `peers send` and `probe` reach only the protocols
+//! [`crate::peer_call::ALLOWED_PROTOCOLS`] lists; the daemon refuses others.
 
 use anyhow::{Context, Result};
-use kwaai_p2p_daemon::P2PClient;
 use libp2p::{Multiaddr, PeerId};
 
 use crate::cli::{P2pAction, P2pArgs, PeersAction, PeersArgs, ProbeArgs};
 use crate::display::*;
 use crate::peers_view::{classify_addr, group_index, ConnKind};
 use crate::rpc_client::{fail, RpcClient, RpcError};
-use crate::shard_cmd::daemon_socket;
+use kwaai_rpc::v1::error::Code as ErrorCode;
 use kwaai_rpc::v1::NetworkUpdate;
 
 pub async fn run(args: P2pArgs) -> Result<()> {
@@ -60,23 +62,6 @@ async fn peers(args: PeersArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
-
-/// Connect to the local node's control socket, or print the standard "node not running" message
-/// and return `Ok(None)` so the caller exits cleanly with status 0.
-async fn connect_node() -> Result<Option<P2PClient>> {
-    let addr = daemon_socket();
-    match P2PClient::connect(&addr).await {
-        Ok(c) => Ok(Some(c)),
-        Err(_) => {
-            print_error("Cannot connect to the KwaaiNet node — is it running?");
-            print_info("Start it:     kwaainet start --daemon");
-            print_info("Check status: kwaainet status");
-            print_info("View logs:    kwaainet logs --follow");
-            print_separator();
-            Ok(None)
-        }
-    }
-}
 
 /// Backwards-compat shim retained so `info` keeps working unchanged.
 fn is_relayed(m: &Multiaddr) -> bool {
@@ -320,41 +305,42 @@ async fn peers_find(peer_id_str: String, timeout: i64) -> Result<()> {
         .parse()
         .context("invalid peer ID (expected base58, e.g. 12D3KooW…)")?;
 
-    let Some(mut client) = connect_node().await? else {
-        return Ok(());
-    };
+    let mut client = RpcClient::connect().await.map_err(fail)?;
 
     print_box_header("🛰  KwaaiNet P2P — DHT Peer Lookup");
     println!("  Looking up: {}", target.to_base58());
     println!("  Timeout:    {}s", timeout);
     println!();
 
-    match client.dht_find_peer(target.to_bytes(), Some(timeout)).await {
-        Ok(info) => {
-            if info.addrs.is_empty() {
-                println!("  Found in DHT, but no addresses advertised.");
-            } else {
-                println!("  Addresses advertised in DHT ({}):", info.addrs.len());
-                // Append `/p2p/<peer-id>` to each address so the printed
-                // form is directly usable as `peers connect --addr …`.
-                // p2pd / Kademlia returns addresses without the trailing
-                // `/p2p/<self>` because the DHT entry is keyed on the peer
-                // ID anyway, but the CLI consumer needs the full form.
-                for a in &info.addrs {
-                    match Multiaddr::try_from(a.clone()) {
-                        Ok(m) => {
-                            let kind = if is_relayed(&m) { "relay" } else { "direct" };
-                            let with_dest = m.with(libp2p::multiaddr::Protocol::P2p(target));
-                            println!("    [{:>6}] {}", kind, with_dest);
-                        }
-                        Err(_) => {
-                            println!("    [   ?   ] 0x{} (unparseable)", hex::encode(a))
-                        }
+    // The daemon bounds the walk by this budget (0 takes its default).
+    let budget = timeout.clamp(0, u32::MAX as i64) as u32;
+    let found = match client.dht_find_peer(&target.to_base58(), budget).await {
+        Ok(reply) if reply.peer_found => Some(reply.peer_addrs),
+        Ok(_) => None,
+        // Any failure of the lookup itself reads as "not found", as it did
+        // over the control socket; failing to reach the daemon does not.
+        Err(RpcError::Op { .. }) => None,
+        Err(e) => return Err(fail(e)),
+    };
+    match found {
+        Some(addrs) => {
+            println!("  Addresses advertised in DHT ({}):", addrs.len());
+            // Append `/p2p/<peer-id>` to each address so the printed form is
+            // directly usable as `peers connect --addr …`. The daemon returns
+            // them without it: the DHT entry is keyed on the peer ID anyway,
+            // but the CLI consumer needs the full form.
+            for a in &addrs {
+                match a.parse::<Multiaddr>() {
+                    Ok(m) => {
+                        let kind = if is_relayed(&m) { "relay" } else { "direct" };
+                        let with_dest = m.with(libp2p::multiaddr::Protocol::P2p(target));
+                        println!("    [{:>6}] {}", kind, with_dest);
                     }
+                    Err(_) => println!("    [   ?   ] {a} (unparseable)"),
                 }
             }
         }
-        Err(_) => {
+        None => {
             print_warning(&format!("not found in DHT (timeout: {}s)", timeout));
             print_info(
                 "Either the peer hasn't published its addresses, or the \
@@ -630,9 +616,7 @@ async fn peers_send(
         }
     };
 
-    let Some(client) = connect_node().await? else {
-        return Ok(());
-    };
+    let mut client = RpcClient::connect().await.map_err(fail)?;
 
     print_box_header("🛰  KwaaiNet P2P — Unary RPC");
     println!("  To:      {}", dest_peer);
@@ -641,21 +625,35 @@ async fn peers_send(
     println!("  Timeout: {}s", timeout_secs);
     println!();
 
-    let dest_bytes = dest_peer.to_bytes();
-    let call = client.call_unary_handler(&dest_bytes, &proto, &payload);
-    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), call).await {
-        Ok(Ok(resp)) => {
+    let budget = std::time::Duration::from_secs(timeout_secs);
+    match client
+        .peer_call(&dest_peer.to_base58(), &proto, &payload, &[], Some(budget))
+        .await
+    {
+        Ok(resp) => {
             print_success("Sent.");
             print_response(&resp);
         }
-        Ok(Err(e)) => print_error(&format!("call_unary_handler failed: {}", e)),
-        Err(_) => {
+        Err(RpcError::Op {
+            code: ErrorCode::DeadlineExceeded,
+            ..
+        }) => {
             print_error(&format!(
                 "no response within {}s — recipient may not handle this protocol, \
                  or the handler hung on the payload. Try a longer --timeout.",
                 timeout_secs
             ));
         }
+        // The daemon will not send on this protocol; its message lists what
+        // it will.
+        Err(RpcError::Op {
+            code: ErrorCode::PermissionDenied,
+            message,
+        }) => print_error(&message),
+        Err(RpcError::Op { message, .. }) => {
+            print_error(&format!("call_unary_handler failed: {}", message))
+        }
+        Err(e) => return Err(fail(e)),
     }
     print_separator();
     Ok(())
@@ -753,14 +751,9 @@ fn response_lines(r: &mut Report, resp: &[u8]) {
 // probe
 // ---------------------------------------------------------------------------
 
-/// A protocol this project undertakes never to implement.
-///
-/// The probe's default, and the reason it needs nothing from the peer: any
-/// libp2p node refuses an unknown protocol during multistream-select, and that
-/// refusal still crosses the network and comes back. Implementing this protocol
-/// anywhere would silently turn every probe into a measurement of the handler
-/// instead of the path.
-const PROBE_PROTO: &str = "/kwaai/probe-unrouted/1.0.0";
+// The probe's default: a protocol this project undertakes never to implement,
+// so the refusal is the measurement. See `crate::peer_call::PROBE_PROTO`.
+use crate::peer_call::PROBE_PROTO;
 
 /// What a single call tells us about the path, as distinct from whether it
 /// "succeeded" — a refusal is the expected result and a perfectly good sample.
@@ -839,23 +832,36 @@ fn summarize(samples: &[f64]) -> Option<(f64, f64, f64, f64)> {
 
 /// One call, timed, with the outcome classified. The clock covers exactly the
 /// call, so a timeout contributes its own duration and nothing else.
+///
+/// The call is the daemon's `peer_call`, so the clock also covers one local
+/// gRPC round trip — the same order of overhead the control socket added.
+/// The daemon is given `timeout`; the local timer, slightly longer, only
+/// catches a daemon that stops answering.
 async fn timed_call(
-    client: &P2PClient,
-    peer: &[u8],
+    client: &RpcClient,
+    peer: &str,
     proto: &str,
     payload: &[u8],
     timeout: std::time::Duration,
 ) -> (Sample, f64) {
+    let mut client = client.clone();
     let t = std::time::Instant::now();
     let outcome = match tokio::time::timeout(
-        timeout,
-        client.call_unary_handler(peer, proto, payload),
+        timeout + std::time::Duration::from_secs(2),
+        client.peer_call(peer, proto, payload, &[], Some(timeout)),
     )
     .await
     {
         Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => Err(format!("{e}")),
-        Err(_) => Err("timed out".to_string()),
+        Ok(Err(RpcError::Op {
+            code: ErrorCode::DeadlineExceeded,
+            ..
+        }))
+        | Err(_) => Err("timed out".to_string()),
+        // The transport's own text, which is what `classify` reads a refusal
+        // from.
+        Ok(Err(RpcError::Op { message, .. })) => Err(message),
+        Ok(Err(e)) => Err(e.to_string()),
     };
     (classify(outcome), t.elapsed().as_secs_f64() * 1000.0)
 }
@@ -876,16 +882,14 @@ async fn probe(args: ProbeArgs) -> Result<()> {
         return Ok(());
     }
 
-    let Some(client) = connect_node().await? else {
-        return Ok(());
-    };
+    let client = RpcClient::connect().await.map_err(fail)?;
 
     let proto = args
         .proto
         .clone()
         .unwrap_or_else(|| PROBE_PROTO.to_string());
     let payload = vec![b'k'; args.payload_bytes];
-    let dest_bytes = dest_peer.to_bytes();
+    let dest = dest_peer.to_base58();
 
     print_box_header("🛰  KwaaiNet P2P — Latency Probe");
     println!("  Peer:    {}", dest_peer);
@@ -906,7 +910,7 @@ async fn probe(args: ProbeArgs) -> Result<()> {
 
     // Warm-up, discarded: a first call to a peer that is connected but idle can
     // include work the steady state does not repeat.
-    let (warm, _) = timed_call(&client, &dest_bytes, &proto, &payload, timeout).await;
+    let (warm, _) = timed_call(&client, &dest, &proto, &payload, timeout).await;
     if let Sample::NoRoundTrip(e) = warm {
         print_error(&format!("could not reach the peer: {e}"));
         print_info("The peer must already be connected — check: kwaainet p2p peers list");
@@ -919,7 +923,7 @@ async fn probe(args: ProbeArgs) -> Result<()> {
     let mut failures = Vec::new();
     let mut refusals = Vec::new();
     for _ in 0..args.count {
-        match timed_call(&client, &dest_bytes, &proto, &payload, timeout).await {
+        match timed_call(&client, &dest, &proto, &payload, timeout).await {
             (Sample::Served, ms) => samples.push(ms),
             // A refusal is still a latency sample; it is also the answer to
             // "does this peer serve this protocol", so it is counted twice over.
@@ -1007,7 +1011,7 @@ async fn probe(args: ProbeArgs) -> Result<()> {
         if n >= 2 {
             println!();
             let t = std::time::Instant::now();
-            let calls = (0..n).map(|_| timed_call(&client, &dest_bytes, &proto, &payload, timeout));
+            let calls = (0..n).map(|_| timed_call(&client, &dest, &proto, &payload, timeout));
             let results = futures::future::join_all(calls).await;
             let wall = t.elapsed().as_secs_f64() * 1000.0;
             let ok = results.iter().filter(|(s, _)| s.round_tripped()).count();

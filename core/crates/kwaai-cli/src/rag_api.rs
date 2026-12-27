@@ -23,12 +23,12 @@ use kwaai_rag::{
 
 use crate::display::*;
 
+use crate::peer_rpc::grpc::GrpcPeer;
 #[cfg(feature = "storage")]
 use crate::storage_rpc::{
     http_delete_vectors, http_search_vectors, http_upload_vectors, rpc_delete_vectors,
     rpc_search_vectors, rpc_upload_vectors,
 };
-use kwaai_p2p_daemon::P2PClient;
 
 // ── Shared state ──────────────────────────────────────────────────────────────
 
@@ -42,7 +42,7 @@ struct RagState {
     /// Only set in HTTP/RPC mode.
     eve_peer: Option<PeerId>,
     /// Only populated in P2P RPC mode.
-    client: Option<Arc<Mutex<P2PClient>>>,
+    client: Option<Arc<Mutex<GrpcPeer>>>,
     embed: EmbedClient,
     meta: Arc<MetaStore>,
     /// Persistent keyword index; None means fall back to per-query in-RAM

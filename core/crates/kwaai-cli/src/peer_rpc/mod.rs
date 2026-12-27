@@ -8,6 +8,10 @@
 //!   socket, for callers in *other* processes: CLI `shard run`, and the
 //!   supervised `shard serve` / `storage serve` children. See
 //!   [`p2p_client`].
+//! - [`grpc::GrpcPeer`] — the same operations through the daemon's gRPC
+//!   (`peer_call`, `Connect`, `Network`, `Status`), for CLI commands that no
+//!   longer open the control socket: `vpk tenant`, `vpk bench`, rag's calls to
+//!   an Eve, `p2p://` inference URLs. It cannot serve a protocol.
 //!
 //! Before this trait existed the gRPC handlers reused the CLI's code with its
 //! socket client included, so the daemon dialled its own control socket over
@@ -34,6 +38,7 @@
 //! that `P2PError`'s `Display` produces, and the control socket forwards that
 //! same text, so they classify both implementations alike.
 
+pub mod grpc;
 #[cfg(test)]
 mod guard;
 pub mod p2p_client;

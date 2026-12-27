@@ -437,6 +437,13 @@ impl NetworkHandle {
         rx
     }
 
+    /// The per-call unary budget this node was configured with — what
+    /// [`Self::call_unary_handler`] gives a call before it fails with
+    /// [`P2PError::Timeout`].
+    pub fn request_timeout(&self) -> std::time::Duration {
+        self.request_timeout
+    }
+
     /// The announce state right now, without waiting for a change.
     pub fn current_announce_state(&self) -> crate::reachability::AnnounceState {
         *self.announce_rx.borrow()

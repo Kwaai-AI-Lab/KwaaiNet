@@ -36,7 +36,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tonic::{transport::Server, Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
 
-use kwaai_hivemind_dht::DHTStorage;
+use kwaai_hivemind_dht::{DHTStorage, ResultType};
 use kwaai_p2p::{
     reachability::{Reachability, Source},
     NetworkHandle,
@@ -48,10 +48,12 @@ use kwaai_rpc::v1::{
     error::Code as ErrorCode,
     kwaai_net_server::{KwaaiNet, KwaaiNetServer},
     server_frame, BlockCoverageRequest, BlockCoverageUpdate, BlockPeer, Cancel, ChatMessage,
-    ChatToken, ClientFrame, ConnectReply, ConnectRequest, ConnectedPeer, DhtRecordsReply,
-    DhtRecordsRequest, Done, Error as RpcError, GenerateRequest, HopFailure, InferenceEvent,
-    InferenceHop, InferencePhase, NetworkRequest, NetworkUpdate, PeerConnKind, PeerHelloReply,
-    PeerHelloRequest, PingReply, PingRequest, RoutingPeer, SelfStatus, ServerFrame,
+    ChatToken, ClientFrame, ConnectReply, ConnectRequest, ConnectedPeer, DhtLookupOutcome,
+    DhtLookupPeer, DhtLookupReply, DhtLookupRequest, DhtRecord, DhtRecordsReply, DhtRecordsRequest,
+    Done, Error as RpcError, GenerateRequest, HopFailure, InferenceEvent, InferenceHop,
+    InferencePhase, NetworkRequest, NetworkUpdate, PeerCallReply, PeerCallRequest, PeerConnKind,
+    PeerHelloReply, PeerHelloRequest, PingReply, PingRequest, ReputationListReply, ReputationPeer,
+    ReputationResetReply, ReputationResetRequest, RoutingPeer, SelfStatus, ServerFrame,
     ShardRunRequest, StatusReply, StorageDiscoveryRequest, StoragePeer, StorageReachability,
     StorageUpdate, UpdateReason,
 };
@@ -425,6 +427,37 @@ impl KwaaiNet for KwaaiNetService {
 
                     client_frame::Body::PeerHello(req) => {
                         spawn_session_peer_hello(id, req, net_slot.clone(), out_tx.clone()).await;
+                    }
+
+                    client_frame::Body::PeerCall(req) => {
+                        spawn_session_peer_call(
+                            id,
+                            req,
+                            net_slot.clone(),
+                            out_tx.clone(),
+                            cancels.clone(),
+                        )
+                        .await;
+                    }
+
+                    client_frame::Body::DhtLookup(req) => {
+                        spawn_session_dht_lookup(
+                            id,
+                            req,
+                            net_slot.clone(),
+                            cfg.clone(),
+                            out_tx.clone(),
+                            cancels.clone(),
+                        )
+                        .await;
+                    }
+
+                    client_frame::Body::ReputationList(_) => {
+                        spawn_session_reputation_list(id, out_tx.clone()).await;
+                    }
+
+                    client_frame::Body::ReputationReset(req) => {
+                        spawn_session_reputation_reset(id, req, out_tx.clone()).await;
                     }
 
                     client_frame::Body::DhtRecords(req) => {
@@ -3156,7 +3189,12 @@ async fn spawn_session_connect(
         } else {
             req.addr.clone()
         };
-        let reply = match handle.connect_peer(&target).await {
+        let result = if req.addr.is_empty() && !req.addrs.is_empty() {
+            connect_with_hints(&handle, &req.peer_id, &req.addrs).await
+        } else {
+            handle.connect_peer(&target).await
+        };
+        let reply = match result {
             Ok(_) => ConnectReply {
                 connected: true,
                 error: String::new(),
@@ -3181,6 +3219,28 @@ async fn spawn_session_connect(
             .await;
         let _ = out_tx.send(Ok(done_frame(id))).await;
     });
+}
+
+/// A routed dial to `peer_id` with `addrs` recorded as ways to reach it — the
+/// control socket's `CONNECT` with addresses, which `p2p://auto` uses to seed
+/// the dial with the addresses a peer signed into its DHT record.
+async fn connect_with_hints(
+    handle: &NetworkHandle,
+    peer_id: &str,
+    addrs: &[String],
+) -> kwaai_p2p::P2PResult<libp2p::PeerId> {
+    let peer: libp2p::PeerId = peer_id
+        .parse()
+        .map_err(|e| kwaai_p2p::P2PError::InvalidAddress(format!("peer_id {peer_id:?}: {e}")))?;
+    let bare = addrs
+        .iter()
+        .map(|a| {
+            a.parse::<libp2p::Multiaddr>()
+                .map(|m| kwaai_p2p::addresses::strip_dest_p2p(&m))
+                .map_err(|e| kwaai_p2p::P2PError::InvalidAddress(format!("{a:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    handle.connect_peer_with_addrs(peer, bare).await
 }
 
 /// `PeerHelloRequest` — one unary call on a peer's hello handler.
@@ -3237,6 +3297,445 @@ async fn spawn_session_peer_hello(
             }
         }
     });
+}
+
+/// `PeerCallRequest` — one unary request to a remote peer, on a protocol from
+/// [`crate::peer_call::ALLOWED_PROTOCOLS`].
+///
+/// The daemon dials and calls exactly as its own outgoing calls do
+/// (`NetworkHandle::call_unary_handler`: routed dial, relay fallback, the
+/// configured unary budget). Cancellable, because a `p2p://` inference reply
+/// can take minutes and a client that leaves should not pin the task.
+async fn spawn_session_peer_call(
+    id: u64,
+    req: PeerCallRequest,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+    cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+) {
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    cancels.lock().await.insert(id, cancel_tx);
+
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            r = run_peer_call(req, net) => r,
+            _ = cancel_rx => Err((ErrorCode::Cancelled, "cancelled".to_string())),
+        };
+        cancels.lock().await.remove(&id);
+        match result {
+            Ok(reply) => {
+                let _ = out_tx
+                    .send(Ok(ServerFrame {
+                        id,
+                        body: Some(server_frame::Body::PeerCall(reply)),
+                    }))
+                    .await;
+                let _ = out_tx.send(Ok(done_frame(id))).await;
+            }
+            Err((code, msg)) => {
+                let _ = out_tx.send(Ok(error_frame(id, code, &msg))).await;
+            }
+        }
+    });
+}
+
+async fn run_peer_call(
+    req: PeerCallRequest,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
+) -> Result<PeerCallReply, (ErrorCode, String)> {
+    // The policy check comes first, before anything about the peer is looked
+    // at, so a refused protocol is refused the same way whatever else is wrong.
+    if !crate::peer_call::is_allowed(&req.protocol) {
+        return Err((
+            ErrorCode::PermissionDenied,
+            crate::peer_call::refusal(&req.protocol),
+        ));
+    }
+    let Some(handle) = net.read().await.clone() else {
+        return Err((
+            ErrorCode::Unimplemented,
+            "peer_call requires the native p2p stack".to_string(),
+        ));
+    };
+    let peer: libp2p::PeerId = req.peer_id.parse().map_err(|e| {
+        (
+            ErrorCode::InvalidArgument,
+            format!("peer_id {:?}: {e}", req.peer_id),
+        )
+    })?;
+    if peer == handle.peer_id() {
+        return Err((
+            ErrorCode::PermissionDenied,
+            "peer_call does not call this node's own peer id".to_string(),
+        ));
+    }
+    let addrs = req
+        .addrs
+        .iter()
+        .map(|a| {
+            a.parse::<libp2p::Multiaddr>()
+                .map_err(|e| (ErrorCode::InvalidArgument, format!("addrs {a:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let budget = crate::peer_call::budget(req.timeout_ms, handle.request_timeout());
+    let call = async {
+        // Seed the dial with the client's addresses. Best effort: if it fails,
+        // the call below dials by id and reports its own, more useful, error.
+        if !addrs.is_empty() {
+            let mut h = handle.clone();
+            if let Err(e) =
+                crate::peer_rpc::PeerRpc::connect_peer_with_addrs(&mut h, &peer, &addrs).await
+            {
+                tracing::debug!(%peer, "peer_call: seeding addresses: {e:#}");
+            }
+        }
+        handle
+            .call_unary_handler(peer, &req.protocol, &req.payload)
+            .await
+    };
+    match tokio::time::timeout(budget, call).await {
+        Ok(Ok(response)) => Ok(PeerCallReply { response }),
+        Ok(Err(e)) => Err((crate::peer_call::error_code(&e), e.to_string())),
+        Err(_) => Err((
+            ErrorCode::DeadlineExceeded,
+            format!("no reply within {} ms", budget.as_millis()),
+        )),
+    }
+}
+
+/// `ReputationListRequest` — the daemon's reputation store, scored.
+async fn spawn_session_reputation_list(id: u64, out_tx: mpsc::Sender<Result<ServerFrame, Status>>) {
+    let peers = {
+        let store = crate::reputation::ReputationStore::shared();
+        let store = store.lock().unwrap_or_else(|p| p.into_inner());
+        reputation_peers(&store)
+    };
+    let _ = out_tx
+        .send(Ok(ServerFrame {
+            id,
+            body: Some(server_frame::Body::ReputationList(ReputationListReply {
+                peers,
+            })),
+        }))
+        .await;
+    let _ = out_tx.send(Ok(done_frame(id))).await;
+}
+
+/// Every peer in `store`, highest score first — the order `reputation list`
+/// prints.
+pub(crate) fn reputation_peers(store: &crate::reputation::ReputationStore) -> Vec<ReputationPeer> {
+    store
+        .all_scored()
+        .into_iter()
+        .map(|(peer_id, score)| {
+            let record = store.peer_record(&peer_id);
+            ReputationPeer {
+                public_name: record.map(|r| r.public_name.clone()).unwrap_or_default(),
+                first_seen_secs: record.map(|r| r.first_seen_secs).unwrap_or_default(),
+                last_seen_secs: record.map(|r| r.last_seen_secs).unwrap_or_default(),
+                peer_id,
+                score: score.score,
+                tier: score.tier.as_str().to_string(),
+                sample_count: score.sample_count as u32,
+                avg_latency_ms: score.avg_latency_ms,
+                availability: score.availability,
+                throughput_ratio: score.throughput_ratio,
+            }
+        })
+        .collect()
+}
+
+/// `ReputationResetRequest` — forget one peer, in the daemon's own store.
+///
+/// The file is written from the same in-memory copy the announce loop and
+/// ShardRun record into, under the same lock, so the reset cannot be undone by
+/// their next save (#316, T5).
+async fn spawn_session_reputation_reset(
+    id: u64,
+    req: ReputationResetRequest,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    if req.peer_id.is_empty() {
+        let _ = out_tx
+            .send(Ok(error_frame(
+                id,
+                ErrorCode::InvalidArgument,
+                "reputation_reset needs a peer id",
+            )))
+            .await;
+        return;
+    }
+    // The file write is blocking I/O under a std mutex; keep it off the
+    // session's executor thread.
+    let cleared = tokio::task::spawn_blocking(move || {
+        let store = crate::reputation::ReputationStore::shared();
+        let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+        let full = store.resolve_prefix(&req.peer_id)?;
+        store.reset(&full).then_some(full)
+    })
+    .await
+    .unwrap_or(None);
+    let _ = out_tx
+        .send(Ok(ServerFrame {
+            id,
+            body: Some(server_frame::Body::ReputationReset(ReputationResetReply {
+                peer_id: cleared.unwrap_or_default(),
+            })),
+        }))
+        .await;
+    let _ = out_tx.send(Ok(done_frame(id))).await;
+}
+
+/// Cap on the peers one key lookup fans out to, client-named or not.
+const DHT_LOOKUP_MAX_PEERS: usize = 16;
+
+/// Budget when the request does not set one: per peer for a key, for the whole
+/// walk for a peer id.
+const DHT_LOOKUP_TIMEOUT_SECS: u64 = 10;
+
+/// Serve a `dht_lookup` op: locate a peer through Kademlia, or ask peers for
+/// one hivemind key.
+///
+/// For a key, the peer set is the request's, or `cfg.initial_peers` plus the
+/// routing table. When `initial_peers` is *absent* from config.yaml serde fills
+/// it from `config::default_peers`, so this asks whoever the node was already
+/// configured to talk to, no more. What it never does is the *empty-list*
+/// fallback to compiled-in bootstraps — the case that merged the test DHT with
+/// production on 2026-08-23: a node configured with `initial_peers: []` gets no
+/// peers here and an error.
+async fn spawn_session_dht_lookup(
+    id: u64,
+    req: DhtLookupRequest,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
+    cfg: Arc<KwaaiNetConfig>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+    cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+) {
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    cancels.lock().await.insert(id, cancel_tx);
+
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            r = run_dht_lookup(&req, &cfg, net) => r,
+            _ = cancel_rx => Err((ErrorCode::Cancelled, "cancelled".to_string())),
+        };
+        cancels.lock().await.remove(&id);
+        match result {
+            Ok(reply) => {
+                let _ = out_tx
+                    .send(Ok(ServerFrame {
+                        id,
+                        body: Some(server_frame::Body::DhtLookup(reply)),
+                    }))
+                    .await;
+                let _ = out_tx.send(Ok(done_frame(id))).await;
+            }
+            Err((code, msg)) => {
+                let _ = out_tx.send(Ok(error_frame(id, code, &msg))).await;
+            }
+        }
+    });
+}
+
+async fn run_dht_lookup(
+    req: &DhtLookupRequest,
+    cfg: &KwaaiNetConfig,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
+) -> Result<DhtLookupReply, (ErrorCode, String)> {
+    use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
+    use prost::Message as _;
+
+    if req.key.is_empty() == req.peer_id.is_empty() {
+        return Err((
+            ErrorCode::InvalidArgument,
+            "dht_lookup needs exactly one of key and peer_id".to_string(),
+        ));
+    }
+    let Some(handle) = net.read().await.clone() else {
+        return Err((
+            ErrorCode::Unimplemented,
+            "dht_lookup requires the native p2p stack".to_string(),
+        ));
+    };
+    let budget = std::time::Duration::from_secs(if req.timeout_secs > 0 {
+        req.timeout_secs as u64
+    } else {
+        DHT_LOOKUP_TIMEOUT_SECS
+    });
+
+    if !req.peer_id.is_empty() {
+        let target: libp2p::PeerId = req.peer_id.parse().map_err(|e| {
+            (
+                ErrorCode::InvalidArgument,
+                format!("peer_id {:?}: {e}", req.peer_id),
+            )
+        })?;
+        // An empty list, an error and running out of time all mean the walk
+        // did not locate the peer — the outcome the control socket's FIND_PEER
+        // reported as "not found", which is what `p2p peers find` prints.
+        let addrs = match tokio::time::timeout(budget, handle.dht_find_peer(target)).await {
+            Ok(Ok(addrs)) => addrs,
+            Ok(Err(e)) => {
+                tracing::debug!(%target, "dht_lookup: find peer: {e}");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        };
+        let peer_found = !addrs.is_empty();
+        return Ok(DhtLookupReply {
+            server_time: now_rfc3339(),
+            peer_found,
+            // Only a trailing `/p2p/<target>` goes: the client appends it, and
+            // anything earlier in the address (a relay, or a nested circuit
+            // as it was advertised) is part of the path and stays verbatim.
+            peer_addrs: addrs
+                .into_iter()
+                .map(|mut a| {
+                    if a.iter().last() == Some(libp2p::multiaddr::Protocol::P2p(target)) {
+                        a.pop();
+                    }
+                    a.to_string()
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
+
+    let peers = lookup_peer_set(req, cfg, &handle).await;
+    if peers.is_empty() {
+        return Err((
+            ErrorCode::Unavailable,
+            "no peers to ask: this node has no configured peers and an empty routing table"
+                .to_string(),
+        ));
+    }
+
+    let key_id = crate::announce::dht_id(&req.key);
+    let find = FindRequest {
+        auth: Some(RequestAuthInfo::new()),
+        keys: vec![key_id.clone()],
+        peer: Some(NodeInfo {
+            node_id: kwaai_hivemind_dht::dht_id_from_peer_id(&handle.peer_id()),
+        }),
+    };
+    let mut req_bytes = Vec::new();
+    find.encode(&mut req_bytes)
+        .map_err(|e| (ErrorCode::Internal, format!("encoding rpc_find: {e}")))?;
+
+    // Fanned out concurrently but reported in the order asked: a client that
+    // named its peers is comparing them, and re-ordering by who answered first
+    // would make the comparison depend on the network.
+    let answers = futures::future::join_all(peers.into_iter().map(|peer| {
+        let handle = handle.clone();
+        let req_bytes = req_bytes.clone();
+        async move {
+            let started = Instant::now();
+            let call = handle.call_unary_handler(peer, "DHTProtocol.rpc_find", &req_bytes);
+            let outcome = match tokio::time::timeout(budget, call).await {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err(format!("timed out after {}s", budget.as_secs())),
+            };
+            (peer, outcome, started.elapsed())
+        }
+    }))
+    .await;
+
+    let now = kwaai_hivemind_dht::value::get_dht_time();
+    let mut rows = Vec::with_capacity(answers.len());
+    let mut best: Option<DhtRecord> = None;
+
+    for (peer, outcome, elapsed) in answers {
+        let mut row = DhtLookupPeer {
+            peer_id: peer.to_base58(),
+            outcome: DhtLookupOutcome::Error as i32,
+            error: String::new(),
+            elapsed_ms: elapsed.as_millis() as u32,
+            record: None,
+        };
+
+        match outcome {
+            Err(e) => row.error = e,
+            Ok(bytes) => match FindResponse::decode(&bytes[..]) {
+                Err(e) => row.error = format!("undecodable rpc_find response: {e}"),
+                // One key was asked for, so one result is expected. A peer that
+                // sends none answered the frame without answering the question,
+                // which is a protocol fault, not a NOT_FOUND.
+                Ok(resp) => match resp.results.first() {
+                    None => row.error = "rpc_find returned no result".to_string(),
+                    Some(r) if r.result_type == ResultType::NotFound as i32 => {
+                        row.outcome = DhtLookupOutcome::NotFound as i32;
+                    }
+                    Some(r) => {
+                        let record = crate::dht_records::remote_record(
+                            &req.key,
+                            &key_id,
+                            &r.value,
+                            r.expiration_time,
+                            now,
+                        );
+                        if best
+                            .as_ref()
+                            .is_none_or(|b| record.expiration > b.expiration)
+                        {
+                            best = Some(record.clone());
+                        }
+                        row.outcome = DhtLookupOutcome::Found as i32;
+                        row.record = Some(record);
+                    }
+                },
+            },
+        }
+        rows.push(row);
+    }
+
+    Ok(DhtLookupReply {
+        server_time: now_rfc3339(),
+        key: req.key.clone(),
+        key_id: hex::encode(&key_id),
+        peers: rows,
+        record: best,
+        ..Default::default()
+    })
+}
+
+/// Who to ask for a key: the request's peers, else the configured ones plus
+/// the routing table. Capped either way — every peer costs a dial-by-id with a
+/// DHT-walk fallback, so an uncapped client list would turn one request into a
+/// crawl.
+async fn lookup_peer_set(
+    req: &DhtLookupRequest,
+    cfg: &KwaaiNetConfig,
+    handle: &NetworkHandle,
+) -> Vec<libp2p::PeerId> {
+    if !req.peers.is_empty() {
+        return req
+            .peers
+            .iter()
+            .filter_map(|p| p.parse::<libp2p::PeerId>().ok())
+            .filter(|p| *p != handle.peer_id())
+            .take(DHT_LOOKUP_MAX_PEERS)
+            .collect();
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut peers = Vec::new();
+    let configured = crate::peers_view::peer_ids_from_multiaddrs(&cfg.initial_peers);
+    // Configured peers first: they hold the records this node published, so the
+    // cap should spend itself on them before the table.
+    for peer in configured
+        .into_iter()
+        .chain(handle.routing_peers().await.unwrap_or_default())
+    {
+        if peer != handle.peer_id() && seen.insert(peer) {
+            peers.push(peer);
+        }
+        if peers.len() >= DHT_LOOKUP_MAX_PEERS {
+            break;
+        }
+    }
+    peers
 }
 
 /// Records returned when the request names no `limit`, and the ceiling any
@@ -3757,6 +4256,13 @@ pub fn grpc_token_file() -> PathBuf {
 }
 
 /// The service as both transports serve it: every RPC needs the token.
+/// Largest Session frame either side accepts. tonic's default is 4 MiB, below
+/// what the control socket carried (`persistent::MAX_FRAME_SIZE`, 10 MB) for
+/// the unary calls `peer_call` replaced — a `vpk bench` upload batch or a long
+/// `p2p://` prompt would otherwise fail locally before reaching the peer.
+/// [`crate::rpc_client`] sets the same limit.
+pub const SESSION_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
 type AuthedService = InterceptedService<KwaaiNetServer<KwaaiNetService>, RequireBearer>;
 
 /// Resolve the TCP port: explicit request, then [`GRPC_PORT_ENV`], then the
@@ -3823,7 +4329,12 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
     let net_slot = svc_state.net.clone();
     let dht_slot = svc_state.dht.clone();
     let token = kwaai_rpc::auth::generate().context("generating gRPC token")?;
-    let service = KwaaiNetServer::with_interceptor(svc_state, RequireBearer::new(&token));
+    let service = InterceptedService::new(
+        KwaaiNetServer::new(svc_state)
+            .max_decoding_message_size(SESSION_MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(SESSION_MAX_MESSAGE_BYTES),
+        RequireBearer::new(&token),
+    );
 
     // Bind up front rather than inside the serve task: a clash has to be
     // visible here, and it is what resolves port 0 to a real number.

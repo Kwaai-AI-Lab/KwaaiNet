@@ -12,9 +12,9 @@
 //!   3. Crossover table: at what N does local_p50 - local_p50/K > p2p_overhead?
 //!   4. Recall@K: |sharded_top_k ∩ local_top_k| / K.
 
+use crate::peer_rpc::grpc::GrpcPeer;
 use anyhow::{Context, Result};
 use futures::future::join_all;
-use kwaai_p2p_daemon::P2PClient;
 use kwaai_storage::{StorageDb, TenantManager, VectorStore};
 use libp2p::PeerId;
 use std::sync::Arc;
@@ -66,17 +66,18 @@ pub async fn run(args: BenchArgs) -> Result<()> {
 
     // ── Connect — one client per Eve ─────────────────────────────────────────
 
-    let daemon_addr = crate::shard_cmd::daemon_socket();
-    let my_peer_id = crate::identity::NodeIdentity::load_or_create()?
-        .peer_id
-        .to_base58();
+    // Every storage RPC goes through the daemon's gRPC `peer_call`, so it is
+    // dialed exactly as the node's own calls are — relay fallback included.
+    let daemon = GrpcPeer::connect().await.map_err(crate::rpc_client::fail)?;
+    let my_peer_id = daemon.local_peer_id().await?.to_base58();
 
     println!("  Connecting to {} Eve node(s)...", k);
     let mut shards: Vec<EveShard> = Vec::with_capacity(k);
     for (i, eve) in eves.iter().enumerate() {
-        let client = P2PClient::connect(&daemon_addr)
-            .await
-            .context("connect to p2pd — is 'kwaainet start --daemon' running?")?;
+        // A clone per Eve: each opens its own Session streams on the shared
+        // channel, and the per-shard mutex keeps one RPC in flight per Eve as
+        // the bench has always measured.
+        let client = daemon.clone();
         shards.push(EveShard {
             peer_id: *eve,
             tenant_id: Uuid::nil(),
@@ -790,7 +791,7 @@ fn percentiles(samples: &mut [Duration]) -> Stats {
 struct EveShard {
     peer_id: PeerId,
     tenant_id: Uuid,
-    client: Arc<Mutex<P2PClient>>,
+    client: Arc<Mutex<GrpcPeer>>,
 }
 
 struct ScaleResult {

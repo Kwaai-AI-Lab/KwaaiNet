@@ -33,6 +33,7 @@ mod ollama;
 mod ollama_proxy;
 mod p2p_cmd;
 mod peer_cache;
+mod peer_call;
 mod peer_rpc;
 mod peers_view;
 mod placement;
