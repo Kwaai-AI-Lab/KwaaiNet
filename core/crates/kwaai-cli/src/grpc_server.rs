@@ -3320,6 +3320,12 @@ async fn spawn_session_peer_call(
         let result = tokio::select! {
             r = run_peer_call(req, net) => r,
             _ = cancel_rx => Err((ErrorCode::Cancelled, "cancelled".to_string())),
+            // The client closed its session (it timed out locally, or was
+            // interrupted): nobody is left to answer, so stop the call.
+            _ = out_tx.closed() => {
+                cancels.lock().await.remove(&id);
+                return;
+            }
         };
         cancels.lock().await.remove(&id);
         match result {
@@ -3474,8 +3480,20 @@ async fn spawn_session_reputation_reset(
         let full = store.resolve_prefix(&req.peer_id)?;
         store.reset(&full).then_some(full)
     })
-    .await
-    .unwrap_or(None);
+    .await;
+    let cleared = match cleared {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = out_tx
+                .send(Ok(error_frame(
+                    id,
+                    ErrorCode::Internal,
+                    &format!("reputation reset failed: {e}"),
+                )))
+                .await;
+            return;
+        }
+    };
     let _ = out_tx
         .send(Ok(ServerFrame {
             id,
@@ -3493,6 +3511,33 @@ const DHT_LOOKUP_MAX_PEERS: usize = 16;
 /// Budget when the request does not set one: per peer for a key, for the whole
 /// walk for a peer id.
 const DHT_LOOKUP_TIMEOUT_SECS: u64 = 10;
+
+/// Ceiling on a client's `timeout_secs`.
+const DHT_LOOKUP_MAX_TIMEOUT_SECS: u64 = 120;
+
+/// Encoded bytes of rendered records one key lookup may carry. Remote values
+/// are whatever peers send — up to a megabyte each, doubled when rendered as
+/// hex — and sixteen of them plus the merged copy would overrun
+/// `SESSION_MAX_MESSAGE_BYTES`, which fails the frame and ends the whole
+/// Session. Past the budget a record keeps its metadata and is marked
+/// `values_truncated`, as the local listing does.
+const DHT_LOOKUP_VALUE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
+/// `record` within what is left of `budget`: whole if it fits, else its
+/// values withheld and `values_truncated` set. Charges what it keeps.
+fn within_budget(mut record: DhtRecord, budget: &mut usize) -> DhtRecord {
+    use kwaai_rpc::prost::Message as _;
+    let len = record.encoded_len();
+    if len <= *budget {
+        *budget -= len;
+        return record;
+    }
+    record.value = None;
+    record.subkeys.clear();
+    record.values_truncated = true;
+    *budget = budget.saturating_sub(record.encoded_len());
+    record
+}
 
 /// Serve a `dht_lookup` op: locate a peer through Kademlia, or ask peers for
 /// one hivemind key.
@@ -3519,6 +3564,10 @@ async fn spawn_session_dht_lookup(
         let result = tokio::select! {
             r = run_dht_lookup(&req, &cfg, net) => r,
             _ = cancel_rx => Err((ErrorCode::Cancelled, "cancelled".to_string())),
+            _ = out_tx.closed() => {
+                cancels.lock().await.remove(&id);
+                return;
+            }
         };
         cancels.lock().await.remove(&id);
         match result {
@@ -3559,7 +3608,7 @@ async fn run_dht_lookup(
         ));
     };
     let budget = std::time::Duration::from_secs(if req.timeout_secs > 0 {
-        req.timeout_secs as u64
+        (req.timeout_secs as u64).min(DHT_LOOKUP_MAX_TIMEOUT_SECS)
     } else {
         DHT_LOOKUP_TIMEOUT_SECS
     });
@@ -3645,6 +3694,7 @@ async fn run_dht_lookup(
     let now = kwaai_hivemind_dht::value::get_dht_time();
     let mut rows = Vec::with_capacity(answers.len());
     let mut best: Option<DhtRecord> = None;
+    let mut value_budget = DHT_LOOKUP_VALUE_BUDGET_BYTES;
 
     for (peer, outcome, elapsed) in answers {
         let mut row = DhtLookupPeer {
@@ -3682,7 +3732,7 @@ async fn run_dht_lookup(
                             best = Some(record.clone());
                         }
                         row.outcome = DhtLookupOutcome::Found as i32;
-                        row.record = Some(record);
+                        row.record = Some(within_budget(record, &mut value_budget));
                     }
                 },
             },
@@ -3695,7 +3745,8 @@ async fn run_dht_lookup(
         key: req.key.clone(),
         key_id: hex::encode(&key_id),
         peers: rows,
-        record: best,
+        // Charged last, so the merged copy is the first to lose its values.
+        record: best.map(|b| within_budget(b, &mut value_budget)),
         ..Default::default()
     })
 }

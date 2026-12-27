@@ -33,7 +33,9 @@ async fn peers() -> Result<Vec<ReputationPeer>> {
     };
     match daemon {
         Ok(peers) => Ok(peers),
-        Err(RpcError::NotRunning) => Ok(crate::grpc_server::reputation_peers(
+        // No daemon, or one too old to answer: reading the file is safe
+        // either way, since reading cannot lose anyone's write.
+        Err(RpcError::NotRunning | RpcError::TooOld) => Ok(crate::grpc_server::reputation_peers(
             &ReputationStore::load(),
         )),
         Err(e) => Err(fail(e)),

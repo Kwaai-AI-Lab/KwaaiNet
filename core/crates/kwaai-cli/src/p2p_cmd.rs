@@ -320,6 +320,7 @@ async fn peers_find(peer_id_str: String, timeout: i64) -> Result<()> {
         // Any failure of the lookup itself reads as "not found", as it did
         // over the control socket; failing to reach the daemon does not.
         Err(RpcError::Op { .. }) => None,
+        Err(e @ RpcError::TooOld) => return Err(fail(e)),
         Err(e) => return Err(fail(e)),
     };
     match found {

@@ -55,7 +55,15 @@ pub enum RpcError {
     },
     /// The connection broke, or the daemon said something we cannot read.
     Transport(String),
+    /// The running daemon does not know this operation: it predates the
+    /// binary asking (updated without a restart). It answers an unknown
+    /// `ClientFrame` body with INVALID_ARGUMENT "ClientFrame missing body".
+    TooOld,
 }
+
+/// What a daemon says to a `ClientFrame` body it cannot decode — an
+/// operation added after it was built.
+const UNKNOWN_OP: &str = "ClientFrame missing body";
 
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -71,6 +79,10 @@ impl std::fmt::Display for RpcError {
                 write!(f, "the node reported {}: {message}", code.as_str_name())
             }
             RpcError::Transport(detail) => write!(f, "talking to the node failed: {detail}"),
+            RpcError::TooOld => f.write_str(
+                "the running node predates this command — restart it (`kwaainet restart`) \
+                 so it runs the installed binary",
+            ),
         }
     }
 }
@@ -282,6 +294,12 @@ impl RpcClient {
             }
             match frame.body {
                 Some(server_frame::Body::Done(_)) => break,
+                Some(server_frame::Body::Error(e))
+                    if e.code == kwaai_rpc::v1::error::Code::InvalidArgument as i32
+                        && e.message == UNKNOWN_OP =>
+                {
+                    return Err(RpcError::TooOld)
+                }
                 Some(server_frame::Body::Error(e)) => {
                     return Err(RpcError::Op {
                         code: kwaai_rpc::v1::error::Code::try_from(e.code)

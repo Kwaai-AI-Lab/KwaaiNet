@@ -1134,7 +1134,11 @@ message PeerCallRequest {
     repeated string addrs = 4;
 
     // Budget for the whole call, dial included, in milliseconds. 0 uses
-    // the node's unary request timeout. Capped at 600 000.
+    // the node's unary request timeout. Capped at 600 000 — and the call
+    // itself still ends at the node's unary request timeout
+    // (`request_timeout`, 60 s by default), so a larger value only helps
+    // on a node configured with a longer one. A client that closes its
+    // session ends the call too.
     uint32 timeout_ms = 5;
 }
 
@@ -1208,7 +1212,9 @@ message DhtLookupRequest {
     repeated string peers = 2;
 
     // Budget: per peer for `key`, for the whole walk for `peer_id`.
-    // 0 uses the daemon's default (10 s).
+    // 0 uses the daemon's default (10 s); capped at 120. A key lookup's
+    // rendered values are capped at 8 MiB per reply; records past that
+    // keep their metadata with `values_truncated` set.
     uint32 timeout_secs = 3;
 
     // A libp2p peer id, base58, to locate through Kademlia — what
