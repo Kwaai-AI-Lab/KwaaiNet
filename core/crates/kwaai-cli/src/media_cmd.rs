@@ -103,6 +103,9 @@ pub fn read_wav_16k(path: &std::path::Path) -> Result<Vec<i16>> {
     if spec.sample_format != hound::SampleFormat::Int || spec.bits_per_sample != 16 {
         bail!("{} is not 16-bit PCM", path.display());
     }
+    if spec.sample_rate == 0 {
+        bail!("{} has a sample rate of 0 Hz", path.display());
+    }
     let all: Vec<i16> = r.samples::<i16>().collect::<Result<_, _>>()?;
     let mono: Vec<i16> = all
         .iter()
@@ -153,7 +156,11 @@ async fn listen(wav: &std::path::Path) -> Result<()> {
 
     // The mic's pace: one 100 ms chunk per 100 ms.
     let sender = tokio::spawn(async move {
-        let chunks: Vec<&[i16]> = pcm.chunks(STT_SAMPLE_RATE as usize / 10).collect();
+        let mut chunks: Vec<&[i16]> = pcm.chunks(STT_SAMPLE_RATE as usize / 10).collect();
+        // An empty file still sends the end marker, or the op never finishes.
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
         let n = chunks.len();
         for (i, c) in chunks.into_iter().enumerate() {

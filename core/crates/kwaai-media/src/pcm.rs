@@ -29,7 +29,11 @@ pub fn i16_to_s16le(samples: &[i16]) -> Vec<u8> {
 }
 
 /// Linear resampling: adequate for speech fed to STT, not for playback.
+/// A rate of 0 Hz has no samples to give: the result is empty.
 pub fn resample_linear(src: &[i16], from_hz: u32, to_hz: u32) -> Vec<i16> {
+    if from_hz == 0 || to_hz == 0 {
+        return Vec::new();
+    }
     if from_hz == to_hz || src.is_empty() {
         return src.to_vec();
     }
@@ -57,6 +61,12 @@ mod tests {
         assert_eq!(out.len(), 1600);
         assert_eq!(out[0], 0);
         assert_eq!(out[3], 5, "sample 3 at 16k is sample 4.5 at 24k");
+    }
+
+    #[test]
+    fn zero_hz_is_empty_not_a_panic() {
+        assert!(resample_linear(&[1, 2, 3], 0, 16_000).is_empty());
+        assert!(resample_linear(&[1, 2, 3], 16_000, 0).is_empty());
     }
 
     #[test]

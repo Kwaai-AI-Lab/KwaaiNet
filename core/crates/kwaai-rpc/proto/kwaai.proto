@@ -1733,8 +1733,9 @@ message MediaChunk {
     bool end = 9;
     oneof payload {
         bytes data = 10;
-        // 11 is reserved for a shared-memory reference.
     }
+    // For a shared-memory reference in `payload`.
+    reserved 11;
 }
 
 enum MediaEventKind {
