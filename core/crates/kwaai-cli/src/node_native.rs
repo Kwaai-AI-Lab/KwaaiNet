@@ -25,8 +25,8 @@
 //! # What is deliberately identical
 //!
 //! The **peer ID** (same key file, same libp2p protobuf encoding), the
-//! **control socket** (`ControlServer` on the path `KWAAINET_SOCKET` or
-//! `DEFAULT_SOCKET_NAME` names, which every external client already dials), the
+//! **control socket** (`ControlServer` at `kwaai_p2p_daemon::daemon_socket()`,
+//! the address the supervised `shard serve` / `storage serve` workers dial), the
 //! **announce records** (`announce.rs`, byte-for-byte), the **re-announce
 //! cadence** (300 s ± 30 s jitter, 360 s TTL), the **tombstone on shutdown**,
 //! and the **protocol IDs** of every handler.
@@ -286,11 +286,11 @@ impl NativeNode {
         }
 
         // ── Control socket ─────────────────────────────────────────────────
-        // Last, so external clients never observe a node whose handlers are
-        // only half-registered. Bound at the same address p2pd would have used,
-        // so the GUI, `kwaainet p2p …`, `shard serve` and the map crawler are
-        // unchanged.
-        let socket_addr = control_socket_addr();
+        // Last, so a worker never observes a node whose handlers are only
+        // half-registered. The private worker protocol for the supervised
+        // `shard serve` and `storage serve` children; everything else talks
+        // to the node over gRPC.
+        let socket_addr = kwaai_p2p_daemon::daemon_socket();
         let server = ControlServer::bind(&socket_addr, handle.clone())
             .await
             .with_context(|| format!("binding the control socket at {socket_addr}"))?;
@@ -948,28 +948,6 @@ fn record_reputation(rep: &mut crate::reputation::ReputationStore, timings: Vec<
     }
 }
 
-/// The control-socket multiaddr this node binds.
-///
-/// Resolved exactly as every client resolves it — `KWAAINET_SOCKET` if set,
-/// else the platform default — so `KWAAINET_SOCKET=… kwaainet run-node` and
-/// `KWAAINET_SOCKET=… kwaainet p2p peers list` still meet on the same path, and
-/// two nodes on one machine still get separate sockets.
-fn control_socket_addr() -> String {
-    match std::env::var("KWAAINET_SOCKET") {
-        Ok(sock) => {
-            #[cfg(unix)]
-            {
-                format!("/unix/{sock}")
-            }
-            #[cfg(not(unix))]
-            {
-                sock
-            }
-        }
-        Err(_) => kwaai_p2p_daemon::default_socket_addr(),
-    }
-}
-
 /// Register the node's own "while we're alive, please answer these" protocols.
 ///
 /// The same three the p2pd path registers over the control socket, with the
@@ -1107,7 +1085,7 @@ mod tests {
         // against an announce path that was broken outright.
         let home = tempfile::tempdir().expect("tmpdir");
         let config = seed_like_config(true, home.path());
-        // `control_socket_addr` wraps a path in `/unix/…` only on POSIX; on
+        // `kwaai_p2p_daemon::daemon_socket` wraps a path in `/unix/…` only on POSIX; on
         // Windows the variable must already be a multiaddr, and a Unix one
         // cannot bind there. Port 0 keeps parallel test binaries from
         // colliding.

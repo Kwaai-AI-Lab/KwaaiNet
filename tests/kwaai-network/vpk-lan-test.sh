@@ -73,7 +73,7 @@ run_machine_a() {
 
     # ── Step 1: Show identity ───────────────────────────────────────────────
     step "Step 1 — Node identity"
-    "$KWAAINET" identity show
+    "$KWAAINET" identity show || info "No identity yet — the node creates one on its first start"
     echo
     info "Copy the Peer ID above into VPK's config.toml as 'peer_id'"
 
@@ -174,7 +174,7 @@ run_machine_b() {
 
     # ── Step 1: Show identity ───────────────────────────────────────────────
     step "Step 1 — Node identity"
-    "$KWAAINET" identity show
+    "$KWAAINET" identity show || info "No identity yet — the node creates one on its first start"
 
     # ── Step 2: Start node ──────────────────────────────────────────────────
     step "Step 2 — Start KwaaiNet node"

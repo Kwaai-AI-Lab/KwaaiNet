@@ -170,9 +170,10 @@ async fn connect_then_list_peers_shows_the_remote() {
         );
     }
 
-    // DISCONNECT is the inverse and must clear the entry.
-    client
-        .disconnect_peer(&b.peer_id.to_bytes())
+    // A dropped connection must clear the entry. (DISCONNECT is no longer a
+    // worker verb, so the node drops it.)
+    a.handle
+        .disconnect_peer(b.peer_id)
         .await
         .expect("disconnect");
     let peers = client
@@ -313,26 +314,85 @@ async fn errors_are_reported_without_killing_the_connection() {
     node.shutdown().await;
 }
 
-/// Verbs this server does not serve must be refused cleanly with the Go
-/// daemon's wording, never hang and never half-succeed.
+/// Verbs outside the worker protocol must be refused cleanly with the Go
+/// daemon's wording, never hang and never half-succeed: DISCONNECT, DHT (every
+/// sub-verb, FIND_PEER included), PUBSUB and CONNMANAGER.
 #[tokio::test]
-async fn unsupported_verbs_are_refused_with_the_go_error_shape() {
+async fn verbs_outside_the_worker_protocol_are_refused_with_the_go_error_shape() {
+    use kwaai_p2p_daemon::p2pd::{dht_request, request, DhtRequest, DisconnectRequest, Request};
+
     let node = TestNode::spawn().await;
     let mut client = node.client().await;
 
-    // A DHT verb backed by neither kad records nor the hivemind path.
-    let err = client
-        .dht_put_value(b"k".to_vec(), b"v".to_vec(), None)
-        .await
-        .expect_err("DHT put is not served");
-    assert!(
-        err.to_string().contains("not supported"),
-        "expected the Go daemon's 'not supported', got: {err}"
-    );
-
-    // And the socket is still usable, so a client that probes an unsupported
-    // verb is not left with a dead connection.
-    client.identify().await.expect("connection still usable");
+    let find_peer = DhtRequest {
+        r#type: dht_request::Type::FindPeer as i32,
+        peer: Some(node.peer_id.to_bytes()),
+        ..Default::default()
+    };
+    let put_value = DhtRequest {
+        r#type: dht_request::Type::PutValue as i32,
+        key: Some(b"k".to_vec()),
+        value: Some(b"v".to_vec()),
+        ..Default::default()
+    };
+    let refused = [
+        (
+            "DISCONNECT",
+            Request {
+                r#type: request::Type::Disconnect as i32,
+                disconnect: Some(DisconnectRequest {
+                    peer: node.peer_id.to_bytes(),
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            "DHT FIND_PEER",
+            Request {
+                r#type: request::Type::Dht as i32,
+                dht: Some(find_peer),
+                ..Default::default()
+            },
+        ),
+        (
+            "DHT PUT_VALUE",
+            Request {
+                r#type: request::Type::Dht as i32,
+                dht: Some(put_value),
+                ..Default::default()
+            },
+        ),
+        (
+            "PUBSUB",
+            Request {
+                r#type: request::Type::Pubsub as i32,
+                ..Default::default()
+            },
+        ),
+        (
+            "CONNMANAGER",
+            Request {
+                r#type: request::Type::Connmanager as i32,
+                ..Default::default()
+            },
+        ),
+    ];
+    for (verb, req) in refused {
+        let err = tokio::time::timeout(TIMEOUT, client.send_request(req))
+            .await
+            .unwrap_or_else(|_| panic!("{verb} must be answered, not hang"))
+            .expect_err(verb);
+        assert!(
+            err.to_string().contains("not supported"),
+            "{verb}: expected the Go daemon's 'not supported', got: {err}"
+        );
+        // And the socket is still usable, so a client that sends one of these
+        // is not left with a dead connection.
+        client
+            .identify()
+            .await
+            .unwrap_or_else(|e| panic!("connection still usable after {verb}: {e}"));
+    }
 
     node.shutdown().await;
 }

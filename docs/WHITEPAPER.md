@@ -213,7 +213,7 @@ VPK nodes serve three roles:
 
 Every document, embedding, and metadata entry carries a `tenant_id` bound to its originating DID. All query execution is scoped to that identifier. Multiple tenants may share a physical Eve node without access to each other's data; the `tenant_id` column propagates through all storage, index, and audit tables.
 
-A DHT-backed shard manager is planned to maintain the mapping from tenant knowledge bases to Eve nodes, handle replication, and rebalance on churn — applying the same gap-filling logic described for inference block sharding. Today a Bob node discovers Eve nodes by PeerId through the DHT and uses one; `vpk shard` and `vpk resolve` are stubs.
+A DHT-backed shard manager is planned to maintain the mapping from tenant knowledge bases to Eve nodes, handle replication, and rebalance on churn — applying the same gap-filling logic described for inference block sharding. Today a Bob node discovers Eve nodes by PeerId through the DHT and uses one; there is no shard-placement or shard-resolution command yet.
 
 ### 5.3 Homomorphic Encryption for Confidential Vector Search
 

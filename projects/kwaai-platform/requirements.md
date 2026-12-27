@@ -10,10 +10,10 @@ a consistent user experience.
 
 1. **FR-P1** Provide a single `kwaainet` binary that dispatches all subcommands: identity, trust, p2p, shard, rag, vpk, setup, node.
 2. **FR-P2** Persist configuration at `~/.kwaainet/config.yaml`; config fields use `#[serde(default)]` with `skip_serializing_if` so missing fields don't invalidate old configs.
-3. **FR-P3** `kwaainet setup --get-deps` downloads and installs `p2pd` for the current platform without requiring the user to visit GitHub.
+3. **FR-P3** ~~`kwaainet setup --get-deps` downloads and installs `p2pd`~~ — retired with the Go daemon; the flag is removed.
 4. **FR-P4** Shell and PowerShell installers (cargo-dist) must install both `kwaainet` and `p2pd` in a single invocation.
 5. **FR-P5** Homebrew tap formula (`Kwaai-AI-Lab/homebrew-tap`) must stay in sync with releases.
-6. **FR-P6** Print a clear warning when `p2pd` is not found at startup; direct user to `kwaainet setup --get-deps`.
+6. **FR-P6** ~~Warn when `p2pd` is not found at startup~~ — retired with the Go daemon.
 7. **FR-P7** summit-server must start, serve its endpoints, and respond to health checks.
 8. **FR-P8** Auto-start service (`kwaainet start --daemon`) must work on macOS (launchd), Linux (systemd), and Windows (service).
 9. **FR-P9** All terminal output uses the display module helpers; no raw `println!` in command handlers.

@@ -1,10 +1,9 @@
 //! Daemon process lifecycle management
 //!
-//! Handles PID files, lock files, status files, start/stop/restart,
+//! Handles PID files, lock files, start/stop/restart,
 //! and process health queries via sysinfo.
 
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 use sysinfo::{Pid, System};
@@ -13,31 +12,12 @@ use tracing::{debug, info, warn};
 use crate::config::{log_dir, run_dir};
 
 // ---------------------------------------------------------------------------
-// Status file
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct NodeStatus {
-    pub running: bool,
-    pub pid: Option<u32>,
-    pub uptime_secs: Option<u64>,
-    pub cpu_percent: Option<f32>,
-    pub memory_mb: Option<f64>,
-    pub memory_percent: Option<f32>,
-    pub connections: Option<u32>,
-    pub threads: Option<u32>,
-    pub started_at: Option<u64>,
-    pub health_monitoring: Option<serde_json::Value>,
-}
-
-// ---------------------------------------------------------------------------
 // DaemonManager
 // ---------------------------------------------------------------------------
 
 pub struct DaemonManager {
     pub pid_file: PathBuf,
     pub lock_file: PathBuf,
-    pub status_file: PathBuf,
 }
 
 impl DaemonManager {
@@ -48,7 +28,6 @@ impl DaemonManager {
         Self {
             pid_file: run.join("kwaainet.pid"),
             lock_file: run.join("kwaainet.lock"),
-            status_file: run.join("kwaainet.status"),
         }
     }
 
@@ -157,22 +136,6 @@ impl DaemonManager {
             }
             None => false,
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // Status file (JSON)
-    // -----------------------------------------------------------------------
-
-    #[allow(dead_code)]
-    pub fn write_status(&self, status: &NodeStatus) -> Result<()> {
-        let text = serde_json::to_string_pretty(status).context("serializing status")?;
-        std::fs::write(&self.status_file, text)
-            .with_context(|| format!("writing status file {}", self.status_file.display()))
-    }
-
-    pub fn read_status(&self) -> Option<NodeStatus> {
-        let text = std::fs::read_to_string(&self.status_file).ok()?;
-        serde_json::from_str(&text).ok()
     }
 
     // -----------------------------------------------------------------------
@@ -554,7 +517,6 @@ mod instance_lock_tests {
         let mgr = || DaemonManager {
             pid_file: tmp.path().join("kwaainet.pid"),
             lock_file: tmp.path().join("kwaainet.lock"),
-            status_file: tmp.path().join("kwaainet.status"),
         };
 
         let first = mgr().acquire_instance_lock().unwrap();

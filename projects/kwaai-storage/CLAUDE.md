@@ -61,7 +61,7 @@ VPK health endpoint: `GET /api/health` → `{status, version, peer_id, tenant_co
 
 **In progress / planned:**
 - `vpk discover` — query DHT for available VPK nodes (stub implemented, needs DHT integration)
-- `vpk shard` / `vpk resolve` — Phase 2/3 cross-node placement and DHT resolution
+- Cross-node placement and DHT resolution of a sharded KB (the `vpk shard` / `vpk resolve` stubs were removed; `vpk tenant` and `vpk bench` are the shipped surface)
 - Database migration: `tenant_id` column on documents, index_mapping, audit_log in PHE repo
 - `peer_id`, `mode` fields in PHE `src/config.rs`
 

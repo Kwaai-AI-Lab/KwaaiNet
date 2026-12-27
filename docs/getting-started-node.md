@@ -67,7 +67,7 @@ You should see usage information for commands such as `setup`, `start`, `stop`, 
 
 ## 3. Initialize your node
 
-Before running as a daemon, initialize identity, configuration, and dependencies.
+Before running as a daemon, create the configuration and runtime directories.
 
 ```bash
 kwaainet setup
@@ -75,20 +75,19 @@ kwaainet setup
 
 This will:
 
-- Generate an Ed25519 keypair at `~/.kwaainet/identity.key`.
-- Derive your `PeerId` and `did:peer:` DID from that keypair.
-- Create default config files and select a smart default node name (e.g. `alice-linux-aarch64`).
-- Download and configure required dependencies (e.g. `p2pd`) if missing.
+- Create `~/.kwaainet/config.yaml` with defaults, and the `run/` and `logs/` directories.
 
-> If `p2pd` is not found after setup, run `kwaainet setup --get-deps` to download it automatically.
+The node's identity — an Ed25519 keypair at `~/.kwaainet/identity.key`, from which its
+`PeerId` and `did:peer:` DID are derived — is generated the first time the node starts.
+A deployment that brings its own key sets `identity_key` in config instead.
 
-You can inspect your identity:
+Once the node has started, you can inspect its identity:
 
 ```bash
 kwaainet identity show
 ```
 
-This prints your node's `PeerId`, `did:peer:` DID, and other identity details anchored in the trust core.
+This prints the `PeerId`, `did:peer:` DID and other identity details of the key the node uses (honouring `identity_key`). It never creates a key: before the first start it says there is no identity yet.
 
 ---
 

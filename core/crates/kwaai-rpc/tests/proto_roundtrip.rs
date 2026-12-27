@@ -649,3 +649,206 @@ fn conversation_cache_roundtrip() {
         assert_eq!(decoded, frame);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Config ops (#316 T4): ClientFrame 40-42, ServerFrame 40-41
+// ---------------------------------------------------------------------------
+
+/// Each config op rides its own oneof tag, asserted as wire bytes (a
+/// decode-back check passes for any tag protoc accepts).
+/// (tag << 3) | 2 as a varint: 40 => [0xc2, 0x02], 41 => [0xca, 0x02],
+/// 42 => [0xd2, 0x02].
+#[test]
+fn config_frames_occupy_oneof_tags_40_to_42() {
+    use kwaai_rpc::v1::{
+        ConfigChange, ConfigGetReply, ConfigGetRequest, ConfigReloadRequest, ConfigSetRequest,
+    };
+    let client = |body| {
+        ClientFrame {
+            id: 0,
+            body: Some(body),
+        }
+        .encode_to_vec()
+    };
+    assert_eq!(
+        client(client_frame::Body::ConfigGet(ConfigGetRequest::default())),
+        vec![0xc2, 0x02, 0x00],
+        "ClientFrame.config_get must serialise at proto tag 40"
+    );
+    assert_eq!(
+        client(client_frame::Body::ConfigSet(ConfigSetRequest::default())),
+        vec![0xca, 0x02, 0x00],
+        "ClientFrame.config_set must serialise at proto tag 41"
+    );
+    assert_eq!(
+        client(client_frame::Body::ConfigReload(
+            ConfigReloadRequest::default()
+        )),
+        vec![0xd2, 0x02, 0x00],
+        "ClientFrame.config_reload must serialise at proto tag 42"
+    );
+
+    let server = |body| {
+        ServerFrame {
+            id: 1,
+            body: Some(body),
+        }
+        .encode_to_vec()
+    };
+    assert_eq!(
+        server(server_frame::Body::ConfigGet(ConfigGetReply::default())),
+        vec![0x08, 0x01, 0xc2, 0x02, 0x00],
+        "ServerFrame.config_get must serialise at proto tag 40"
+    );
+    assert_eq!(
+        server(server_frame::Body::ConfigChange(ConfigChange::default())),
+        vec![0x08, 0x01, 0xca, 0x02, 0x00],
+        "ServerFrame.config_change must serialise at proto tag 41"
+    );
+}
+
+#[test]
+fn config_set_request_roundtrip_all_forms() {
+    use kwaai_rpc::v1::{ConfigEntry, ConfigSetRequest};
+    let original = ConfigSetRequest {
+        entries: vec![
+            ConfigEntry {
+                key: "shard.max_tokens".into(),
+                value: "99".into(),
+            },
+            ConfigEntry {
+                key: "blocks".into(),
+                value: "3".into(),
+            },
+        ],
+        document: "shard:\n  max_tokens: null\n".into(),
+        unset: vec!["public_name".into()],
+    };
+    let frame = ClientFrame {
+        id: 9,
+        body: Some(client_frame::Body::ConfigSet(original.clone())),
+    };
+    let decoded = ClientFrame::decode(frame.encode_to_vec().as_slice()).expect("decode");
+    assert_eq!(decoded.id, 9);
+    match decoded.body {
+        Some(client_frame::Body::ConfigSet(got)) => assert_eq!(got, original),
+        other => panic!("expected config_set, got {other:?}"),
+    }
+}
+
+#[test]
+fn config_change_roundtrip() {
+    use kwaai_rpc::v1::ConfigChange;
+    let original = ConfigChange {
+        changed: vec!["blocks".into(), "shard.max_tokens".into()],
+        restart_required: vec!["blocks".into()],
+        restart_pending: vec!["blocks".into(), "model".into()],
+    };
+    let decoded = ConfigChange::decode(original.encode_to_vec().as_slice()).expect("decode");
+    assert_eq!(decoded, original);
+    // An empty change (nothing changed) is an empty body, not an error.
+    assert!(ConfigChange::default().encode_to_vec().is_empty());
+}
+
+/// `file_value` / `effective_value` are proto3 `optional`: absent means the
+/// key is unset, and must not widen to `Some("")`.
+#[test]
+fn config_get_reply_keeps_absent_values_absent() {
+    use kwaai_rpc::v1::{ConfigGetReply, ConfigGetRequest};
+    let set = ConfigGetReply {
+        file_yaml: "blocks: 3\n".into(),
+        effective_yaml: "blocks: 4\n".into(),
+        restart_pending: vec!["blocks".into()],
+        key: "blocks".into(),
+        file_value: Some("3".into()),
+        effective_value: Some("4".into()),
+    };
+    assert_eq!(
+        ConfigGetReply::decode(set.encode_to_vec().as_slice()).unwrap(),
+        set
+    );
+    let unset = ConfigGetReply {
+        key: "port".into(),
+        effective_value: Some("8080".into()),
+        file_value: None,
+        ..Default::default()
+    };
+    let back = ConfigGetReply::decode(unset.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(back.file_value, None, "an unset key stays absent");
+    assert_eq!(back.effective_value.as_deref(), Some("8080"));
+    // Empty is distinct from absent.
+    let empty = ConfigGetReply {
+        file_value: Some(String::new()),
+        ..Default::default()
+    };
+    assert_eq!(
+        ConfigGetReply::decode(empty.encode_to_vec().as_slice())
+            .unwrap()
+            .file_value,
+        Some(String::new())
+    );
+    let req = ConfigGetRequest {
+        key: "shard.max_tokens".into(),
+    };
+    assert_eq!(
+        ConfigGetRequest::decode(req.encode_to_vec().as_slice()).unwrap(),
+        req
+    );
+}
+
+/// What an older daemon sees: its ClientFrame has no arm at 40-42, so prost
+/// drops the field and the frame decodes with no body. That is why the CLI
+/// treats INVALID_ARGUMENT "ClientFrame missing body" as "this node predates
+/// the config ops". Modelled with a frame that knows only `ping`.
+#[test]
+fn an_older_daemon_decodes_a_config_frame_as_a_missing_body() {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldClientFrame {
+        #[prost(uint64, tag = "1")]
+        id: u64,
+        #[prost(oneof = "old::Body", tags = "10")]
+        body: Option<old::Body>,
+    }
+    mod old {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum Body {
+            #[prost(message, tag = "10")]
+            Ping(kwaai_rpc::v1::PingRequest),
+        }
+    }
+
+    for body in [
+        client_frame::Body::ConfigGet(Default::default()),
+        client_frame::Body::ConfigSet(kwaai_rpc::v1::ConfigSetRequest {
+            entries: vec![kwaai_rpc::v1::ConfigEntry {
+                key: "blocks".into(),
+                value: "3".into(),
+            }],
+            ..Default::default()
+        }),
+        client_frame::Body::ConfigReload(Default::default()),
+    ] {
+        let bytes = ClientFrame {
+            id: 5,
+            body: Some(body),
+        }
+        .encode_to_vec();
+        let old = OldClientFrame::decode(bytes.as_slice()).expect("an old daemon still decodes it");
+        assert_eq!(
+            old.id, 5,
+            "the id survives, so the error reaches the caller"
+        );
+        assert_eq!(old.body, None, "the unknown arm is dropped");
+    }
+
+    // Positive control: the old frame does decode an arm it knows.
+    let ping = ClientFrame {
+        id: 6,
+        body: Some(client_frame::Body::Ping(
+            kwaai_rpc::v1::PingRequest::default(),
+        )),
+    }
+    .encode_to_vec();
+    let old = OldClientFrame::decode(ping.as_slice()).unwrap();
+    assert!(matches!(old.body, Some(old::Body::Ping(_))));
+}

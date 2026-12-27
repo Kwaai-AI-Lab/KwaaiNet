@@ -29,7 +29,7 @@ graph TD
     end
 
     subgraph kwaai-p2p-daemon
-        Daemon[p2pd\nUnix socket server\n/tmp/kwaai-p2pd.sock]
+        Daemon[ControlServer\nworker control socket\nshard serve / storage serve only]
     end
 
     subgraph kwaai-hivemind-dht

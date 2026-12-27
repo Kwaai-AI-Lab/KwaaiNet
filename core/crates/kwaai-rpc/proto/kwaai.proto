@@ -215,6 +215,33 @@ message ClientFrame {
         // (EMBEDDING) frames, then one RagReembedReply, then Done.
         // Cancellable; the session closing cancels it too.
         RagReembedRequest rag_reembed = 36;
+
+        // --- Config ops (tags 40-42, #316 T4) ---
+        // 31-37 are taken by the ops above, and 31-34 were also held by
+        // the parked media branches, so config starts at 40 and pairs
+        // ClientFrame/ServerFrame tags where it can.
+        //
+        // A daemon predating these ops answers INVALID_ARGUMENT
+        // ("ClientFrame missing body"): prost drops the unknown arm. A
+        // client treats that, and UNIMPLEMENTED, as "this node cannot
+        // change config live" and must not fall back to writing
+        // config.yaml behind the running daemon's back.
+
+        // Read config: the file as written (operator intent, set keys
+        // only), the daemon's running snapshot, and which file changes
+        // are waiting for a restart. One ServerFrame.config_get, then Done.
+        ConfigGetRequest config_get = 40;
+
+        // Change config.yaml: validate, write atomically, swap the
+        // daemon's snapshot. One ServerFrame.config_change, then Done. An
+        // invalid edit ends in Error (INVALID_ARGUMENT) and leaves the
+        // file unchanged.
+        ConfigSetRequest config_set = 41;
+
+        // Re-read config.yaml (after an external edit), validate, swap.
+        // One ServerFrame.config_change, then Done. A file that does not
+        // parse ends in Error (INVALID_ARGUMENT) and the snapshot stays.
+        ConfigReloadRequest config_reload = 42;
     }
 }
 
@@ -332,6 +359,13 @@ message ServerFrame {
         // `notes` field, so a client that never asks never sees this body.
         // Never terminal. No ClientFrame pairs with 37.
         RagNote rag_note = 37;
+
+        // Reply to a ConfigGetRequest.
+        ConfigGetReply config_get = 40;
+
+        // Reply to a ConfigSetRequest or a ConfigReloadRequest: what
+        // changed and whether it needs a restart.
+        ConfigChange config_change = 41;
     }
 }
 
@@ -497,8 +531,62 @@ message ShardRunRequest {
     // one predating messages answers role/content afresh.
     bool continue_final = 7;
 
-    // 8-15 reserved for high-frequency metadata.
-    // 16+ reserved for sampling controls / routing hints.
+    // ── Run shape (#316 T3: `kwaainet shard run` / `shard api` are thin
+    // clients of this op). Every field below is optional in effect: absent,
+    // empty or zero means "the daemon decides", exactly as before the field
+    // existed, so an old client sends nothing new. A daemon predating these
+    // fields ignores them and runs with its defaults — a client can tell,
+    // because such a daemon's RESOLVED event carries no `max_tokens`.
+
+    // Generation cap. Unset or 0: the node's shard.max_tokens.
+    optional uint32 max_tokens = 8;
+
+    // Transformer blocks in the model. Unset or 0: the daemon's model
+    // config (num_hidden_layers).
+    optional uint32 total_blocks = 9;
+
+    // Session id (the servers' KV-cache key) for the first attempt. Unset:
+    // random. A rebuilt path always moves to a fresh one.
+    optional uint64 session_id = 10;
+
+    // 11-15 reserved for high-frequency metadata.
+
+    // Sampling. Unset: temperature 1.0, top_p 1.0, top_k 0 (disabled).
+    optional float temperature = 16;
+    optional float top_p = 17;
+    optional uint32 top_k = 18;
+
+    // How each decode step travels the path. ROUTE_DEFAULT:
+    // shard.forward_chain.originate on the daemon.
+    enum Route {
+        ROUTE_DEFAULT = 0;
+        // Back to the coordinator after every hop.
+        ROUTE_STAR = 1;
+        // Hop to hop, returning once.
+        ROUTE_CHAIN = 2;
+    }
+    Route route = 19;
+
+    // A saved circuit (`kwaainet shard circuit create`) to route over
+    // instead of fresh DHT discovery. Looked up in the daemon's
+    // run/circuits.json; unknown or expired is NOT_FOUND.
+    optional string circuit_id = 20;
+
+    // Only block servers whose announced name contains this substring.
+    // Nothing matching is NO_PEERS_FOR_MODEL.
+    optional string name_filter = 21;
+
+    // Only this block server (libp2p peer id, base58).
+    optional string peer_id = 22;
+
+    // Tokenize `content` as given — no chat template — for plain
+    // completions. Ignores `messages`.
+    bool raw_prompt = 23;
+
+    // Directory holding the model's tokenizer.json, on the daemon's host.
+    // Unset: the HF cache snapshot of the model. The Session is local
+    // (Unix socket or loopback), so client and daemon share a filesystem.
+    optional string model_path = 24;
 }
 
 // One turn of a ShardRunRequest conversation.
@@ -630,6 +718,12 @@ message BlockPeer {
 
     // This entry is the answering node's own shard.
     bool is_self = 8;
+
+    // Dialable multiaddrs from the peer's own signed DHT record, without a
+    // trailing /p2p/<peer_id>. Empty for a peer whose binary predates them
+    // or whose record failed verification, and from daemons predating this
+    // field.
+    repeated string dial_addrs = 9;
 }
 
 // Snapshot of which peers cover which blocks of the model.
@@ -1417,6 +1511,12 @@ enum InferencePhase {
     // duration_ms (whole run), message (the stop reason) and
     // dropped_events. Never itself dropped.
     INFERENCE_PHASE_COMPLETE = 12;
+
+    // The block servers this run will route over — after any circuit,
+    // name_filter or peer_id restriction, trust-enriched — emitted once
+    // before the first CHAIN_PINNED (and again if a rebuild has to look
+    // afresh). Sets: servers, total_blocks, covered_blocks, peer_count.
+    INFERENCE_PHASE_SERVERS = 14;
 }
 
 // Why a hop failed, which decides whether the peer stays eligible for
@@ -1465,6 +1565,10 @@ message InferenceHop {
 
     // Tokens/sec the peer claimed in its DHT announcement. 0 = unknown.
     double throughput = 7;
+
+    // Local trust tier label ("UNKNOWN" / "KNOWN" / "VERIFIED" /
+    // "TRUSTED"). Empty when the reputation system is disabled.
+    string trust_tier = 8;
 }
 
 // A single point-in-time event during a distributed run.
@@ -1561,6 +1665,28 @@ message InferenceEvent {
     // Progress events dropped because this client fell behind. Non-zero
     // means some earlier events are missing, not that they never happened.
     optional uint32 dropped_events = 80;
+
+    // ── Run summary (#316 T3) ──
+    // RESOLVED: the generation cap in force. Absent from a daemon that
+    // predates ShardRunRequest.max_tokens and the fields after it — which
+    // therefore ignored them.
+    optional uint32 max_tokens = 81;
+
+    // CHAIN_PINNED: prompt length in tokens (the conversation as
+    // templated). Also sets session_id, the session this pinned path runs.
+    optional uint32 input_tokens = 82;
+
+    // COMPLETE: how decode steps travelled, e.g. "star" or
+    // "forward chain (12 decode steps)".
+    string route = 83;
+
+    // COMPLETE, synthetic models only: steps whose payload was verified end
+    // to end, and the KV resets the servers reported along the way.
+    optional uint32 synthetic_steps = 84;
+    optional uint32 synthetic_kv_resets = 85;
+
+    // SERVERS: the candidate block servers, sorted by block_start.
+    repeated InferenceHop servers = 86;
 }
 
 // =====================================================================
@@ -2161,4 +2287,90 @@ message ChatToken {
     string text = 1;
     bool done = 2;
     optional string finish_reason = 3;
+}
+
+// =====================================================================
+// Config (Session.config_get / config_set / config_reload, #316 T4)
+// =====================================================================
+//
+// config.yaml is the operator's intent. A key present in the file is a
+// concrete value; an absent key means the built-in default. These ops
+// keep that distinction: an edit touches only the keys it names, and
+// defaults are never written into the file. CLI flags the daemon was
+// started with are overrides on the running snapshot and are never
+// written either.
+//
+// Keys are dotted paths into the YAML document ("shard.max_tokens",
+// "rag_kbs.default.eve_peer_id").
+
+// Read the node's config. An empty `key` asks for the whole document.
+message ConfigGetRequest {
+    string key = 1;
+}
+
+message ConfigGetReply {
+    // config.yaml as it is on disk (empty when there is no file).
+    string file_yaml = 1;
+
+    // The daemon's running snapshot: file values, defaults for unset
+    // keys, and the start flags, as YAML. Restart-only keys hold the
+    // values the node is running with, not the file's.
+    string effective_yaml = 2;
+
+    // Keys whose file value differs from the one the node started with
+    // and that only a restart applies.
+    repeated string restart_pending = 3;
+
+    // Echo of the request's key, when one was given.
+    string key = 4;
+
+    // That key's value in the file, as YAML. Absent when the file does
+    // not set it (the default applies).
+    optional string file_value = 5;
+
+    // That key's value in the running snapshot, as YAML. Absent when the
+    // key names nothing in the snapshot.
+    optional string effective_value = 6;
+}
+
+message ConfigEntry {
+    // Dotted key, as `kwaainet config set` takes it.
+    string key = 1;
+    // The value as typed; validated the way `config set` validates it.
+    string value = 2;
+}
+
+// One edit, applied all-or-nothing. Any combination of the three forms
+// may be sent; they apply in field order. An edit with nothing in it is
+// INVALID_ARGUMENT.
+message ConfigSetRequest {
+    // Keys `kwaainet config set` accepts, with its validation.
+    repeated ConfigEntry entries = 1;
+
+    // A partial YAML mapping merged into the file: mappings merge key by
+    // key, any other value replaces what is there, and `null` removes the
+    // key so its default applies. Scalars for keys `config set` knows get
+    // its validation; the merged document must parse as a config.
+    string document = 2;
+
+    // Keys to remove from the file, so their defaults apply.
+    repeated string unset = 3;
+}
+
+message ConfigReloadRequest {
+}
+
+// What a config_set or config_reload did.
+message ConfigChange {
+    // Keys whose value in the file changed, dotted. Empty when the edit
+    // or reload changed nothing.
+    repeated string changed = 1;
+
+    // The subset of `changed` the running node only picks up on restart.
+    // The rest are already in the daemon's snapshot and apply from the
+    // next operation (for example the next shard run).
+    repeated string restart_required = 2;
+
+    // Every key now waiting for a restart, including earlier edits.
+    repeated string restart_pending = 3;
 }

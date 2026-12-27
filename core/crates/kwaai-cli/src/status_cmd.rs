@@ -1,4 +1,4 @@
-//! `kwaainet status` and `kwaainet node-health`.
+//! `kwaainet status`, `kwaainet node-health` and `kwaainet health-status`.
 //!
 //! Each command gathers its facts into a view and renders the view into a
 //! [`Report`]. The renderers are pure, so the characterization tests in
@@ -308,4 +308,108 @@ pub async fn node_health() -> Result<()> {
         Some(e) => Err(fail(e)),
         None => Ok(()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// health-status
+// ---------------------------------------------------------------------------
+
+/// Everything `kwaainet health-status` prints: the node's health as its gRPC
+/// `Status` reports it, and whether health monitoring is enabled in config.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HealthStatusView {
+    pub uptime_secs: u64,
+    pub shard_ready: bool,
+    pub peer_count: u32,
+    pub bootstrap_reachable: u32,
+    pub bootstrap_total: u32,
+    /// `None` from a daemon that predates `resources`, or could not sample.
+    pub cpu_percent: Option<f32>,
+    pub memory_mb: Option<f64>,
+    /// `health_monitoring.enabled` in config.yaml.
+    pub monitoring_enabled: bool,
+}
+
+/// The view from the daemon's `StatusReply`. CPU and memory are read exactly
+/// as `status` reads them ([`status_view_from_reply`]): unknown, not zero,
+/// from a daemon that does not send them.
+pub fn health_status_view(reply: &StatusReply, monitoring_enabled: bool) -> HealthStatusView {
+    let status = status_view_from_reply(Some(reply));
+    HealthStatusView {
+        uptime_secs: reply.uptime_secs,
+        shard_ready: reply.shard_ready,
+        peer_count: reply.peer_count,
+        bootstrap_reachable: reply.bootstrap_reachable,
+        bootstrap_total: reply.bootstrap_total,
+        cpu_percent: status.cpu_percent,
+        memory_mb: status.memory_mb,
+        monitoring_enabled,
+    }
+}
+
+pub fn render_health_status(v: &HealthStatusView) -> Report {
+    let mut r = Report::new();
+    r.box_header("📊 Health Status");
+    r.line(format!("  Uptime:      {}", format_uptime(v.uptime_secs)));
+    r.line(format!(
+        "  Shard:       {}",
+        if v.shard_ready {
+            "✅ ready"
+        } else {
+            "⚫ not ready"
+        }
+    ));
+    r.line(format!("  Peers:       {}", v.peer_count));
+    // `bootstrap_total` 0 means the daemon could not derive any bootstrap
+    // peer id (or predates the field): unknowable, not healthy.
+    if v.bootstrap_total == 0 {
+        r.line("  Bootstrap:   unknown (no bootstrap peer ids)");
+    } else {
+        let mark = if v.bootstrap_reachable == 0 {
+            "❌"
+        } else {
+            "✅"
+        };
+        r.line(format!(
+            "  Bootstrap:   {mark} {}/{} reachable",
+            v.bootstrap_reachable, v.bootstrap_total
+        ));
+    }
+    r.line(format!(
+        "  CPU:         {}",
+        v.cpu_percent
+            .map(|c| format!("{c:.1}%"))
+            .unwrap_or_else(|| "n/a".to_string())
+    ));
+    r.line(format!(
+        "  Memory:      {}",
+        v.memory_mb
+            .map(|m| format!("{m:.0} MB"))
+            .unwrap_or_else(|| "n/a".to_string())
+    ));
+    r.blank();
+    r.line(format!(
+        "  Health monitoring: {}",
+        if v.monitoring_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    ));
+    r.separator();
+    r
+}
+
+/// `kwaainet health-status`: the running node's health from its gRPC
+/// `Status`. With no daemon it fails like every other gRPC command.
+pub async fn health_status() -> Result<()> {
+    let reply = async {
+        let mut client = RpcClient::connect().await?;
+        client.status().await
+    }
+    .await
+    .map_err(fail)?;
+    let cfg = KwaaiNetConfig::load_or_create()?;
+    render_health_status(&health_status_view(&reply, cfg.health_monitoring.enabled)).emit();
+    Ok(())
 }

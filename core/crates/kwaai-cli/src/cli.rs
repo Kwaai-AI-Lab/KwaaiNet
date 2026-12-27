@@ -88,7 +88,8 @@ pub enum Command {
     /// View or modify configuration
     Config(ConfigArgs),
 
-    /// View health monitoring status
+    /// Show the running node's health (uptime, shard, peers, bootstrap,
+    /// CPU, memory) and whether health monitoring is enabled
     HealthStatus,
 
     /// Enable health monitoring
@@ -105,9 +106,6 @@ pub enum Command {
 
     /// Force P2P network reconnection
     Reconnect,
-
-    /// P2P connection monitoring
-    Monitor(MonitorArgs),
 
     /// Check or install updates
     Update(UpdateArgs),
@@ -127,8 +125,8 @@ pub enum Command {
     /// Serve an OpenAI-compatible API backed by the local model
     Serve(ServeArgs),
 
-    /// Initial setup and dependency installation
-    Setup(SetupArgs),
+    /// Initial setup: create the config and runtime directories
+    Setup,
 
     /// Manage node identity and verifiable credentials
     Identity(IdentityArgs),
@@ -440,47 +438,6 @@ pub enum ServiceAction {
 }
 
 // ---------------------------------------------------------------------------
-// monitor
-// ---------------------------------------------------------------------------
-
-#[derive(Args)]
-pub struct MonitorArgs {
-    #[command(subcommand)]
-    pub action: MonitorAction,
-}
-
-#[derive(Subcommand)]
-pub enum MonitorAction {
-    /// Show connection statistics
-    Stats,
-    /// Configure disconnect alerts
-    Alert(AlertArgs),
-}
-
-#[derive(Args)]
-pub struct AlertArgs {
-    /// Enable alerts
-    #[arg(long)]
-    pub enable: bool,
-
-    /// Disable alerts
-    #[arg(long)]
-    pub disable: bool,
-
-    /// Alert after N minutes of disconnection
-    #[arg(long, value_name = "MINUTES")]
-    pub threshold: Option<u32>,
-
-    /// Webhook URL for alerts
-    #[arg(long, value_name = "URL")]
-    pub webhook: Option<String>,
-
-    /// Minimum connections before alerting
-    #[arg(long)]
-    pub min_connections: Option<u32>,
-}
-
-// ---------------------------------------------------------------------------
 // update
 // ---------------------------------------------------------------------------
 
@@ -625,24 +582,6 @@ pub enum VpkAction {
         /// Output machine-readable JSON (array of {public_name, peer_id, mode, capacity_gb, tenant_count})
         #[arg(long)]
         json: bool,
-    },
-
-    /// Shard a knowledge base across Eve nodes discovered via DHT
-    Shard {
-        /// Knowledge base identifier
-        #[arg(long, value_name = "NAME")]
-        kb_id: String,
-
-        /// Number of Eve nodes to distribute shards across
-        #[arg(long, value_name = "N", default_value = "1")]
-        eve_count: usize,
-    },
-
-    /// Resolve shard endpoints for a knowledge base from DHT
-    Resolve {
-        /// Knowledge base identifier
-        #[arg(long, value_name = "NAME")]
-        kb_id: String,
     },
 
     /// Manage storage tenants on Eve nodes via /kwaai/storage/1.0.0
@@ -791,12 +730,6 @@ pub enum StorageAction {
     /// Run the storage API server in the foreground (Ctrl+C to stop).
     /// Use 'kwaainet start --daemon' to run everything as a background service.
     Serve,
-
-    /// Alias for 'kwaainet start --daemon' (starts storage API alongside the node)
-    Start,
-
-    /// Alias for 'kwaainet stop' (stops all services including storage API)
-    Stop,
 
     /// Permanently delete all vector data and remove storage configuration
     Destroy {
@@ -1148,17 +1081,6 @@ pub struct CalibrateArgs {
     /// Apply a calibration profile: min, recommended, or max
     #[arg(long, value_name = "PROFILE")]
     pub apply: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
-// setup
-// ---------------------------------------------------------------------------
-
-#[derive(Args)]
-pub struct SetupArgs {
-    /// Deprecated: nothing is downloaded any more.
-    #[arg(long, hide = true)]
-    pub get_deps: bool,
 }
 
 // ---------------------------------------------------------------------------

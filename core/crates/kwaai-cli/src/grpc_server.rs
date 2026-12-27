@@ -111,7 +111,10 @@ struct InferenceState {
 }
 
 pub struct KwaaiNetService {
-    config: Arc<KwaaiNetConfig>,
+    /// The config the node runs with, swapped by config_set / config_reload.
+    /// Read it per operation through [`ConfigState::current`], never once
+    /// per Session: a Session can outlive a swap.
+    config: Arc<ConfigState>,
     inference: Arc<Mutex<Option<Arc<Mutex<InferenceState>>>>>,
     /// The native swarm handle, filled in once the p2p node is up.
     ///
@@ -194,7 +197,7 @@ impl KwaaiNetService {
         let net: Arc<RwLock<Option<NetworkHandle>>> = Arc::new(RwLock::new(None));
         let identity: IdentitySlot = Arc::default();
         Self {
-            config: Arc::new(config),
+            config: Arc::new(ConfigState::new(config, crate::config::config_file())),
             inference: Arc::new(Mutex::new(None)),
             net: net.clone(),
             dht: Arc::new(RwLock::new(None)),
@@ -223,7 +226,7 @@ impl KwaaiNetService {
             return Ok(existing.clone());
         }
 
-        let cfg = self.config.clone();
+        let cfg = self.config.current();
         // `InferenceEngine::new` and `load_model` are sync + CPU-heavy, so do
         // the work on the blocking pool and not on the gRPC reactor thread.
         let state = tokio::task::spawn_blocking(move || build_inference_state(&cfg))
@@ -299,8 +302,9 @@ impl KwaaiNet for KwaaiNetService {
         let cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        // Clone the bits each per-frame task captures.
-        let cfg = self.config.clone();
+        // Clone the bits each per-frame task captures. The config snapshot
+        // is taken per frame below, so a config_set applies to the next op.
+        let config_state = self.config.clone();
         let inference_slot = self.inference.clone();
         let net_slot = self.net.clone();
         let dht_slot = self.dht.clone();
@@ -345,6 +349,7 @@ impl KwaaiNet for KwaaiNetService {
                     }
                 };
 
+                let cfg = config_state.current();
                 match body {
                     client_frame::Body::Ping(_) => {
                         let _ = out_tx
@@ -509,6 +514,18 @@ impl KwaaiNet for KwaaiNetService {
                             out_tx.clone(),
                         )
                         .await;
+                    }
+
+                    client_frame::Body::ConfigGet(req) => {
+                        spawn_session_config_get(id, req, config_state.clone(), out_tx.clone());
+                    }
+
+                    client_frame::Body::ConfigSet(req) => {
+                        spawn_session_config_set(id, req, config_state.clone(), out_tx.clone());
+                    }
+
+                    client_frame::Body::ConfigReload(_) => {
+                        spawn_session_config_reload(id, config_state.clone(), out_tx.clone());
                     }
 
                     client_frame::Body::Cancel(Cancel { target_id }) => {
@@ -747,6 +764,17 @@ fn progress_to_proto(p: crate::shard_cmd::InferenceProgress) -> InferenceEvent {
         ProgressPhase::PathRebuild => InferencePhase::PathRebuild,
         ProgressPhase::TokenSampled => InferencePhase::TokenSampled,
         ProgressPhase::Complete => InferencePhase::Complete,
+        ProgressPhase::Servers => InferencePhase::Servers,
+    };
+    let hop_to_proto = |h: crate::shard_cmd::ProgressHop| InferenceHop {
+        peer_id: h.peer_id,
+        peer_name: h.peer_name,
+        block_start: h.block_start as u32,
+        block_end: h.block_end as u32,
+        is_self: h.is_self,
+        trust_score: h.trust_score,
+        throughput: h.throughput,
+        trust_tier: h.trust_tier.unwrap_or_default(),
     };
 
     let failure = match p.failure {
@@ -782,23 +810,21 @@ fn progress_to_proto(p: crate::shard_cmd::InferenceProgress) -> InferenceEvent {
         dht_prefix: p.dht_prefix.unwrap_or_default(),
         peer_count: p.peer_count.map(|v| v as u32),
         circuit_id: p.circuit_id.unwrap_or_default(),
-        hops: p
-            .hops
-            .into_iter()
-            .map(|h| InferenceHop {
-                peer_id: h.peer_id,
-                peer_name: h.peer_name,
-                block_start: h.block_start as u32,
-                block_end: h.block_end as u32,
-                is_self: h.is_self,
-                trust_score: h.trust_score,
-                throughput: h.throughput,
-            })
-            .collect(),
+        hops: p.hops.into_iter().map(hop_to_proto).collect(),
         dropped_events: p
             .dropped_events
             .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+        max_tokens: p.max_tokens.map(saturating_u32),
+        input_tokens: p.input_tokens.map(saturating_u32),
+        route: p.route.unwrap_or_default(),
+        synthetic_steps: p.synthetic_steps.map(saturating_u32),
+        synthetic_kv_resets: p.synthetic_kv_resets.map(saturating_u32),
+        servers: p.servers.into_iter().map(hop_to_proto).collect(),
     }
+}
+
+fn saturating_u32(v: usize) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
 }
 
 /// Map the originator's conversation-cache report onto the wire type.
@@ -851,15 +877,245 @@ fn classify_shard_error(msg: &str) -> ErrorCode {
     if msg.contains("candidate(s) for block") {
         return ErrorCode::AllCandidatesFailed;
     }
+    // A circuit_id naming no live circuit (`load_circuit_by_id`).
+    if msg.contains("not found (expired or never created)") {
+        return ErrorCode::NotFound;
+    }
     ErrorCode::Internal
+}
+
+// ---------------------------------------------------------------------------
+// Config: the daemon's snapshot and the config ops (#316 T4)
+// ---------------------------------------------------------------------------
+
+/// The config a running daemon holds.
+///
+/// `running` is what operations read: config.yaml as it was at start-up plus
+/// the start flags, with the keys a running node can pick up live
+/// ([`crate::config_edit::merge_live`]) refreshed on every config_set and
+/// config_reload. Restart-only keys keep their start-up values, so the
+/// snapshot keeps describing the node that is actually running.
+pub(crate) struct ConfigState {
+    path: PathBuf,
+    inner: std::sync::RwLock<ConfigFiles>,
+}
+
+struct ConfigFiles {
+    running: Arc<KwaaiNetConfig>,
+    /// config.yaml as the node started with it (no start flags).
+    started: KwaaiNetConfig,
+    /// config.yaml as last read or written by this daemon.
+    file: KwaaiNetConfig,
+}
+
+impl ConfigState {
+    /// `running` is the start-up config with the start flags applied; the
+    /// file itself is re-read here, flag-free, to compare later edits with.
+    fn new(running: KwaaiNetConfig, path: PathBuf) -> Self {
+        let file = crate::config_edit::load_file(&path).unwrap_or_else(|_| running.clone());
+        Self {
+            path,
+            inner: std::sync::RwLock::new(ConfigFiles {
+                running: Arc::new(running),
+                started: file.clone(),
+                file,
+            }),
+        }
+    }
+
+    /// The snapshot an operation should use.
+    fn current(&self) -> Arc<KwaaiNetConfig> {
+        self.read().running.clone()
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ConfigFiles> {
+        self.inner.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Install a new file state. Returns every restart-only key now pending.
+    /// Call with [`crate::config_edit::write_lock`] held, so swaps land in
+    /// the order the writes did.
+    fn swap(&self, fresh: KwaaiNetConfig) -> Result<Vec<String>> {
+        let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        g.running = Arc::new(crate::config_edit::merge_live(&g.running, &fresh));
+        g.file = fresh;
+        crate::config_edit::restart_pending(&g.started, &g.file)
+    }
+
+    fn pending(&self) -> Result<Vec<String>> {
+        let g = self.read();
+        crate::config_edit::restart_pending(&g.started, &g.file)
+    }
+}
+
+fn config_error_frame(id: u64, e: &anyhow::Error) -> ServerFrame {
+    let code = if crate::config_edit::is_invalid(e) {
+        ErrorCode::InvalidArgument
+    } else {
+        ErrorCode::Internal
+    };
+    error_frame(id, code, &format!("{e:#}"))
+}
+
+/// Send one reply body then Done, or the error.
+async fn send_config_reply(
+    id: u64,
+    out_tx: &mpsc::Sender<Result<ServerFrame, Status>>,
+    result: Result<server_frame::Body>,
+) {
+    match result {
+        Ok(body) => {
+            let _ = out_tx
+                .send(Ok(ServerFrame {
+                    id,
+                    body: Some(body),
+                }))
+                .await;
+            let _ = out_tx.send(Ok(done_frame(id))).await;
+        }
+        Err(e) => {
+            warn!(id, "config op failed: {e:#}");
+            let _ = out_tx.send(Ok(config_error_frame(id, &e))).await;
+        }
+    }
+}
+
+/// `config_get`: the file as written, the running snapshot, pending restarts.
+fn spawn_session_config_get(
+    id: u64,
+    req: kwaai_rpc::v1::ConfigGetRequest,
+    state: Arc<ConfigState>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    tokio::spawn(async move {
+        let st = state.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<server_frame::Body> {
+            let file_yaml = match std::fs::read_to_string(&st.path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e).with_context(|| format!("reading {}", st.path.display())),
+            };
+            let running = st.current();
+            let effective = crate::config_edit::effective_value(&running)?;
+            let effective_yaml = serde_yaml::to_string(&effective).context("serializing config")?;
+            let key = req.key.trim().to_string();
+            let (file_value, effective_value) = if key.is_empty() {
+                (None, None)
+            } else {
+                // A file that no longer parses still has its text returned
+                // above; it just has no per-key answer.
+                let doc = crate::config_edit::parse_doc(&file_yaml).ok();
+                (
+                    doc.and_then(|d| crate::config_edit::render_key(&d, &key)),
+                    crate::config_edit::render_key(&effective, &key),
+                )
+            };
+            Ok(server_frame::Body::ConfigGet(
+                kwaai_rpc::v1::ConfigGetReply {
+                    file_yaml,
+                    effective_yaml,
+                    restart_pending: st.pending()?,
+                    key,
+                    file_value,
+                    effective_value,
+                },
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("config_get task failed: {e}")));
+        send_config_reply(id, &out_tx, result).await;
+    });
+}
+
+/// `config_set`: validate, write config.yaml atomically, swap the snapshot.
+fn spawn_session_config_set(
+    id: u64,
+    req: kwaai_rpc::v1::ConfigSetRequest,
+    state: Arc<ConfigState>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || -> Result<server_frame::Body> {
+            let document = if req.document.trim().is_empty() {
+                None
+            } else {
+                let doc =
+                    serde_yaml::from_str::<serde_yaml::Value>(&req.document).map_err(|e| {
+                        anyhow::Error::new(crate::config_edit::Invalid(format!(
+                            "document does not parse: {e}"
+                        )))
+                    })?;
+                (!doc.is_null()).then_some(doc)
+            };
+            let edit = crate::config_edit::Edit {
+                entries: req.entries.into_iter().map(|e| (e.key, e.value)).collect(),
+                document,
+                unset: req.unset,
+            };
+            let guard = crate::config_edit::write_lock();
+            let applied = crate::config_edit::apply_to_file(&state.path, &edit, &guard)?;
+            let restart_pending = state.swap(applied.config)?;
+            drop(guard);
+            info!(
+                changed = ?applied.changed,
+                restart_required = ?applied.restart_required,
+                "config_set applied"
+            );
+            Ok(server_frame::Body::ConfigChange(
+                kwaai_rpc::v1::ConfigChange {
+                    changed: applied.changed,
+                    restart_required: applied.restart_required,
+                    restart_pending,
+                },
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("config_set task failed: {e}")));
+        send_config_reply(id, &out_tx, result).await;
+    });
+}
+
+/// `config_reload`: re-read config.yaml, validate, swap the snapshot.
+fn spawn_session_config_reload(
+    id: u64,
+    state: Arc<ConfigState>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || -> Result<server_frame::Body> {
+            let guard = crate::config_edit::write_lock();
+            // Invalid (unparseable) leaves the snapshot as it was.
+            let fresh = crate::config_edit::load_file(&state.path)?;
+            let previous = crate::config_edit::effective_value(&state.read().file)?;
+            let now = crate::config_edit::effective_value(&fresh)?;
+            let changed = crate::config_edit::diff_paths(&previous, &now);
+            let restart_required = changed
+                .iter()
+                .filter(|p| crate::config_edit::restart_required(p))
+                .cloned()
+                .collect::<Vec<_>>();
+            let restart_pending = state.swap(fresh)?;
+            drop(guard);
+            info!(?changed, ?restart_required, "config_reload applied");
+            Ok(server_frame::Body::ConfigChange(
+                kwaai_rpc::v1::ConfigChange {
+                    changed,
+                    restart_required,
+                    restart_pending,
+                },
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("config_reload task failed: {e}")));
+        send_config_reply(id, &out_tx, result).await;
+    });
 }
 
 // ---------------------------------------------------------------------------
 // RAG session ops
 // ---------------------------------------------------------------------------
 //
-// Config freshness: the service holds an `Arc<KwaaiNetConfig>` captured at
-// startup, but `rag_init` *writes* config (it persists a new KB and calls
+// Config freshness: the service holds a config snapshot (`ConfigState`), but `rag_init` *writes* config (it persists a new KB and calls
 // `cfg.save()`). If these handlers read the startup snapshot, an init would
 // be invisible to every later op in the same daemon process. So each handler
 // loads config from disk itself, exactly as the CLI does — the snapshot is
@@ -3339,7 +3595,8 @@ async fn spawn_session_generate(
 /// The conversation a ShardRun asks for: `messages` when set, else `content`
 /// as one user turn (`role` has always been ignored there).
 fn shard_run_turns(req: &ShardRunRequest) -> Result<Vec<crate::shard_cmd::Turn>, String> {
-    if req.messages.is_empty() && !req.continue_final {
+    // A raw prompt is plain text to complete, not a conversation.
+    if req.raw_prompt || (req.messages.is_empty() && !req.continue_final) {
         return Ok(vec![crate::shard_cmd::Turn::user(req.content.as_str())]);
     }
     crate::shard_cmd::parse_conversation(
@@ -3348,6 +3605,63 @@ fn shard_run_turns(req: &ShardRunRequest) -> Result<Vec<crate::shard_cmd::Turn>,
             .map(|m| (m.role.as_str(), m.content.as_str())),
         req.continue_final,
     )
+}
+
+/// The run a ShardRun asks for. Absent, empty and zero all mean "the node
+/// decides", so a request from a client predating a field runs as before.
+fn shard_run_options(
+    req: ShardRunRequest,
+    turns: Vec<crate::shard_cmd::Turn>,
+    conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
+) -> Result<crate::shard_cmd::ShardRunOptions, String> {
+    use kwaai_rpc::v1::shard_run_request::Route;
+    let non_empty = |s: Option<String>| s.filter(|s| !s.is_empty());
+    let peer_id = match non_empty(req.peer_id.clone()) {
+        Some(p) => Some(
+            p.parse::<libp2p::PeerId>()
+                .map_err(|e| format!("peer_id {p:?} is not a peer id: {e}"))?,
+        ),
+        None => None,
+    };
+    let route = match Route::try_from(req.route) {
+        Ok(Route::Default) => None,
+        Ok(Route::Star) => Some(crate::routing::RouteMode::Star),
+        Ok(Route::Chain) => Some(crate::routing::RouteMode::Chain),
+        // A route from a newer client: the node's own choice, as for absent.
+        Err(_) => {
+            warn!(
+                route = req.route,
+                "ShardRun: unknown route, using the node default"
+            );
+            None
+        }
+    };
+    let sampling =
+        (req.temperature.is_some() || req.top_p.is_some() || req.top_k.is_some()).then(|| {
+            crate::block_rpc::SamplingParams {
+                temperature: req.temperature.unwrap_or(1.0),
+                top_k: req.top_k.unwrap_or(0),
+                top_p: req.top_p.unwrap_or(1.0),
+            }
+        });
+    let mut opts = crate::shard_cmd::ShardRunOptions::new(turns);
+    opts.model = non_empty(req.model);
+    opts.max_tokens = req.max_tokens.filter(|&n| n > 0).map(|n| n as usize);
+    opts.total_blocks = req.total_blocks.filter(|&n| n > 0).map(|n| n as usize);
+    opts.session_id = req.session_id;
+    opts.sampling = sampling;
+    opts.route = route;
+    opts.circuit_id = non_empty(req.circuit_id);
+    opts.name_filter = non_empty(req.name_filter);
+    opts.peer_id = peer_id;
+    opts.raw_prompt = req.raw_prompt;
+    opts.model_path = non_empty(req.model_path).map(std::path::PathBuf::from);
+    // Opt-in per request: the client asks for routing telemetry only when it
+    // has somewhere to show it.
+    opts.events = req.events;
+    opts.conversation_id = non_empty(req.conversation_id);
+    opts.conversations = Some(conversations);
+    Ok(opts)
 }
 
 /// Drive a distributed `shard run` within a Session. Pipes events from
@@ -3387,24 +3701,23 @@ async fn spawn_session_shard_run(
         .clone()
         .ok_or_else(|| anyhow::anyhow!(P2P_STARTING));
 
+    // Validated before the cancel entry exists, so a rejected request leaves
+    // nothing behind for a later Cancel to find.
+    let opts = match shard_run_options(req, turns, conversations) {
+        Ok(opts) => opts,
+        Err(msg) => {
+            warn!(op_id = id, "Session shard_run rejected its options: {msg}");
+            let _ = out_tx
+                .send(Ok(error_frame(id, ErrorCode::InvalidArgument, &msg)))
+                .await;
+            return;
+        }
+    };
+
     // Register the cancel channel up-front so a Cancel arriving immediately
     // after this frame still finds an entry to fire.
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     cancels.lock().await.insert(id, cancel_tx);
-
-    let opts = crate::shard_cmd::ShardRunOptions {
-        turns,
-        model: req.model,
-        // The length is the node's shard.max_tokens, which run_streaming
-        // reads per run; no circuit id travels on the wire yet.
-        max_tokens: None,
-        circuit_id: None,
-        // Opt-in per request: the client asks for routing telemetry only when
-        // it has somewhere to show it.
-        events: req.events,
-        conversation_id: req.conversation_id.filter(|c| !c.is_empty()),
-        conversations: Some(conversations),
-    };
 
     let cancels_for_cleanup = cancels.clone();
     tokio::spawn(async move {
@@ -3748,6 +4061,7 @@ fn build_coverage_update(
                 trust_score,
                 trust_tier,
                 is_self: e.peer_id == *our_peer_id,
+                dial_addrs: e.dial_addrs.iter().map(|a| a.to_string()).collect(),
             }
         })
         .collect();
@@ -6688,6 +7002,7 @@ pub(crate) mod tests {
             trust_score: 0.5,
             trust_tier: String::new(),
             is_self: false,
+            dial_addrs: vec![],
         };
         let update = |time: &str, peers: Vec<BlockPeer>| BlockCoverageUpdate {
             server_time: time.to_string(),
@@ -7039,6 +7354,7 @@ pub(crate) mod tests {
                 events: true,
                 messages: vec![],
                 continue_final: false,
+                ..Default::default()
             })),
         })
         .await
@@ -7110,6 +7426,7 @@ pub(crate) mod tests {
                 events: false,
                 messages: vec![],
                 continue_final: false,
+                ..Default::default()
             })),
         })
         .await
@@ -7163,6 +7480,7 @@ pub(crate) mod tests {
             events: false,
             messages,
             continue_final: false,
+            ..Default::default()
         }
     }
 
@@ -8580,5 +8898,380 @@ pub(crate) mod tests {
         assert_eq!(d.len(), 64);
         assert!(d.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')), "{d}");
         assert_eq!(d, &format!("{}ab", "0".repeat(62)));
+    }
+
+    // --- config ops (#316 T4) ------------------------------------------------
+
+    /// Run one config op on a fresh Session; the reply body, or the Error.
+    async fn config_op(
+        port: u16,
+        body: client_frame::Body,
+    ) -> std::result::Result<server_frame::Body, RpcError> {
+        use futures::StreamExt as _;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let mut client = authed_client(port).await;
+        let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(1);
+        tx.send(ClientFrame {
+            id: 7,
+            body: Some(body),
+        })
+        .await
+        .expect("send config frame");
+        let mut inbound = client
+            .session(ReceiverStream::new(rx))
+            .await
+            .expect("open Session")
+            .into_inner();
+        let mut reply = None;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(frame)) = inbound.next().await {
+                assert_eq!(frame.id, 7, "a reply on a foreign id");
+                match frame.body {
+                    Some(server_frame::Body::Done(_)) => return Ok(()),
+                    Some(server_frame::Body::Error(e)) => return Err(e),
+                    Some(other) => {
+                        assert!(reply.is_none(), "a config op sends one reply body");
+                        reply = Some(other);
+                    }
+                    None => {}
+                }
+            }
+            panic!("the Session ended before Done or Error");
+        })
+        .await
+        .expect("config op finished in time");
+        drop(tx);
+        outcome.map(|()| reply.expect("one reply body before Done"))
+    }
+
+    fn set_req(entries: &[(&str, &str)]) -> client_frame::Body {
+        client_frame::Body::ConfigSet(kwaai_rpc::v1::ConfigSetRequest {
+            entries: entries
+                .iter()
+                .map(|(k, v)| kwaai_rpc::v1::ConfigEntry {
+                    key: k.to_string(),
+                    value: v.to_string(),
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn change(body: server_frame::Body) -> kwaai_rpc::v1::ConfigChange {
+        match body {
+            server_frame::Body::ConfigChange(c) => c,
+            other => panic!("expected ConfigChange, got {other:?}"),
+        }
+    }
+
+    fn get_reply(body: server_frame::Body) -> kwaai_rpc::v1::ConfigGetReply {
+        match body {
+            server_frame::Body::ConfigGet(r) => r,
+            other => panic!("expected ConfigGetReply, got {other:?}"),
+        }
+    }
+
+    async fn get_key(port: u16, key: &str) -> kwaai_rpc::v1::ConfigGetReply {
+        get_reply(
+            config_op(
+                port,
+                client_frame::Body::ConfigGet(kwaai_rpc::v1::ConfigGetRequest {
+                    key: key.to_string(),
+                }),
+            )
+            .await
+            .expect("config_get succeeds"),
+        )
+    }
+
+    /// The service as `run_node` builds it: the file, then the start flags.
+    async fn spawn_config_daemon(
+        file: &str,
+        flags: impl FnOnce(&mut KwaaiNetConfig),
+    ) -> (u16, GrpcServerHandle) {
+        std::fs::write(crate::config::config_file(), file).expect("write config.yaml");
+        let mut cfg = KwaaiNetConfig::load_or_create().expect("load config");
+        flags(&mut cfg);
+        let port = ephemeral_port();
+        let handle = spawn_on_tcp_port(cfg, port);
+        let up = wait_for(Duration::from_secs(2), || tcp_accepting(port)).await;
+        assert!(up, "gRPC TCP listener never came up on 127.0.0.1:{port}");
+        (port, handle)
+    }
+
+    async fn stop_config_daemon(port: u16, handle: GrpcServerHandle) {
+        drop(handle);
+        wait_for_close(port).await.unwrap_or_else(|last| {
+            panic!("TCP listener still {last:?} {LISTENER_CLOSE_BUDGET:?} after handle drop")
+        });
+    }
+
+    #[test]
+    fn config_state_swap_takes_live_keys_and_keeps_restart_keys_and_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(&path, "blocks: 4\nmodel: from-file\n").unwrap();
+        // Started with `--model from-flag`.
+        let mut running = crate::config_edit::load_file(&path).unwrap();
+        running.model = "from-flag".into();
+        let state = ConfigState::new(running, path.clone());
+        assert!(
+            state.pending().unwrap().is_empty(),
+            "flags are not pending restarts"
+        );
+
+        let fresh = crate::config_edit::load_doc(
+            &crate::config_edit::parse_doc("blocks: 3\nmodel: other\nshard:\n  max_tokens: 99\n")
+                .unwrap(),
+        )
+        .unwrap();
+        let pending = state.swap(fresh).unwrap();
+        let cur = state.current();
+        assert_eq!(cur.shard.max_tokens, Some(99), "live key swapped in");
+        assert_eq!(cur.blocks, 4, "restart key keeps its running value");
+        assert_eq!(cur.model, "from-flag", "the start flag stays applied");
+        let mut pending = pending;
+        pending.sort();
+        assert_eq!(pending, vec!["blocks", "model"]);
+    }
+
+    /// `config_set` against the real service: a live key reaches the
+    /// snapshot, a restart key is saved and reported, an invalid value is
+    /// refused with the file untouched, and `config_get` sees all of it.
+    #[tokio::test]
+    async fn config_set_writes_swaps_and_reports_restarts() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+        let (port, handle) = spawn_config_daemon("blocks: 4\n", |c| c.port = 4321).await;
+        let path = crate::config::config_file();
+
+        // A live key: written, applied, nothing to restart.
+        let c = change(
+            config_op(port, set_req(&[("shard.max_tokens", "99")]))
+                .await
+                .expect("config_set succeeds"),
+        );
+        assert_eq!(c.changed, vec!["shard.max_tokens"]);
+        assert!(c.restart_required.is_empty(), "{:?}", c.restart_required);
+        assert!(c.restart_pending.is_empty(), "{:?}", c.restart_pending);
+        let g = get_key(port, "shard.max_tokens").await;
+        assert_eq!(g.file_value.as_deref(), Some("99"));
+        assert_eq!(
+            g.effective_value.as_deref(),
+            Some("99"),
+            "the snapshot has it"
+        );
+        let on_disk = crate::config_edit::read_doc(&path).unwrap();
+        assert_eq!(
+            on_disk,
+            crate::config_edit::parse_doc("blocks: 4\nshard:\n  max_tokens: 99\n").unwrap(),
+            "only the named key was added"
+        );
+
+        // A restart key: saved, reported, the snapshot keeps the running value.
+        let c = change(
+            config_op(port, set_req(&[("blocks", "3")]))
+                .await
+                .expect("config_set succeeds"),
+        );
+        assert_eq!(c.restart_required, vec!["blocks"]);
+        assert_eq!(c.restart_pending, vec!["blocks"]);
+        let g = get_key(port, "blocks").await;
+        assert_eq!(g.file_value.as_deref(), Some("3"));
+        assert_eq!(g.effective_value.as_deref(), Some("4"));
+        assert_eq!(g.restart_pending, vec!["blocks"]);
+
+        // The start flag is in the snapshot and never in the file.
+        let g = get_key(port, "port").await;
+        assert_eq!(g.effective_value.as_deref(), Some("4321"));
+        assert_eq!(g.file_value, None, "an unset key is absent from the file");
+        assert!(!g.file_yaml.contains("4321"));
+
+        // An invalid value: INVALID_ARGUMENT, file byte-for-byte unchanged.
+        let before = std::fs::read(&path).unwrap();
+        let e = config_op(port, set_req(&[("max_connections", "3")]))
+            .await
+            .expect_err("an invalid value is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        assert!(e.message.contains("at least 8"), "{}", e.message);
+        let e = config_op(port, set_req(&[("no_such_key", "1")]))
+            .await
+            .expect_err("an unknown key is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        let e = config_op(
+            port,
+            client_frame::Body::ConfigSet(kwaai_rpc::v1::ConfigSetRequest {
+                document: "port: [not, a, port]\n".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("a document that does not load is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        let e = config_op(port, set_req(&[]))
+            .await
+            .expect_err("an empty edit is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "file unchanged");
+
+        // A document with null unsets; the key goes back to its default.
+        let c = change(
+            config_op(
+                port,
+                client_frame::Body::ConfigSet(kwaai_rpc::v1::ConfigSetRequest {
+                    document: "shard:\n  max_tokens: null\n".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("config_set succeeds"),
+        );
+        assert_eq!(c.changed, vec!["shard.max_tokens"]);
+        let g = get_key(port, "shard.max_tokens").await;
+        assert_eq!(g.file_value, None);
+        assert_eq!(g.effective_value, None);
+
+        stop_config_daemon(port, handle).await;
+    }
+
+    /// `config_reload` adopts an external edit, and refuses one that does not
+    /// load, keeping the snapshot it had.
+    #[tokio::test]
+    async fn config_reload_adopts_an_external_edit_and_refuses_a_broken_file() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+        let (port, handle) = spawn_config_daemon("blocks: 4\n", |_| {}).await;
+        let path = crate::config::config_file();
+        let reload = || client_frame::Body::ConfigReload(kwaai_rpc::v1::ConfigReloadRequest {});
+
+        let c = change(config_op(port, reload()).await.expect("reload succeeds"));
+        assert!(c.changed.is_empty(), "nothing changed: {:?}", c.changed);
+
+        std::fs::write(
+            &path,
+            "blocks: 2\nshard:\n  max_tokens: 50\n  forward_chain:\n    originate: true\n",
+        )
+        .unwrap();
+        let c = change(config_op(port, reload()).await.expect("reload succeeds"));
+        let mut changed = c.changed.clone();
+        changed.sort();
+        assert_eq!(
+            changed,
+            vec![
+                "blocks",
+                "shard.forward_chain.originate",
+                "shard.max_tokens"
+            ],
+            "only the keys that changed, no default siblings"
+        );
+        assert_eq!(c.restart_required, vec!["blocks"]);
+        assert_eq!(
+            get_key(port, "shard.max_tokens")
+                .await
+                .effective_value
+                .as_deref(),
+            Some("50")
+        );
+        assert_eq!(
+            get_key(port, "blocks").await.effective_value.as_deref(),
+            Some("4")
+        );
+
+        std::fs::write(&path, "shard: [broken\n").unwrap();
+        let e = config_op(port, reload())
+            .await
+            .expect_err("a broken file is refused");
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        assert_eq!(
+            get_key(port, "shard.max_tokens")
+                .await
+                .effective_value
+                .as_deref(),
+            Some("50"),
+            "the snapshot survives a refused reload"
+        );
+
+        stop_config_daemon(port, handle).await;
+    }
+
+    /// The CLI's writer path end to end against the real service: with a
+    /// node running, `config_write` goes through `config_set`, and a mutation
+    /// writes only what it changed.
+    #[tokio::test]
+    async fn config_write_goes_through_a_running_daemon() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+        if std::env::var_os(GRPC_PORT_ENV).is_some() {
+            panic!("unset {GRPC_PORT_ENV} to run this test: it would point the client elsewhere");
+        }
+        let (port, handle) = spawn_config_daemon("blocks: 4\n", |_| {}).await;
+        // A node holds this home: its PID file names a live process (ours).
+        crate::daemon::DaemonManager::new()
+            .write_pid(std::process::id())
+            .unwrap();
+        assert!(crate::config_write::node_running());
+
+        let w = crate::config_write::write(crate::config_edit::Edit::set("shard.max_tokens", "42"))
+            .await
+            .expect("config_write through the daemon");
+        assert_eq!(w.via, crate::config_write::Via::Daemon);
+        assert_eq!(w.changed, vec!["shard.max_tokens"]);
+        assert!(w.restart_required.is_empty());
+        assert_eq!(
+            get_key(port, "shard.max_tokens")
+                .await
+                .effective_value
+                .as_deref(),
+            Some("42"),
+            "the daemon applied it, not a file write behind its back"
+        );
+
+        let w = crate::config_write::mutate(|c| {
+            c.vpk_enabled = true;
+            c.vpk_mode = Some("eve".into());
+            Ok(())
+        })
+        .await
+        .expect("mutation through the daemon");
+        assert_eq!(w.via, crate::config_write::Via::Daemon);
+        let mut req = w.restart_required.clone();
+        req.sort();
+        assert_eq!(req, vec!["vpk_enabled", "vpk_mode"]);
+
+        let e = crate::config_write::write(crate::config_edit::Edit::set("max_connections", "3"))
+            .await
+            .expect_err("an invalid value is refused");
+        assert!(
+            e.to_string()
+                .contains("invalid config change, config.yaml unchanged"),
+            "{e}"
+        );
+
+        crate::daemon::DaemonManager::new().remove_pid();
+        stop_config_daemon(port, handle).await;
+    }
+
+    /// With no node, `config_write` edits the file directly.
+    #[tokio::test]
+    async fn config_write_edits_the_file_when_no_node_runs() {
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+        assert!(!crate::config_write::node_running());
+
+        let w = crate::config_write::write(crate::config_edit::Edit::set("blocks", "6"))
+            .await
+            .expect("direct write");
+        assert_eq!(w.via, crate::config_write::Via::File);
+        assert!(w.restart_required.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(crate::config::config_file()).unwrap(),
+            "blocks: 6\n",
+            "a fresh home gets only the key that was set"
+        );
     }
 }

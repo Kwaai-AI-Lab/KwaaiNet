@@ -1,0 +1,11 @@
+    2 server(s) — 32/32 blocks covered
+
+  START  END    PEER ID (prefix)   TRUST      NAME
+  ─────────────────────────────────────────────────────────────────
+      0     16  12D3KooWH3uVF6wv…  Verified   alpha
+     16     32  12D3KooWQYhTNQdm…  —          bravo-with-a-very-long-…
+
+  Blocks: [████████████████████████████████]
+
+  ✅ Full model coverage — distributed inference ready
+─────────────────────────────────────────────────────────────────────

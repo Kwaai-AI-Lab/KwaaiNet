@@ -1,10 +1,14 @@
 # kwaai-p2p-daemon
 
-The p2pd control-socket protocol, in both directions: the client external
-processes use to drive a running node, and the server the node itself hosts.
+The node's control-socket protocol, in both directions: the server the node
+hosts and the client its supervised workers, `shard serve` and `storage serve`,
+use to serve network traffic under the node's peer identity.
 
-The wire format is the go-libp2p-daemon protobuf control protocol, which keeps
-the socket compatible with the Hivemind/Petals tooling that speaks it.
+This is a **private worker protocol**. The CLI, the GUI and every other process
+talk to the node over gRPC (`kwaai-rpc`); none of them dial this socket (#316).
+
+The wire format is the go-libp2p-daemon protobuf control protocol. The Go daemon
+is gone; the format stays so the client is unchanged.
 
 ## Prerequisites
 
@@ -13,47 +17,46 @@ Rust only. `build.rs` compiles the vendored `proto/p2pd.proto` with
 
 ## Halves
 
-- **Client** (`client.rs`, `persistent.rs`, `dht.rs`, `stream.rs`) — identify,
-  connect, list_peers, DHT verbs, stream handlers, and the persistent-connection
-  unary sub-protocol.
+- **Client** (`client.rs`, `persistent.rs`, `stream.rs`) — identify, connect,
+  list_peers and the persistent-connection unary sub-protocol; stream open and
+  stream handlers for the parked `mux://` design.
 - **Server** (`server.rs`) — the node's own implementation, translating the same
-  bytes into `kwaai_p2p::NetworkHandle` calls. External processes (`shard serve`,
-  `storage serve`, `rag`, `p2p`/`status`, inference-mux, the map's DHT crawler)
-  attach to the socket and act as the node's peer identity.
+  bytes into `kwaai_p2p::NetworkHandle` calls.
 
 ## Usage
 
 ```rust,no_run
-use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
+use kwaai_p2p_daemon::{daemon_socket, P2PClient};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Attach to the socket a running node serves.
-    let mut client = P2PClient::connect(DEFAULT_SOCKET_NAME).await?;
+    let mut client = P2PClient::connect(&daemon_socket()).await?;
 
     let peer_id = client.identify().await?;
     println!("Our peer ID: {}", peer_id);
-
-    let key = b"/my-namespace/my-key".to_vec();
-    client
-        .dht_put_value(key.clone(), b"my-value".to_vec(), Some(60))
-        .await?;
-    let result = client.dht_get_value(key, Some(30)).await?;
-    println!("Retrieved value: {:?}", result.value);
     Ok(())
 }
 ```
 
 ## Operations
 
-- **Basic**: IDENTIFY, CONNECT, DISCONNECT, STREAM_OPEN, STREAM_HANDLER
-- **DHT**: PUT_VALUE, GET_VALUE, FIND_PEER, FIND_PROVIDERS, PROVIDE
-- **Persistent**: unary call/response over a single connection
+- **Served for the workers**: IDENTIFY, CONNECT, LIST_PEERS, and the persistent
+  unary sub-protocol (add/remove/call unary handlers, cancel).
+- **Served for the parked `mux://` design**: STREAM_OPEN, STREAM_HANDLER,
+  REMOVE_STREAM_HANDLER.
+- **Refused** with the Go daemon's `not supported`: DISCONNECT, DHT, PUBSUB,
+  CONNMANAGER.
 
-## Platform Support
+## Socket address
 
-- **Windows**: TCP on loopback (`/ip4/127.0.0.1/tcp/5005`)
-- **Linux/macOS**: Unix domain sockets (`/unix/tmp/kwaai-p2pd.sock`)
+`daemon_socket()` is the one resolver, used by the node to bind and by the
+workers to dial: `KWAAINET_SOCKET` if set, on every platform, else
+
+- **Linux/macOS**: Unix domain socket `/unix/tmp/kwaai-p2pd.sock`
+  (`KWAAINET_SOCKET` names the socket path)
+- **Windows**: TCP on loopback `/ip4/127.0.0.1/tcp/5005`
+  (`KWAAINET_SOCKET` is the multiaddr itself)
 
 ## Testing
 

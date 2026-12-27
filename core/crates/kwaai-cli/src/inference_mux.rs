@@ -16,7 +16,7 @@
 //! Use `mux://PEER_ID` in `--inference-urls` to activate.
 
 use anyhow::{Context, Result};
-use kwaai_p2p_daemon::{P2PClient, P2PStream, DEFAULT_SOCKET_NAME};
+use kwaai_p2p_daemon::{P2PClient, P2PStream};
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -131,123 +131,14 @@ async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>> 
     Ok(buf)
 }
 
-// ── Protocol helpers ──────────────────────────────────────────────────────────
-
-/// Read and discard the gogo-protobuf delimited `StreamInfo` message that
-/// go-libp2p-daemon sends to a registered stream handler before piping data.
-///
-/// Wire format: varint(len) || proto_bytes  (same varint encoding as protobuf).
-async fn read_p2pd_stream_info<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<()> {
-    // Decode varint length prefix (≤ 10 bytes for u64).
-    let mut len: u64 = 0;
-    let mut shift = 0u32;
-    for _ in 0..10 {
-        let mut b = [0u8; 1];
-        reader
-            .read_exact(&mut b)
-            .await
-            .context("read p2pd StreamInfo varint")?;
-        len |= ((b[0] & 0x7F) as u64) << shift;
-        if b[0] & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-        if shift > 63 {
-            anyhow::bail!("p2pd StreamInfo varint overflow");
-        }
-    }
-    // Read and discard the message body.
-    let mut buf = vec![0u8; len as usize];
-    reader
-        .read_exact(&mut buf)
-        .await
-        .context("read p2pd StreamInfo body")?;
-    Ok(())
-}
-
 // ── Server ────────────────────────────────────────────────────────────────────
-
-/// Start the inference-mux server: binds a local TCP port, registers it with
-/// the daemon as the handler for `MUX_PROTO`, and spawns an accept loop.
-///
-/// `lease_table` is the node's single, process-wide Capacity Lease admission
-/// gate — the SAME `Arc` must also be handed to the `/kwaai/capacity-lease`
-/// unary handler (Phase 2), since both protocols dispatch to the same local
-/// Ollama instance and must share one semaphore, not one each.
-///
-/// Call from `cmd_shard_serve()` alongside the unary proxy handlers.
-pub async fn start_inference_mux_server(
-    client: &mut P2PClient,
-    lease_table: Arc<LeaseTable>,
-) -> Result<JoinHandle<()>> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind inference-mux server")?;
-    let port = listener.local_addr()?.port();
-    let addr = format!("/ip4/127.0.0.1/tcp/{port}");
-
-    client
-        .register_stream_handler(&addr, vec![MUX_PROTO.to_string()])
-        .await
-        .context("register inference-mux stream handler")?;
-
-    info!("inference-mux: listening on {addr}, registered as {MUX_PROTO}");
-
-    // Fresh id per accepted connection — used only to scope
-    // `lease_table.release_connection()` on stream death, not for admission
-    // itself (the semaphore is shared process-wide, see `lease_table` above).
-    let next_connection_id = Arc::new(AtomicU64::new(1));
-
-    Ok(tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, peer)) => {
-                    debug!("inference-mux server: accepted connection from {peer}");
-                    let connection_id = next_connection_id.fetch_add(1, Ordering::Relaxed);
-                    tokio::spawn(handle_mux_stream_server(
-                        stream,
-                        lease_table.clone(),
-                        connection_id,
-                    ));
-                }
-                Err(e) => {
-                    warn!("inference-mux server accept error: {e}");
-                    break;
-                }
-            }
-        }
-    }))
-}
-
-/// Handle one connected client stream — reads mux frames concurrently, calls
-/// local Ollama for each `Request` (subject to the Capacity Lease admission
-/// gate), writes responses back in any order.
-async fn handle_mux_stream_server(
-    stream: TcpStream,
-    lease_table: Arc<LeaseTable>,
-    connection_id: ConnectionId,
-) {
-    let (mut reader, writer) = stream.into_split();
-
-    // go-libp2p-daemon sends a gogo-protobuf StreamInfo message before piping data.
-    // Consume it before entering the mux frame loop. Only the p2pd path has this
-    // prologue: it is the daemon describing the stream it is about to forward
-    // over a *separate* TCP connection. The native path receives the libp2p
-    // stream itself, so there is nothing in front of the first mux frame.
-    if let Err(e) = read_p2pd_stream_info(&mut reader).await {
-        warn!("inference-mux server: failed to read p2pd StreamInfo prologue: {e}");
-        return;
-    }
-    debug!("inference-mux server: StreamInfo prologue consumed — entering mux frame loop");
-
-    serve_mux_frames(reader, writer, lease_table, connection_id).await;
-}
 
 /// The mux frame loop, over any split stream: one task per request, replies
 /// written back in completion order under a shared writer lock.
 ///
-/// `lease_table` is the one process-wide table, so a native caller and a p2pd
-/// caller contend for the same Capacity Lease slots.
+/// `lease_table` is the node's one process-wide table, shared with the
+/// ollama-proxy and capacity-lease handlers, so every transport contends for
+/// the same Capacity Lease slots.
 async fn serve_mux_frames<R, W>(
     mut reader: R,
     writer: W,
@@ -349,14 +240,12 @@ where
     }
 }
 
-/// Serve `MUX_PROTO` over a [`NetworkHandle`] instead of a p2pd stream handler.
+/// Serve `MUX_PROTO` in the node, over its [`kwaai_p2p::NetworkHandle`].
 ///
-/// The p2pd path ([`start_inference_mux_server`]) binds a local TCP listener and
-/// tells the daemon to forward inbound streams to it; the daemon writes a
-/// `StreamInfo` prologue and then pipes bytes. Natively there is no forwarding
-/// hop at all — [`kwaai_p2p::NetworkHandle::accept_streams`] hands us the
-/// negotiated libp2p stream — so there is no listener to bind, no prologue to
-/// consume, and one fewer place for backpressure to be lost.
+/// [`kwaai_p2p::NetworkHandle::accept_streams`] hands us the negotiated libp2p
+/// stream, so there is no listener to bind and no prologue to consume. The
+/// node is the only server of this protocol: `shard serve` used to register a
+/// p2pd-style forwarding handler too, which always lost to this one.
 ///
 /// Returns the accept-loop task. It ends when the network service shuts down and
 /// drops its sender.
@@ -374,10 +263,8 @@ pub async fn start_native_inference_mux_server(
 
     info!("inference-mux: serving {MUX_PROTO} natively");
 
-    // Same per-connection id scheme as the p2pd path — scopes
-    // `release_connection()` on stream death. The two loops keep separate
-    // counters, which is fine: ids are only ever compared within one table
-    // entry's own connection, never across paths.
+    // A fresh id per accepted stream — scopes `release_connection()` on
+    // stream death, not admission (the semaphore is shared process-wide).
     let next_connection_id = Arc::new(AtomicU64::new(1));
 
     Ok(tokio::spawn(async move {
@@ -479,12 +366,7 @@ impl InferenceMuxClient {
     /// comment (only a transport-level failure trips it; a healthy
     /// `Denied*` answer does not).
     pub async fn connect(peer_id: PeerId, breaker: Arc<CircuitBreaker>) -> Result<Arc<Self>> {
-        let sock =
-            std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-        #[cfg(unix)]
-        let addr = format!("/unix/{sock}");
-        #[cfg(not(unix))]
-        let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+        let addr = kwaai_p2p_daemon::daemon_socket();
 
         let p2p = P2PClient::connect(&addr)
             .await

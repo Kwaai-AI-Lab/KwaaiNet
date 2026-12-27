@@ -1,18 +1,17 @@
-//! Node-hosted p2pd control-socket **server**.
+//! Node-hosted p2pd control-socket **server** — the private worker protocol.
 //!
 //! This is the mirror image of [`crate::client`]: the same protobuf control
 //! protocol, served by the node itself and translated into
-//! [`kwaai_p2p::NetworkHandle`] calls. External
-//! processes (the map's DHT crawler, `shard serve`, `storage serve`, `rag`,
-//! `p2p`/`status`, inference-mux, …) attach to the socket and keep acting as
-//! the node's peer identity.
+//! [`kwaai_p2p::NetworkHandle`] calls. Its only clients are the node's two
+//! supervised children, `shard serve` and `storage serve`, which attach to the
+//! socket and serve network traffic under the node's peer identity. Every
+//! other process — the CLI, the GUI — talks to the node over gRPC (#316).
 //!
 //! # Why byte-for-byte compatibility, not a nicer protocol
 //!
-//! The socket is a multi-process service bus with ~15 client call sites across
-//! several binaries, some of which (`shard serve`, `storage serve`) register
-//! *inbound* handlers and therefore serve network traffic on the node's behalf.
-//! Changing the protocol would mean changing all of them atomically.
+//! The children register *inbound* handlers over the unmodified
+//! [`crate::client::P2PClient`], which still speaks go-libp2p-daemon's wire
+//! format. Keeping the server byte-compatible keeps that client unchanged.
 //!
 //! The authoritative reference for every response shape here was the Go daemon
 //! (`conn.go` / `persistent_stream.go` in `go-libp2p-daemon@v0.5.0.hivemind1`),
@@ -74,11 +73,13 @@
 //!
 //! # Scope
 //!
-//! Served: IDENTIFY, CONNECT, DISCONNECT, LIST_PEERS, DHT FIND_PEER, the full
-//! persistent-connection unary sub-protocol, and pipe mode (STREAM_OPEN,
-//! STREAM_HANDLER, REMOVE_STREAM_HANDLER). Stubbed with the Go daemon's error
-//! shape: the remaining DHT verbs, PUBSUB and CONNMANAGER (never implemented by
-//! this codebase's client either).
+//! Served — what the children use: IDENTIFY, CONNECT, LIST_PEERS and the
+//! persistent-connection unary sub-protocol (add/remove/call unary handlers,
+//! cancel). Also served, for the parked `mux://` design: STREAM_OPEN (pipe
+//! mode) and the STREAM_HANDLER / REMOVE_STREAM_HANDLER pair that serves its
+//! far end. Refused with the Go daemon's `"not supported"`: DISCONNECT, DHT,
+//! PUBSUB and CONNMANAGER — no worker uses them, and the CLI's peer lookups go
+//! through the daemon's gRPC `dht_lookup`.
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -95,9 +96,9 @@ use kwaai_p2p::{Multiaddr, NetworkHandle, PeerId};
 
 use crate::error::{Error, Result};
 use crate::protocol::p2pd::{
-    dht_request, persistent_connection_request, persistent_connection_response, request, response,
-    CallUnaryResponse, DhtResponse, ErrorResponse, IdentifyResponse, PeerInfo,
-    PersistentConnectionRequest, PersistentConnectionResponse, Request, Response,
+    persistent_connection_request, persistent_connection_response, request, response,
+    CallUnaryResponse, ErrorResponse, IdentifyResponse, PeerInfo, PersistentConnectionRequest,
+    PersistentConnectionResponse, Request, Response,
 };
 
 /// Inbound frame cap, matching the Go daemon's `persistentConnMsgMaxSize`.
@@ -603,9 +604,7 @@ impl ConnState {
         match kind {
             request::Type::Identify => self.do_identify().await,
             request::Type::Connect => self.do_connect(request).await,
-            request::Type::Disconnect => self.do_disconnect(request).await,
             request::Type::ListPeers => self.do_list_peers().await,
-            request::Type::Dht => self.do_dht(request).await,
 
             request::Type::StreamHandler => self.do_stream_handler(request).await,
             request::Type::RemoveStreamHandler => self.do_remove_stream_handler(request).await,
@@ -615,10 +614,13 @@ impl ConnState {
             // response. Unreachable in practice.
             request::Type::StreamOpen => error_response("Unexpected request type".to_string()),
 
-            // Never called by this codebase's client.
-            request::Type::Pubsub | request::Type::Connmanager => {
-                error_response(NOT_SUPPORTED.to_string())
-            }
+            // Not part of the worker protocol: neither child uses them, and
+            // the CLI reaches the node over gRPC. Refused with the Go
+            // daemon's wording, on a connection that stays usable.
+            request::Type::Disconnect
+            | request::Type::Dht
+            | request::Type::Pubsub
+            | request::Type::Connmanager => error_response(NOT_SUPPORTED.to_string()),
 
             // Handled before dispatch; unreachable in practice.
             request::Type::PersistentConnUpgrade => {
@@ -746,21 +748,6 @@ impl ConnState {
         error_response(last_error)
     }
 
-    /// `DISCONNECT` — close all connections to a peer.
-    async fn do_disconnect(&self, request: Request) -> Response {
-        let Some(disconnect) = request.disconnect else {
-            return error_response("Malformed request; missing parameters".to_string());
-        };
-        let peer = match PeerId::from_bytes(&disconnect.peer) {
-            Ok(p) => p,
-            Err(e) => return error_response(format!("invalid peer id: {e}")),
-        };
-        match self.shared.handle.disconnect_peer(peer).await {
-            Ok(()) => ok_response(),
-            Err(e) => error_response(e.to_string()),
-        }
-    }
-
     /// `LIST_PEERS` — one entry per live connection.
     ///
     /// Go emits one `PeerInfo` **per connection**, not per peer, each carrying
@@ -783,63 +770,6 @@ impl ConnState {
             })
             .collect();
         res
-    }
-
-    /// `DHT` — only `FIND_PEER` is served.
-    ///
-    /// `dht.rs` also exposes put/get/provide/find_providers. Those are
-    /// libp2p-Kademlia record and provider operations, distinct from the
-    /// hivemind DHT this node actually speaks (`DHTProtocol.rpc_*`, served
-    /// natively by `kwaai_p2p::dht_service`); the node's own announce path uses
-    /// the hivemind verbs, and the remaining callers are integration tiers
-    /// pointed at Go daemons. They get Go's own `"not supported"` rather than a
-    /// silent success that would look like a working store.
-    /// TODO(phase3-dht): decide per verb whether to back it with
-    /// `kad::Behaviour` record/provider APIs or delete the client methods at
-    /// cutover.
-    async fn do_dht(&self, request: Request) -> Response {
-        let Some(dht) = request.dht else {
-            return error_response("Malformed request; missing parameters".to_string());
-        };
-        let Some(kind) = dht_request::Type::try_from(dht.r#type).ok() else {
-            return error_response("Unexpected request".to_string());
-        };
-
-        match kind {
-            dht_request::Type::FindPeer => {
-                let Some(peer_bytes) = dht.peer else {
-                    return error_response("Malformed request; missing peer parameter".to_string());
-                };
-                let peer = match PeerId::from_bytes(&peer_bytes) {
-                    Ok(p) => p,
-                    Err(e) => return error_response(format!("invalid peer id: {e}")),
-                };
-
-                match self.shared.handle.dht_find_peer(peer).await {
-                    // An empty address list means the walk finished without
-                    // locating the peer. Go's `dht.FindPeer` errors in that
-                    // case and `dht.rs` maps any error to "Peer not found", so
-                    // erroring keeps the client-visible outcome identical.
-                    Ok(addrs) if addrs.is_empty() => {
-                        error_response("routing: not found".to_string())
-                    }
-                    Ok(addrs) => {
-                        let mut res = ok_response();
-                        res.dht = Some(DhtResponse {
-                            r#type: crate::protocol::p2pd::dht_response::Type::Value as i32,
-                            peer: Some(PeerInfo {
-                                id: peer.to_bytes(),
-                                addrs: addrs.into_iter().map(|a| a.to_vec()).collect(),
-                            }),
-                            value: None,
-                        });
-                        res
-                    }
-                    Err(e) => error_response(e.to_string()),
-                }
-            }
-            _ => error_response(NOT_SUPPORTED.to_string()),
-        }
     }
 }
 
@@ -1769,5 +1699,22 @@ pub fn default_socket_addr() -> String {
     #[cfg(not(unix))]
     {
         "/ip4/127.0.0.1/tcp/5005".to_string()
+    }
+}
+
+/// The control-socket multiaddr, as the node binds it and its workers dial it.
+///
+/// `KWAAINET_SOCKET` if set, else [`default_socket_addr`], on every platform:
+/// on Unix the variable names a socket path, elsewhere it is the multiaddr
+/// itself (`/ip4/127.0.0.1/tcp/<port>`). The one resolver both halves use, so
+/// two nodes on one machine, each with its own `KWAAINET_SOCKET`, never reach
+/// each other's socket.
+pub fn daemon_socket() -> String {
+    match std::env::var("KWAAINET_SOCKET") {
+        #[cfg(unix)]
+        Ok(sock) => format!("/unix/{sock}"),
+        #[cfg(not(unix))]
+        Ok(sock) => sock,
+        Err(_) => default_socket_addr(),
     }
 }

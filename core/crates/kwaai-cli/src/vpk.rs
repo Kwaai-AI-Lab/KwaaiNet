@@ -24,12 +24,10 @@ use crate::display::*;
 
 pub async fn run(args: VpkArgs) -> Result<()> {
     match args.action {
-        VpkAction::Enable { mode, port } => enable(mode, port),
-        VpkAction::Disable => disable(),
+        VpkAction::Enable { mode, port } => enable(mode, port).await,
+        VpkAction::Disable => disable().await,
         VpkAction::Status => status().await,
         VpkAction::Discover { json } => discover(json).await,
-        VpkAction::Shard { kb_id, eve_count } => shard(kb_id, eve_count).await,
-        VpkAction::Resolve { kb_id } => resolve(kb_id).await,
         VpkAction::Tenant(args) => tenant(args.action).await,
         VpkAction::Bench(args) => crate::vpk_bench::run(args).await,
     }
@@ -39,28 +37,30 @@ pub async fn run(args: VpkArgs) -> Result<()> {
 // enable
 // ---------------------------------------------------------------------------
 
-fn enable(mode: String, port: u16) -> Result<()> {
+async fn enable(mode: String, port: u16) -> Result<()> {
     match mode.as_str() {
         "bob" | "eve" | "both" => {}
         _ => anyhow::bail!("Invalid mode '{}'. Must be: bob, eve, or both", mode),
     }
 
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.vpk_enabled = true;
-    cfg.vpk_mode = Some(mode.clone());
-    cfg.vpk_local_port = Some(port);
-    cfg.save()?;
+    let written = crate::config_write::mutate(|cfg| {
+        cfg.vpk_enabled = true;
+        cfg.vpk_mode = Some(mode.clone());
+        cfg.vpk_local_port = Some(port);
+        Ok(())
+    })
+    .await?;
 
     print_box_header("🔐 VPK Integration Enabled");
     println!("  Mode:     {}", mode);
     println!("  Port:     {} (local health check)", port);
     println!();
-    print_success("VPK integration enabled. Restart the node to advertise on DHT.");
+    print_success("VPK integration enabled. The node advertises it on the DHT once restarted.");
+    written.report();
     print_info(
         "Remote peers connect via PeerId over /kwaai/storage/1.0.0 (no port forwarding needed).",
     );
     print_info("Check status: kwaainet vpk status");
-    print_info("Restart node: kwaainet restart");
     print_separator();
     Ok(())
 }
@@ -69,16 +69,18 @@ fn enable(mode: String, port: u16) -> Result<()> {
 // disable
 // ---------------------------------------------------------------------------
 
-fn disable() -> Result<()> {
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.vpk_enabled = false;
-    cfg.vpk_mode = None;
-    cfg.vpk_local_port = None;
-    cfg.save()?;
+async fn disable() -> Result<()> {
+    let written = crate::config_write::mutate(|cfg| {
+        cfg.vpk_enabled = false;
+        cfg.vpk_mode = None;
+        cfg.vpk_local_port = None;
+        Ok(())
+    })
+    .await?;
 
     print_box_header("🔐 VPK Integration Disabled");
     print_success("VPK integration disabled.");
-    print_info("Restart the node to remove the DHT advertisement: kwaainet restart");
+    written.report();
     print_separator();
     Ok(())
 }
@@ -327,50 +329,6 @@ async fn discover(json_output: bool) -> Result<()> {
     let probed: Vec<(VpkNodeEntry, RelayStatus)> =
         update.peers.iter().map(probed_from_wire).collect();
     render_discover(&probed).emit();
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// shard  (Phase 2 — cross-node Eve sharding)
-// ---------------------------------------------------------------------------
-
-async fn shard(kb_id: String, eve_count: usize) -> Result<()> {
-    print_box_header("VPK Knowledge Base Sharding");
-    println!("  KB ID:     {}", kb_id);
-    println!("  Eve nodes: {}", eve_count);
-    println!();
-    print_warning("Sharding is not yet implemented as a single command.");
-    println!();
-    print_info("Important: sharding distributes a corpus across Eve nodes for RAM capacity.");
-    print_info("It does NOT reduce query latency on WAN-connected nodes.");
-    println!();
-    println!("  Benchmarks (May 2026) show WAN fan-out search latency is dominated by");
-    println!("  P2P round-trip time (25–93 ms), regardless of corpus size or shard count.");
-    println!("  HNSW compute per shard is 1–2 ms — irrelevant next to WAN overhead.");
-    println!();
-    println!("  Use sharding when your knowledge base exceeds a single Eve's available RAM.");
-    println!("  For latency-sensitive workloads, store locally or on a single nearby Eve.");
-    println!();
-    print_info("To measure your network's RTT before committing to a sharded topology:");
-    println!("  kwaainet vpk bench --eve-peer-ids <PEER_IDS> --vectors 10000");
-    println!();
-    print_info("To see available Eve nodes:  kwaainet vpk discover");
-    print_info("To create tenants manually:  kwaainet vpk tenant create --eve-peer-id <ID>");
-    print_separator();
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// resolve  (Phase 3 — DHT FIND on _kwaai.vpk.kb.{kb_id})
-// ---------------------------------------------------------------------------
-
-async fn resolve(kb_id: String) -> Result<()> {
-    print_box_header("VPK KB Resolution");
-    println!("  KB ID: {}", kb_id);
-    println!();
-    print_warning("KB resolution from DHT is not yet implemented.");
-    print_info("Shard topology recovery (DHT FIND on _kwaai.vpk.kb.<id>) is planned for Phase 3.");
-    print_separator();
     Ok(())
 }
 
