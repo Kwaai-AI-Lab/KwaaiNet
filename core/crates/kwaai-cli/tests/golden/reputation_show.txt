@@ -1,0 +1,14 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                          Peer: alpha-node                           │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  ID:           12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+  Trust tier:   [TRUSTED]
+  Score:        0.8123
+  Samples:      12
+  Availability: 100.0%
+  Avg latency:  85 ms
+  Throughput:   90.0% of claimed
+
+  💡 Tiers: Unknown (<5 samples) | Known (<0.40) | Verified (<0.70) | Trusted (>=0.70)

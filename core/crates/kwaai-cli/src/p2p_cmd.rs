@@ -324,6 +324,9 @@ async fn peers_find(peer_id_str: String, timeout: i64) -> Result<()> {
         Err(e) => return Err(fail(e)),
     };
     match found {
+        Some(addrs) if addrs.is_empty() => {
+            println!("  Found in DHT, but no addresses advertised.");
+        }
         Some(addrs) => {
             println!("  Addresses advertised in DHT ({}):", addrs.len());
             // Append `/p2p/<peer-id>` to each address so the printed form is
@@ -838,13 +841,18 @@ fn summarize(samples: &[f64]) -> Option<(f64, f64, f64, f64)> {
 /// gRPC round trip — the same order of overhead the control socket added.
 /// The daemon is given `timeout`; the local timer, slightly longer, only
 /// catches a daemon that stops answering.
+///
+/// `Err` is a failure to use the daemon at all — not running, refused
+/// credentials, too old for `PeerCall` — which says nothing about the peer
+/// and ends the probe. The control socket surfaced those at connect time;
+/// gRPC surfaces them on the first call.
 async fn timed_call(
     client: &RpcClient,
     peer: &str,
     proto: &str,
     payload: &[u8],
     timeout: std::time::Duration,
-) -> (Sample, f64) {
+) -> Result<(Sample, f64), RpcError> {
     let mut client = client.clone();
     let t = std::time::Instant::now();
     let outcome = match tokio::time::timeout(
@@ -862,9 +870,9 @@ async fn timed_call(
         // The transport's own text, which is what `classify` reads a refusal
         // from.
         Ok(Err(RpcError::Op { message, .. })) => Err(message),
-        Ok(Err(e)) => Err(e.to_string()),
+        Ok(Err(e)) => return Err(e),
     };
-    (classify(outcome), t.elapsed().as_secs_f64() * 1000.0)
+    Ok((classify(outcome), t.elapsed().as_secs_f64() * 1000.0))
 }
 
 async fn probe(args: ProbeArgs) -> Result<()> {
@@ -911,7 +919,9 @@ async fn probe(args: ProbeArgs) -> Result<()> {
 
     // Warm-up, discarded: a first call to a peer that is connected but idle can
     // include work the steady state does not repeat.
-    let (warm, _) = timed_call(&client, &dest, &proto, &payload, timeout).await;
+    let (warm, _) = timed_call(&client, &dest, &proto, &payload, timeout)
+        .await
+        .map_err(fail)?;
     if let Sample::NoRoundTrip(e) = warm {
         print_error(&format!("could not reach the peer: {e}"));
         print_info("The peer must already be connected — check: kwaainet p2p peers list");
@@ -924,7 +934,10 @@ async fn probe(args: ProbeArgs) -> Result<()> {
     let mut failures = Vec::new();
     let mut refusals = Vec::new();
     for _ in 0..args.count {
-        match timed_call(&client, &dest, &proto, &payload, timeout).await {
+        match timed_call(&client, &dest, &proto, &payload, timeout)
+            .await
+            .map_err(fail)?
+        {
             (Sample::Served, ms) => samples.push(ms),
             // A refusal is still a latency sample; it is also the answer to
             // "does this peer serve this protocol", so it is counted twice over.
@@ -1015,7 +1028,10 @@ async fn probe(args: ProbeArgs) -> Result<()> {
             let calls = (0..n).map(|_| timed_call(&client, &dest, &proto, &payload, timeout));
             let results = futures::future::join_all(calls).await;
             let wall = t.elapsed().as_secs_f64() * 1000.0;
-            let ok = results.iter().filter(|(s, _)| s.round_tripped()).count();
+            let ok = results
+                .iter()
+                .filter(|r| matches!(r, Ok((s, _)) if s.round_tripped()))
+                .count();
             let serial_estimate = summarize(&samples).map(|(_, m, _, _)| m * n as f64);
             print_info(&format!(
                 "{n} concurrent calls completed in {wall:.1} ms ({ok}/{n} round-tripped)"

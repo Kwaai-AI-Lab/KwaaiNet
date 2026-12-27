@@ -1,0 +1,14 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                   🛰  KwaaiNet P2P — Latency Probe                   │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Peer:    12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+  Proto:   /kwaai/probe-unrouted/1.0.0  (unimplemented by design — a refusal is a full round trip)
+  Payload: 1 bytes
+  Calls:   3 (plus 1 warm-up, excluded)
+
+  ✅ Round-trip time: # ms (median)
+  min # ms   median # ms   max # ms   mean # ms   n=3
+  💡 3 of 3 calls were refused, as expected for the probe protocol — the peer answered every one
+─────────────────────────────────────────────────────────────────────

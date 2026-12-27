@@ -11,17 +11,24 @@
 //!
 //! Each test runs the binary with its own KWAAINET_HOME and environment, so
 //! nothing here touches process-wide env.
+//!
+//! The T5 commands (`p2p peers find/send`, `p2p probe`, `vpk tenant`,
+//! `reputation`) have goldens too, but no control-socket capture behind them:
+//! those base commands need a live swarm, which this stand-in does not have.
+//! Their goldens were written from this binary's output and checked line by
+//! line against the base's format strings, which T5 left unchanged.
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
 use kwaai_rpc::auth::RequireBearer;
+use kwaai_rpc::v1::error::Code;
 use kwaai_rpc::v1::{
     client_frame, kwaai_net_server::KwaaiNet, kwaai_net_server::KwaaiNetServer, server_frame,
     ChatMessage, ChatToken, ClientFrame, ConnectReply, ConnectedPeer, Done, NetworkUpdate,
-    PingReply, PingRequest, ProcessResources, SelfStatus, ServerFrame, StatusReply, StoragePeer,
-    StorageReachability, StorageUpdate,
+    PingReply, PingRequest, ProcessResources, ReputationPeer, SelfStatus, ServerFrame, StatusReply,
+    StoragePeer, StorageReachability, StorageUpdate,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -134,8 +141,20 @@ fn storage_peers(resolved: bool) -> Vec<StoragePeer> {
 struct Stub {
     /// What a Connect reports.
     connect: ConnectReply,
-    /// Every Connect and PeerHello request received, for the test to check.
+    /// Every Connect, PeerHello, PeerCall, DhtLookup and ReputationReset
+    /// request received, for the test to check.
     seen: std::sync::Arc<std::sync::Mutex<Vec<client_frame::Body>>>,
+    /// Answer the T5 ops as a daemon built before them does: it cannot
+    /// decode the frame, and says so.
+    too_old: bool,
+    /// What every PeerCall fails with, if anything.
+    peer_call_error: Option<(Code, String)>,
+    /// What a peer lookup finds: `None` is "not found".
+    dht_found: Option<Vec<String>>,
+    /// What a peer lookup fails with, if anything.
+    dht_error: Option<(Code, String)>,
+    /// The daemon's reputation store; a reset removes from it.
+    reputation: std::sync::Arc<std::sync::Mutex<Vec<ReputationPeer>>>,
 }
 
 impl Default for Stub {
@@ -146,7 +165,157 @@ impl Default for Stub {
                 error: String::new(),
             },
             seen: Default::default(),
+            too_old: false,
+            peer_call_error: None,
+            dht_error: None,
+            dht_found: Some(vec![
+                "/ip4/192.0.2.8/tcp/8080".into(),
+                format!("/ip4/198.51.100.2/tcp/4001/p2p/{}/p2p-circuit", peer(9)),
+            ]),
+            reputation: std::sync::Arc::new(std::sync::Mutex::new(reputation_peers())),
         }
+    }
+}
+
+fn reputation_peers() -> Vec<ReputationPeer> {
+    vec![
+        ReputationPeer {
+            peer_id: peer(2).to_base58(),
+            public_name: "alpha-node".into(),
+            score: 0.8123,
+            tier: "TRUSTED".into(),
+            sample_count: 12,
+            avg_latency_ms: 85.4,
+            availability: 1.0,
+            throughput_ratio: Some(0.9),
+            first_seen_secs: 0,
+            last_seen_secs: 0,
+        },
+        ReputationPeer {
+            peer_id: peer(3).to_base58(),
+            public_name: "a-very-long-peer-name-indeed".into(),
+            score: 0.0,
+            tier: "UNKNOWN".into(),
+            sample_count: 0,
+            avg_latency_ms: 0.0,
+            availability: 0.0,
+            throughput_ratio: None,
+            first_seen_secs: 0,
+            last_seen_secs: 0,
+        },
+    ]
+}
+
+const STORAGE_PROTO: &str = "/kwaai/storage/1.0.0";
+
+/// The Eve's tenant list, as its storage handler encodes it.
+#[cfg(feature = "storage")]
+fn storage_list_reply() -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct StorageResponse {
+        ok: bool,
+        payload: Vec<u8>,
+        error: Option<String>,
+    }
+    let tenants = vec![
+        kwaai_storage::TenantInfo {
+            tenant_id: uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef),
+            peer_id: peer(1).to_base58(),
+            display_name: Some("docs".into()),
+            capacity_limit_mb: 1024,
+            status: "active".into(),
+            created_at: "2026-12-24T10:00:00Z".into(),
+            vector_dimension: 384,
+        },
+        kwaai_storage::TenantInfo {
+            tenant_id: uuid::Uuid::from_u128(1),
+            peer_id: peer(1).to_base58(),
+            display_name: None,
+            capacity_limit_mb: 64,
+            status: "suspended".into(),
+            created_at: "2026-12-24T10:00:00Z".into(),
+            vector_dimension: 384,
+        },
+    ];
+    rmp_serde::to_vec_named(&StorageResponse {
+        ok: true,
+        payload: rmp_serde::to_vec_named(&tenants).unwrap(),
+        error: None,
+    })
+    .unwrap()
+}
+
+#[cfg(not(feature = "storage"))]
+fn storage_list_reply() -> Vec<u8> {
+    Vec::new()
+}
+
+fn op_error(code: Code, message: &str) -> Vec<server_frame::Body> {
+    vec![server_frame::Body::Error(kwaai_rpc::v1::Error {
+        code: code as i32,
+        message: message.into(),
+    })]
+}
+
+impl Stub {
+    /// The T5 ops, or `None` for any other frame.
+    fn t5(&self, body: &client_frame::Body) -> Option<Vec<server_frame::Body>> {
+        use client_frame::Body as B;
+        if !matches!(
+            body,
+            B::PeerCall(_) | B::DhtLookup(_) | B::ReputationList(_) | B::ReputationReset(_)
+        ) {
+            return None;
+        }
+        if self.too_old {
+            // What `grpc_server::session` says to a body it cannot decode.
+            return Some(op_error(Code::InvalidArgument, "ClientFrame missing body"));
+        }
+        if !matches!(body, B::ReputationList(_)) {
+            self.seen.lock().unwrap().push(body.clone());
+        }
+        Some(match body {
+            B::PeerCall(req) => match &self.peer_call_error {
+                Some((code, msg)) => op_error(*code, msg),
+                None if req.protocol == STORAGE_PROTO => {
+                    vec![server_frame::Body::PeerCall(kwaai_rpc::v1::PeerCallReply {
+                        response: storage_list_reply(),
+                    })]
+                }
+                None => vec![server_frame::Body::PeerCall(kwaai_rpc::v1::PeerCallReply {
+                    response: b"hi back".to_vec(),
+                })],
+            },
+            B::DhtLookup(_) if self.dht_error.is_some() => {
+                let (code, msg) = self.dht_error.clone().unwrap();
+                op_error(code, &msg)
+            }
+            B::DhtLookup(req) => vec![server_frame::Body::DhtLookup(
+                kwaai_rpc::v1::DhtLookupReply {
+                    peer_found: self.dht_found.is_some(),
+                    peer_addrs: self.dht_found.clone().unwrap_or_default(),
+                    key: req.peer_id.clone(),
+                    ..Default::default()
+                },
+            )],
+            B::ReputationList(_) => vec![server_frame::Body::ReputationList(
+                kwaai_rpc::v1::ReputationListReply {
+                    peers: self.reputation.lock().unwrap().clone(),
+                },
+            )],
+            B::ReputationReset(req) => {
+                let mut peers = self.reputation.lock().unwrap();
+                let hit = peers
+                    .iter()
+                    .position(|p| p.peer_id.starts_with(&req.peer_id))
+                    .map(|i| peers.remove(i).peer_id)
+                    .unwrap_or_default();
+                vec![server_frame::Body::ReputationReset(
+                    kwaai_rpc::v1::ReputationResetReply { peer_id: hit },
+                )]
+            }
+            _ => unreachable!(),
+        })
     }
 }
 
@@ -172,7 +341,9 @@ impl KwaaiNet for Stub {
         tokio::spawn(async move {
             while let Ok(Some(f)) = inbound.message().await {
                 let id = f.id;
+                let t5 = f.body.as_ref().and_then(|b| stub.t5(b));
                 let replies: Vec<server_frame::Body> = match f.body {
+                    _ if t5.is_some() => t5.unwrap(),
                     Some(client_frame::Body::Status(_)) => {
                         vec![server_frame::Body::Status(status_reply())]
                     }
@@ -387,7 +558,12 @@ fn assert_not_running(o: &Output) {
 /// Assert an authentication failure, distinct from not-running.
 #[track_caller]
 fn assert_auth_error(o: &Output) {
-    assert!(!o.status.success(), "exit 0 despite bad credentials");
+    assert!(
+        !o.status.success(),
+        "exit 0 despite bad credentials\nstdout:\n{}\nstderr:\n{}",
+        stdout(o),
+        stderr(o)
+    );
     let err = stderr(o);
     assert!(
         err.contains("rejected this client's credentials"),
@@ -396,8 +572,37 @@ fn assert_auth_error(o: &Output) {
     assert!(!err.contains(NOT_RUNNING), "stderr:\n{err}");
 }
 
-/// The daemon-requiring commands migrated in T2.
+/// The daemon-requiring commands migrated in T2 and T5.
 const DAEMON_COMMANDS: &[&[&str]] = &[
+    &[
+        "p2p",
+        "peers",
+        "find",
+        "12D3KooWDMCQbZZvLgHiHntG1KwcHoqHPAxL37KvhgibWqFtpqUY",
+    ],
+    &[
+        "p2p",
+        "peers",
+        "send",
+        "--peer",
+        "12D3KooWDMCQbZZvLgHiHntG1KwcHoqHPAxL37KvhgibWqFtpqUY",
+        "--message",
+        "hi",
+    ],
+    &[
+        "p2p",
+        "probe",
+        "--peer",
+        "12D3KooWDMCQbZZvLgHiHntG1KwcHoqHPAxL37KvhgibWqFtpqUY",
+    ],
+    &[
+        "vpk",
+        "tenant",
+        "list",
+        "--eve-peer-id",
+        "12D3KooWDMCQbZZvLgHiHntG1KwcHoqHPAxL37KvhgibWqFtpqUY",
+    ],
+    &["reputation", "reset", "12D3KooW"],
     &["p2p", "info"],
     &["p2p", "peers", "list"],
     &[
@@ -790,4 +995,448 @@ async fn the_token_file_env_var_is_honoured() {
     )
     .await;
     assert_stdout(&o, &golden("p2p_peers_list"));
+}
+
+// ---------------------------------------------------------------------------
+// T5: peer_call, dht_lookup and reputation
+// ---------------------------------------------------------------------------
+
+/// A stand-in on TCP, and the env that points the binary at it.
+async fn t5_daemon(stub: Stub) -> (Daemon, String) {
+    let d = Daemon::start(stub, Listen::Tcp, Some(TOKEN)).await;
+    let port = d.port.unwrap().to_string();
+    (d, port)
+}
+
+fn seen_of(stub: &Stub) -> Vec<client_frame::Body> {
+    stub.seen.lock().unwrap().clone()
+}
+
+/// Replace every number followed by " ms" with `#`, for the probe's
+/// timings; counts and sizes stay.
+fn mask_ms(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let masked: Vec<&str> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let numeric = !w.is_empty() && w.chars().all(|c| c.is_ascii_digit() || c == '.');
+                if numeric && words.get(i + 1) == Some(&"ms") {
+                    "#"
+                } else {
+                    w
+                }
+            })
+            .collect();
+        out.push_str(&masked.join(" "));
+        out.push('\n');
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_find_matches_the_golden() {
+    let stub = Stub::default();
+    let (d, port) = t5_daemon(stub.clone()).await;
+    let target = peer(8).to_base58();
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &["p2p", "peers", "find", &target, "--timeout", "7"],
+    )
+    .await;
+    assert_stdout(&o, &golden("p2p_peers_find"));
+    // One lookup, by peer id, with the CLI's budget.
+    match seen_of(&stub).as_slice() {
+        [client_frame::Body::DhtLookup(req)] => {
+            assert_eq!(req.peer_id, target);
+            assert!(req.key.is_empty());
+            assert_eq!(req.timeout_secs, 7);
+        }
+        other => panic!("expected one DhtLookup, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_find_not_found_and_lookup_errors_read_the_same() {
+    let target = peer(8).to_base58();
+    let args = ["p2p", "peers", "find", target.as_str(), "--timeout", "7"];
+    let (d, port) = t5_daemon(Stub {
+        dht_found: None,
+        ..Stub::default()
+    })
+    .await;
+    let o = kwaainet(d.path(), &[("KWAAINET_GRPC_PORT", &port)], &args).await;
+    assert_stdout(&o, &golden("p2p_peers_find_not_found"));
+
+    // A failed walk is "not found", as it was over the control socket.
+    let (d, port) = t5_daemon(Stub {
+        dht_error: Some((Code::Unavailable, "query timed out".into())),
+        ..Stub::default()
+    })
+    .await;
+    let o2 = kwaainet(d.path(), &[("KWAAINET_GRPC_PORT", &port)], &args).await;
+    assert!(o2.status.success(), "{}", stderr(&o2));
+    assert_eq!(stdout(&o2), stdout(&o));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_find_with_no_addresses_says_so() {
+    let (d, port) = t5_daemon(Stub {
+        dht_found: Some(vec![]),
+        ..Stub::default()
+    })
+    .await;
+    let target = peer(8).to_base58();
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &["p2p", "peers", "find", &target],
+    )
+    .await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("  Found in DHT, but no addresses advertised.\n"),
+        "{out}"
+    );
+    assert!(!out.contains("Addresses advertised in DHT"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_send_matches_the_golden() {
+    let stub = Stub::default();
+    let (d, port) = t5_daemon(stub.clone()).await;
+    let target = peer(2).to_base58();
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &[
+            "p2p",
+            "peers",
+            "send",
+            "--peer",
+            &target,
+            "--message",
+            "hello",
+            "--timeout",
+            "4",
+        ],
+    )
+    .await;
+    assert_stdout(&o, &golden("p2p_peers_send"));
+    // The default protocol is hello, and the daemon gets the CLI's timeout.
+    match seen_of(&stub).as_slice() {
+        [client_frame::Body::PeerCall(req)] => {
+            assert_eq!(req.peer_id, target);
+            assert_eq!(req.protocol, "/kwaai/p2p/hello/1.0.0");
+            assert_eq!(req.payload, b"hello");
+            assert_eq!(req.timeout_ms, 4000);
+            assert!(req.addrs.is_empty());
+        }
+        other => panic!("expected one PeerCall, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_send_reports_each_daemon_error_as_the_base_did() {
+    let target = peer(2).to_base58();
+    let cases = [
+        (
+            Code::DeadlineExceeded,
+            "timed out",
+            "no response within 4s — recipient may not handle this protocol, or the handler \
+             hung on the payload. Try a longer --timeout.",
+        ),
+        (
+            Code::PermissionDenied,
+            "protocol \"/x\" is not callable through the daemon; allowed: …",
+            "protocol \"/x\" is not callable through the daemon; allowed: …",
+        ),
+        (
+            Code::FailedPrecondition,
+            "remote error: protocol not supported",
+            "call_unary_handler failed: remote error: protocol not supported",
+        ),
+    ];
+    for (code, message, printed) in cases {
+        let (d, port) = t5_daemon(Stub {
+            peer_call_error: Some((code, message.into())),
+            ..Stub::default()
+        })
+        .await;
+        let o = kwaainet(
+            d.path(),
+            &[("KWAAINET_GRPC_PORT", &port)],
+            &[
+                "p2p",
+                "peers",
+                "send",
+                "--peer",
+                &target,
+                "--proto",
+                "/x",
+                "--message",
+                "m",
+                "--timeout",
+                "4",
+            ],
+        )
+        .await;
+        // The base printed these and exited 0; so does this.
+        assert!(o.status.success(), "{code:?}: {}", stderr(&o));
+        let out = stdout(&o);
+        // Errors go to stderr, as print_error always sent them.
+        assert!(stderr(&o).contains(printed), "{code:?}:\n{}", stderr(&o));
+        assert!(!out.contains("Sent."), "{out}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_counts_refusals_of_the_probe_protocol_as_round_trips() {
+    let stub = Stub {
+        peer_call_error: Some((
+            Code::FailedPrecondition,
+            "remote error: protocol not supported".into(),
+        )),
+        ..Stub::default()
+    };
+    let (d, port) = t5_daemon(stub.clone()).await;
+    let target = peer(2).to_base58();
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &["p2p", "probe", "--peer", &target, "--count", "3"],
+    )
+    .await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(mask_ms(&stdout(&o)), golden("p2p_probe_refused"));
+    // A warm-up plus three, each on the probe protocol.
+    let seen = seen_of(&stub);
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    for body in &seen {
+        match body {
+            client_frame::Body::PeerCall(req) => {
+                assert_eq!(req.protocol, "/kwaai/probe-unrouted/1.0.0");
+                assert_eq!(req.timeout_ms, 10_000);
+            }
+            other => panic!("expected PeerCall, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_of_an_unreachable_peer_stops_after_the_warm_up() {
+    let stub = Stub {
+        peer_call_error: Some((Code::Unavailable, "no connection to peer".into())),
+        ..Stub::default()
+    };
+    let (d, port) = t5_daemon(stub.clone()).await;
+    let target = peer(2).to_base58();
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &["p2p", "probe", "--peer", &target],
+    )
+    .await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("could not reach the peer: no connection to peer"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(seen_of(&stub).len(), 1);
+}
+
+#[cfg(feature = "storage")]
+#[tokio::test(flavor = "multi_thread")]
+async fn vpk_tenant_list_matches_the_golden() {
+    let stub = Stub::default();
+    let (d, port) = t5_daemon(stub.clone()).await;
+    let eve = peer(6).to_base58();
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &["vpk", "tenant", "list", "--eve-peer-id", &eve],
+    )
+    .await;
+    assert_stdout(&o, &golden("vpk_tenant_list"));
+    match seen_of(&stub).as_slice() {
+        [client_frame::Body::PeerCall(req)] => {
+            assert_eq!(req.peer_id, eve);
+            assert_eq!(req.protocol, STORAGE_PROTO);
+        }
+        other => panic!("expected one PeerCall, got {other:?}"),
+    }
+    // And no identity key was created for the CLI's own peer id: the daemon
+    // reported it.
+    assert!(!d.path().join("identity.key").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reputation_list_and_show_come_from_the_daemon() {
+    let (d, port) = t5_daemon(Stub::default()).await;
+    // A file the daemon's answer must win over.
+    seed_reputation_file(d.path());
+    let env = [("KWAAINET_GRPC_PORT", port.as_str())];
+    let o = kwaainet(d.path(), &env, &["reputation", "list"]).await;
+    assert_stdout(&o, &golden("reputation_list"));
+
+    let prefix = &peer(2).to_base58()[..14];
+    let o = kwaainet(d.path(), &env, &["reputation", "show", prefix]).await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = without_line(&without_line(&stdout(&o), "First seen:"), "Last seen:");
+    assert_eq!(out, golden("reputation_show"));
+}
+
+/// A `reputation.json` with one peer the stand-in does not know.
+fn seed_reputation_file(home: &Path) -> String {
+    let id = peer(7).to_base58();
+    let obs = serde_json::json!({"timestamp_secs": 1, "latency_ms": 120.0, "success": true});
+    let file = serde_json::json!({
+        "peers": {
+            id.clone(): {
+                "peer_id_b58": id,
+                "public_name": "from-the-file",
+                "observations": [obs, obs, obs, obs, obs, obs],
+                "first_seen_secs": 1,
+                "last_seen_secs": 1,
+            }
+        },
+        "max_observations": 100,
+    });
+    std::fs::write(home.join("reputation.json"), file.to_string()).unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reputation_list_reads_the_file_with_no_daemon_or_an_old_one() {
+    // No daemon.
+    let home = tempfile::tempdir().unwrap();
+    let id = seed_reputation_file(home.path());
+    let offline = kwaainet(home.path(), &[], &["reputation", "list"]).await;
+    assert!(offline.status.success(), "{}", stderr(&offline));
+    let out = stdout(&offline);
+    assert!(out.contains("from-the-file"), "{out}");
+    assert!(out.contains(&id[..12]), "{out}");
+    assert!(out.contains("  1 peer(s) observed.\n"), "{out}");
+
+    // A daemon that predates ReputationList: the same, from the same file.
+    let (d, port) = t5_daemon(Stub {
+        too_old: true,
+        ..Stub::default()
+    })
+    .await;
+    seed_reputation_file(d.path());
+    let env = [("KWAAINET_GRPC_PORT", port.as_str())];
+    let old = kwaainet(d.path(), &env, &["reputation", "list"]).await;
+    assert_stdout(&old, &out);
+
+    let show = kwaainet(d.path(), &env, &["reputation", "show", &id[..14]]).await;
+    assert!(show.status.success(), "{}", stderr(&show));
+    assert!(stdout(&show).contains(&format!("  ID:           {id}\n")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reputation_reset_is_applied_by_the_daemon() {
+    let stub = Stub::default();
+    let (d, port) = t5_daemon(stub.clone()).await;
+    let file_before = seed_reputation_file(d.path());
+    let file_text = std::fs::read_to_string(d.path().join("reputation.json")).unwrap();
+    let env = [("KWAAINET_GRPC_PORT", port.as_str())];
+    let full = peer(2).to_base58();
+
+    let o = kwaainet(d.path(), &env, &["reputation", "reset", &full[..14]]).await;
+    assert_stdout(&o, &format!("  ✅ Cleared reputation data for: {full}\n"));
+    // The daemon's store lost the peer; the CLI did not touch the file.
+    assert!(stub
+        .reputation
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|p| p.peer_id != full));
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("reputation.json")).unwrap(),
+        file_text
+    );
+    let _ = file_before;
+
+    // A second reset finds nothing.
+    let o = kwaainet(d.path(), &env, &["reputation", "reset", &full[..14]]).await;
+    assert_stdout(
+        &o,
+        &format!("  ⚠️  No reputation data for peer: {}\n", &full[..14]),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reputation_reset_needs_a_current_daemon() {
+    // No daemon: refused, and the file is left alone.
+    let home = tempfile::tempdir().unwrap();
+    let id = seed_reputation_file(home.path());
+    let before = std::fs::read_to_string(home.path().join("reputation.json")).unwrap();
+    let o = kwaainet(home.path(), &[], &["reputation", "reset", &id]).await;
+    assert_not_running(&o);
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("reputation.json")).unwrap(),
+        before
+    );
+
+    // An old daemon: told to restart it, rather than writing behind its back.
+    let (d, port) = t5_daemon(Stub {
+        too_old: true,
+        ..Stub::default()
+    })
+    .await;
+    let id = seed_reputation_file(d.path());
+    let before = std::fs::read_to_string(d.path().join("reputation.json")).unwrap();
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &["reputation", "reset", &id],
+    )
+    .await;
+    assert!(!o.status.success(), "{}", stdout(&o));
+    assert!(
+        stderr(&o).contains("the running node predates this command"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("reputation.json")).unwrap(),
+        before
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_daemon_is_named_for_find_and_send() {
+    let (d, port) = t5_daemon(Stub {
+        too_old: true,
+        ..Stub::default()
+    })
+    .await;
+    let env = [("KWAAINET_GRPC_PORT", port.as_str())];
+    let target = peer(2).to_base58();
+    for args in [
+        vec!["p2p", "peers", "find", target.as_str()],
+        vec![
+            "p2p",
+            "peers",
+            "send",
+            "--peer",
+            target.as_str(),
+            "--message",
+            "m",
+        ],
+    ] {
+        let o = kwaainet(d.path(), &env, &args).await;
+        assert!(!o.status.success(), "{args:?}: {}", stdout(&o));
+        assert!(
+            stderr(&o).contains("the running node predates this command"),
+            "{args:?}: {}",
+            stderr(&o)
+        );
+    }
 }
