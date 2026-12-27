@@ -1,0 +1,12 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                  🛰  KwaaiNet P2P — DHT Peer Lookup                  │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Looking up: 12D3KooWQ8vrERR8bnPByEjjtqV6hTWehaf8TmK7qR1cUsyrPpfZ
+  Timeout:    7s
+
+  Addresses advertised in DHT (2):
+    [direct] /ip4/192.0.2.8/tcp/8080/p2p/12D3KooWQ8vrERR8bnPByEjjtqV6hTWehaf8TmK7qR1cUsyrPpfZ
+    [ relay] /ip4/198.51.100.2/tcp/4001/p2p/12D3KooWNRk8VBuTJTYyTbnJC7Nj2UN5jij4dJMo8wtSGT2hRzRP/p2p-circuit/p2p/12D3KooWQ8vrERR8bnPByEjjtqV6hTWehaf8TmK7qR1cUsyrPpfZ
+─────────────────────────────────────────────────────────────────────

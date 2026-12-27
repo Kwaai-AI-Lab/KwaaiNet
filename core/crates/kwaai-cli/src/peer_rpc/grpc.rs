@@ -30,8 +30,13 @@ pub struct GrpcPeer {
 impl GrpcPeer {
     /// Connect to this home's daemon.
     pub async fn connect() -> Result<Self, RpcError> {
+        Self::connect_with(&crate::rpc_client::Locator::from_env()).await
+    }
+
+    /// Connect to the daemon `loc` describes.
+    pub async fn connect_with(loc: &crate::rpc_client::Locator) -> Result<Self, RpcError> {
         Ok(Self {
-            client: RpcClient::connect().await?,
+            client: RpcClient::connect_with(loc).await?,
         })
     }
 

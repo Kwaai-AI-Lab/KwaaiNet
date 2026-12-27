@@ -3369,12 +3369,7 @@ async fn run_peer_call(
             format!("peer_id {:?}: {e}", req.peer_id),
         )
     })?;
-    if peer == handle.peer_id() {
-        return Err((
-            ErrorCode::PermissionDenied,
-            "peer_call does not call this node's own peer id".to_string(),
-        ));
-    }
+    crate::peer_call::admit(&req.protocol, &peer, &handle.peer_id())?;
     let addrs = req
         .addrs
         .iter()
@@ -4649,9 +4644,13 @@ impl Drop for GrpcServerHandle {
 // which is the opposite of "minimal pub changes". Keeping the tests inline
 // gives us the same coverage at zero visibility cost.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::KwaaiNetConfig;
+
+    /// peer_call, dht_lookup, reputation and the commands built on them,
+    /// against this service with a real loopback swarm attached (#316, T5).
+    mod peer_call_e2e;
     use std::sync::LazyLock;
     use std::time::{Duration, Instant};
     use tokio::sync::Mutex as AsyncMutex;
@@ -4663,12 +4662,12 @@ mod tests {
     /// single-file conga line so they don't trample each other's env or
     /// race for the port. Async-aware so the guard is safe to hold across
     /// the .await calls that span each test's body.
-    static TEST_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+    pub(crate) static TEST_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
 
     /// Sets `HOME` and `KWAAINET_HOME` to the given dir for the duration
     /// of a test. Returned `EnvGuard` restores the previous values on
     /// drop so a panic mid-test doesn't leak a fake HOME into the next.
-    struct EnvGuard {
+    pub(crate) struct EnvGuard {
         prev_home: Option<std::ffi::OsString>,
         prev_kwaainet_home: Option<std::ffi::OsString>,
         /// `TEST_LOCK` above serialises these tests against each other only.
@@ -4678,7 +4677,7 @@ mod tests {
     }
 
     impl EnvGuard {
-        fn set(dir: &std::path::Path) -> Self {
+        pub(crate) fn set(dir: &std::path::Path) -> Self {
             let _home_env = crate::config::HOME_ENV_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
