@@ -1,0 +1,12 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                       RAG Destroy (chartest)                        │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Knowledge base: <HOME>/rag/chartest
+  Tenant:         <TENANT>
+
+  ⚠️  This will permanently delete all vectors, chunks, and metadata.
+
+  ✅ Knowledge base 'chartest' destroyed.
+  Run  kwaainet rag init --kb chartest  to start fresh.
