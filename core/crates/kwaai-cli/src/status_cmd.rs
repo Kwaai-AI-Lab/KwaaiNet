@@ -413,3 +413,99 @@ pub async fn health_status() -> Result<()> {
     render_health_status(&health_status_view(&reply, cfg.health_monitoring.enabled)).emit();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kwaai_rpc::v1::ProcessResources;
+
+    fn reply() -> StatusReply {
+        StatusReply {
+            uptime_secs: 90_061,
+            shard_ready: true,
+            peer_count: 7,
+            bootstrap_total: 3,
+            bootstrap_reachable: 2,
+            resources: Some(ProcessResources {
+                cpu_percent: 12.345,
+                memory_mb: 512.4,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn health_status_view_takes_every_field_from_the_reply() {
+        let v = health_status_view(&reply(), true);
+        assert_eq!(
+            v,
+            HealthStatusView {
+                uptime_secs: 90_061,
+                shard_ready: true,
+                peer_count: 7,
+                bootstrap_reachable: 2,
+                bootstrap_total: 3,
+                cpu_percent: Some(12.345),
+                memory_mb: Some(512.4),
+                monitoring_enabled: true,
+            }
+        );
+        assert!(!health_status_view(&reply(), false).monitoring_enabled);
+    }
+
+    /// A daemon that predates `resources` and the bootstrap fields: CPU and
+    /// memory read as unknown, not zero.
+    #[test]
+    fn health_status_view_of_an_older_daemon_reads_unknown_not_zero() {
+        let v = health_status_view(
+            &StatusReply {
+                uptime_secs: 5,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(v.cpu_percent, None);
+        assert_eq!(v.memory_mb, None);
+        assert_eq!((v.bootstrap_reachable, v.bootstrap_total), (0, 0));
+        assert!(!v.shard_ready);
+    }
+
+    #[test]
+    fn render_health_status_shows_every_field() {
+        let text = render_health_status(&health_status_view(&reply(), true)).transcript();
+        for line in [
+            "📊 Health Status",
+            "  Uptime:      1d 1h 1m 1s\n",
+            "  Shard:       ✅ ready\n",
+            "  Peers:       7\n",
+            "  Bootstrap:   ✅ 2/3 reachable\n",
+            "  CPU:         12.3%\n",
+            "  Memory:      512 MB\n",
+            "  Health monitoring: enabled\n",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn render_health_status_marks_down_unknown_and_disabled() {
+        let mut v = health_status_view(&reply(), false);
+        v.shard_ready = false;
+        v.bootstrap_reachable = 0;
+        let text = render_health_status(&v).transcript();
+        assert!(text.contains("  Shard:       ⚫ not ready\n"), "{text}");
+        assert!(text.contains("  Bootstrap:   ❌ 0/3 reachable\n"), "{text}");
+        assert!(text.contains("  Health monitoring: disabled\n"), "{text}");
+
+        v.bootstrap_total = 0;
+        v.cpu_percent = None;
+        v.memory_mb = None;
+        let text = render_health_status(&v).transcript();
+        assert!(
+            text.contains("  Bootstrap:   unknown (no bootstrap peer ids)\n"),
+            "{text}"
+        );
+        assert!(text.contains("  CPU:         n/a\n"), "{text}");
+        assert!(text.contains("  Memory:      n/a\n"), "{text}");
+    }
+}
