@@ -7,7 +7,7 @@
 use crate::error::{Error, Result};
 use crate::persistent::PersistentConnection;
 use crate::protocol::p2pd::{
-    request, ConnectRequest, DisconnectRequest, PeerInfo, Request, Response, StreamOpenRequest,
+    request, ConnectRequest, PeerInfo, Request, Response, StreamOpenRequest,
 };
 use bytes::{BufMut, BytesMut};
 use prost::Message;
@@ -402,40 +402,6 @@ impl P2PClient {
         }
     }
 
-    /// Send an IDENTIFY request and return both the peer ID (hex) and the
-    /// observed multiaddrs the daemon is reporting.
-    ///
-    /// Distinct from `identify()` which discards the addresses. Named
-    /// `identify_full` rather than the more obvious `identify_with_addrs` to
-    /// sidestep a duplicate-definition collision when this branch is merged
-    /// alongside another in-flight branch (feature/public-ip) that
-    /// independently added the latter name. Rename to `identify_with_addrs`
-    /// once whichever branch lands second is updated.
-    pub async fn identify_full(&mut self) -> Result<(String, Vec<Vec<u8>>)> {
-        let request = Request {
-            r#type: request::Type::Identify as i32,
-            connect: None,
-            stream_open: None,
-            stream_handler: None,
-            remove_stream_handler: None,
-            dht: None,
-            conn_manager: None,
-            disconnect: None,
-            pubsub: None,
-        };
-
-        let response = self.send_request(request).await?;
-
-        if let Some(id) = response.identify {
-            let peer_id = hex::encode(&id.id);
-            Ok((peer_id, id.addrs))
-        } else {
-            Err(Error::InvalidResponse(
-                "Expected IDENTIFY response".to_string(),
-            ))
-        }
-    }
-
     /// Connect to a peer using a multiaddr
     ///
     /// The multiaddr should be in the format: /ip4/1.2.3.4/tcp/1234/p2p/QmPeerID
@@ -527,26 +493,6 @@ impl P2PClient {
             "Connecting to peer {peer} with {} supplied address(es)",
             addrs.len()
         );
-        let _response = self.send_request(request).await?;
-        Ok(())
-    }
-
-    /// Disconnect from a peer
-    pub async fn disconnect_peer(&mut self, peer_id: &[u8]) -> Result<()> {
-        let request = Request {
-            r#type: request::Type::Disconnect as i32,
-            connect: None,
-            stream_open: None,
-            stream_handler: None,
-            remove_stream_handler: None,
-            dht: None,
-            conn_manager: None,
-            disconnect: Some(DisconnectRequest {
-                peer: peer_id.to_vec(),
-            }),
-            pubsub: None,
-        };
-
         let _response = self.send_request(request).await?;
         Ok(())
     }

@@ -22,7 +22,7 @@ graph TD
         Config[config.rs\nKwaaiNetConfig\n~/.kwaainet/config.yaml]
         Display[display.rs\nprint_box_header\nprint_success/error/info]
         Service[service.rs\ndaemon / launchd / systemd]
-        Updater[updater.rs\nsetup --get-deps]
+        Updater[updater.rs\nself-update]
 
         Main --> CLI
         Main --> Config

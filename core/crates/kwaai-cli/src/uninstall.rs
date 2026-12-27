@@ -4,7 +4,7 @@
 //!   1. Stop the running daemon (SIGTERM → SIGKILL after timeout)
 //!   2. Uninstall the auto-start service (launchd / systemd)
 //!   3. Remove the data directory (~/.kwaainet/)
-//!   4. Remove the kwaainet binary and a legacy p2pd binary, if present
+//!   4. Remove the kwaainet binary
 
 use anyhow::Result;
 use std::io::{self, BufRead, Write as _};
@@ -31,7 +31,7 @@ pub fn run_uninstall(args: &UninstallArgs) -> Result<()> {
             println!("    • stray kwaainet copies in ~/.cargo/bin and ~/.local/bin");
             println!("  The packaged binary itself is left for: {cmd}");
         } else {
-            println!("    • kwaainet binary (and a legacy p2pd if present in the same directory)");
+            println!("    • kwaainet binary");
         }
         println!();
         print!("  Proceed? [y/N] ");
@@ -113,13 +113,13 @@ fn remove_binaries() {
     );
 }
 
-/// `exe` (and a legacy p2pd beside it) is left to the package manager when
+/// `exe` is left to the package manager when
 /// `packaged` names one; stray ~/.cargo/bin and ~/.local/bin copies go either way.
 fn remove_binaries_from(exe: &Path, packaged: Option<&str>, home: Option<&Path>) {
     #[cfg(windows)]
-    let (kwaainet_name, p2pd_name) = ("kwaainet.exe", "p2pd.exe");
+    let kwaainet_name = "kwaainet.exe";
     #[cfg(not(windows))]
-    let (kwaainet_name, p2pd_name) = ("kwaainet", "p2pd");
+    let kwaainet_name = "kwaainet";
 
     if let Some(cmd) = packaged {
         println!();
@@ -130,11 +130,6 @@ fn remove_binaries_from(exe: &Path, packaged: Option<&str>, home: Option<&Path>)
         println!("    Remove it with: {cmd}");
     } else {
         remove_binary(exe);
-        if let Some(p2pd) = exe.parent().map(|d| d.join(p2pd_name)) {
-            if p2pd.exists() {
-                remove_binary(&p2pd);
-            }
-        }
     }
 
     // Also remove from other known install locations that differ from the

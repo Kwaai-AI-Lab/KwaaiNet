@@ -18,8 +18,6 @@ pub async fn run(args: StorageArgs) -> Result<()> {
         } => init(capacity_gb, port, data_dir).await,
         StorageAction::Status => status().await,
         StorageAction::Serve => serve().await,
-        StorageAction::Start => start(),
-        StorageAction::Stop => stop(),
         StorageAction::Destroy { yes } => destroy(yes).await,
     }
 }
@@ -203,7 +201,7 @@ async fn serve() -> Result<()> {
             vpk_port
         ));
         print_info("Check status: kwaainet storage status");
-        print_info("Stop it:      kwaainet storage stop");
+        print_info("Stop it:      kwaainet stop");
         print_separator();
         return Ok(());
     }
@@ -231,7 +229,7 @@ async fn serve() -> Result<()> {
     // not a mode to run in: exit, and let the daemon's backoff retry until
     // the socket answers. A manual `storage serve` keeps HTTP-only mode.
     let supervised = crate::supervisor::is_supervised();
-    let daemon_addr = crate::shard_cmd::daemon_socket();
+    let daemon_addr = kwaai_p2p_daemon::daemon_socket();
     let _p2p_client = match kwaai_p2p_daemon::P2PClient::connect(&daemon_addr).await {
         Ok(p2p_client) => {
             match p2p_client
@@ -287,37 +285,6 @@ async fn serve() -> Result<()> {
     mgr.remove_pid();
     result?;
 
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// start / stop
-// ---------------------------------------------------------------------------
-
-fn start() -> Result<()> {
-    print_box_header("Storage Fabric — Start");
-    let cfg = KwaaiNetConfig::load_or_create()?;
-    if cfg.storage.is_none() {
-        print_warning("Storage not initialized. Run: kwaainet storage init");
-        print_separator();
-        return Ok(());
-    }
-    print_info("Use 'kwaainet storage serve' to run the API server in the foreground.");
-    print_info("Use 'kwaainet start --daemon' to start all services including the storage API.");
-    print_separator();
-    Ok(())
-}
-
-fn stop() -> Result<()> {
-    print_box_header("Storage Fabric — Stop");
-    let cfg = KwaaiNetConfig::load_or_create()?;
-    if cfg.storage.is_none() {
-        print_warning("Storage not initialized — nothing to stop.");
-        print_separator();
-        return Ok(());
-    }
-    print_info("Use 'kwaainet stop' to stop all services including the storage API.");
-    print_separator();
     Ok(())
 }
 

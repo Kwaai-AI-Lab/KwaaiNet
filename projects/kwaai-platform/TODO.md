@@ -83,7 +83,6 @@ KwaaiNet node is. Evidence below is from the live payload on 2026-08-21.
 
 ## Tests
 - [ ] Installer smoke test: curl install → `kwaainet --version` + `p2pd --version` both pass
-- [ ] `kwaainet setup --get-deps` smoke test on clean macOS, Linux, Windows
 
 ## Docs
 - [ ] Design docs: overview.md and data-flows.md (see `design/`)

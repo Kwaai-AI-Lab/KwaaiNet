@@ -6,7 +6,9 @@
 # Verifies that `kwaainet uninstall --yes` removes:
 #   1. ~/.kwaainet/ data directory
 #   2. The kwaainet binary
-#   3. A legacy p2pd binary (when present alongside kwaainet)
+#
+# and that it leaves a `p2pd` beside kwaainet alone: the Go daemon is long
+# gone, and a file by that name may belong to someone else.
 #
 # The test installs both binaries into a scratch directory added to PATH so
 # the binary can unlink itself without touching the source build output.
@@ -81,7 +83,7 @@ info "Seeding fake installation..."
 
 # Copy binaries into the scratch bin dir
 cp "$KWAAINET_BIN" "$SCRATCH_BIN/kwaainet${EXE}"
-# Fake legacy p2pd (an empty executable is enough; use .exe on Windows)
+# A `p2pd` beside kwaainet, which uninstall must not touch (use .exe on Windows)
 printf '#!/bin/sh\necho "p2pd fake"\n' > "$SCRATCH_BIN/p2pd${EXE}"
 chmod +x "$SCRATCH_BIN/kwaainet${EXE}" "$SCRATCH_BIN/p2pd${EXE}"
 
@@ -126,11 +128,11 @@ else
     fail "kwaainet binary still exists at $SCRATCH_BIN/kwaainet${EXE}"
 fi
 
-# 3. legacy p2pd binary removed
-if [[ ! -f "$SCRATCH_BIN/p2pd${EXE}" ]]; then
-    pass "legacy p2pd binary removed"
+# 3. a p2pd beside kwaainet is left in place
+if [[ -f "$SCRATCH_BIN/p2pd${EXE}" ]]; then
+    pass "p2pd beside kwaainet left in place"
 else
-    fail "p2pd binary still exists at $SCRATCH_BIN/p2pd${EXE}"
+    fail "uninstall removed $SCRATCH_BIN/p2pd${EXE}, which is not kwaainet's"
 fi
 
 # ---------------------------------------------------------------------------

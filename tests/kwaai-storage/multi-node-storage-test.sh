@@ -3,7 +3,7 @@
 #
 # Runs two kwaainet Eve nodes on the same machine using:
 #   KWAAINET_HOME   — separate config/identity/storage directories
-#   KWAAINET_SOCKET — separate p2pd IPC sockets
+#   KWAAINET_SOCKET — separate worker control sockets (shard/storage serve)
 #
 # Usage:
 #   ./tests/multi-node-storage-test.sh [--binary <path>] [--role <machine-a|machine-b>]
@@ -86,19 +86,22 @@ setup_node() {
         --port "$vpk_port" \
         --data-dir "$home/storage" 2>/dev/null
 
-    # Show identity
-    local peer_id
-    peer_id=$(KWAAINET_HOME="$home" KWAAINET_SOCKET="/dev/null" "$KWAAINET" identity show 2>/dev/null | grep "Peer ID" | awk '{print $NF}') || peer_id=""
-    echo "  $name PeerId: $peer_id"
-    echo "$peer_id"
+    # The identity key is created by the node's first start, not by
+    # `identity show`, so the PeerId is read once the node is up.
+}
+
+# The PeerId a home's node uses; empty until it has started once.
+peer_id_of() {
+    KWAAINET_HOME="$1" KWAAINET_SOCKET="/dev/null" "$KWAAINET" identity show 2>/dev/null \
+        | grep "Peer ID" | awk '{print $NF}' || true
 }
 
 if [[ "$ROLE" == "both" || "$ROLE" == "machine-a" ]]; then
-    PEER_A=$(setup_node "Node-A" "$HOME_A" "$PORT_A" "$VPK_PORT_A" "a")
+    setup_node "Node-A" "$HOME_A" "$PORT_A" "$VPK_PORT_A" "a"
 fi
 
 if [[ "$ROLE" == "both" || "$ROLE" == "machine-b" ]]; then
-    PEER_B=$(setup_node "Node-B" "$HOME_B" "$PORT_B" "$VPK_PORT_B" "b")
+    setup_node "Node-B" "$HOME_B" "$PORT_B" "$VPK_PORT_B" "b"
 fi
 
 # ── Start nodes ───────────────────────────────────────────────────────────────
@@ -141,7 +144,7 @@ if [[ "$ROLE" == "both" ]]; then
     echo ""
     echo "── Checking Eve (Node-B) via P2P health from Node-A ──"
     echo "  (uses /kwaai/storage/1.0.0 relay — no port forwarding)"
-    EVE_PEER=$(KWAAINET_HOME="$HOME_B" KWAAINET_SOCKET="/dev/null" "$KWAAINET" identity show 2>/dev/null | grep "Peer ID" | awk '{print $NF}') || EVE_PEER=""
+    EVE_PEER=$(peer_id_of "$HOME_B")
     echo "  Node-B PeerId: $EVE_PEER"
 
     # Show Node-B storage status
@@ -190,15 +193,15 @@ elif [[ "$ROLE" == "machine-a" ]]; then
     echo "── Node-A ready. Start Node-B on another machine with: ──"
     echo "  KWAAINET_HOME=$HOME_B KWAAINET_SOCKET=$SOCK_B $KWAAINET start --daemon"
     echo ""
-    echo "Node-A PeerId: $PEER_A"
     start_node "Node-A" "$HOME_A" "$SOCK_A" "$PORT_A"
+    echo "Node-A PeerId: $(peer_id_of "$HOME_A")"
     echo "Node-A running. Press Ctrl+C to stop."
     wait
 
 elif [[ "$ROLE" == "machine-b" ]]; then
     echo ""
-    echo "Node-B PeerId: $PEER_B"
     start_node "Node-B" "$HOME_B" "$SOCK_B" "$PORT_B"
+    echo "Node-B PeerId: $(peer_id_of "$HOME_B")"
     echo "Node-B running. Press Ctrl+C to stop."
     wait
 fi

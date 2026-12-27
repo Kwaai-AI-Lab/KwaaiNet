@@ -20,14 +20,12 @@ mod eval_dump;
 #[cfg(test)]
 mod golden;
 mod grpc_server;
-mod health;
 mod hf;
 mod hive;
 mod identity;
 mod inference_mux;
 mod llama_local;
 mod map;
-mod monitor;
 mod net;
 mod node;
 mod node_native;
@@ -72,7 +70,7 @@ use anyhow::{Context as _, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use cli::{Cli, Command, MonitorAction, ServeArgs, ServiceAction};
+use cli::{Cli, Command, ServeArgs, ServiceAction};
 use config::KwaaiNetConfig;
 use daemon::{DaemonManager, ShardManager, StorageApiManager};
 use display::*;
@@ -551,16 +549,7 @@ async fn main() -> Result<()> {
         // health-*
         // -------------------------------------------------------------------
         Command::HealthStatus => {
-            let mgr = DaemonManager::new();
-            let status = mgr.read_status().unwrap_or_default();
-            print_box_header("📊 Health Monitoring Status");
-            if let Some(h) = status.health_monitoring {
-                println!("{}", serde_json::to_string_pretty(&h).unwrap_or_default());
-            } else {
-                println!("  Health monitoring data not available.");
-                print_info("Start the node first: kwaainet start --daemon");
-            }
-            print_separator();
+            status_cmd::health_status().await?;
         }
 
         Command::HealthEnable => {
@@ -656,73 +645,6 @@ async fn main() -> Result<()> {
             }
             print_separator();
         }
-
-        // -------------------------------------------------------------------
-        // monitor
-        // -------------------------------------------------------------------
-        Command::Monitor(args) => match args.action {
-            MonitorAction::Stats => {
-                print_box_header("📈 P2P Connection Statistics");
-                match monitor::load_stats() {
-                    Some(stats) => {
-                        println!("  Samples:     {}", stats.samples);
-                        println!(
-                            "  Connections: {} current / {:.1} avg",
-                            stats.current_connections, stats.avg_connections
-                        );
-                        println!(
-                            "  Min/Max:     {} / {}",
-                            stats.min_connections, stats.max_connections
-                        );
-                        println!("  Uptime:      {:.1}%", stats.uptime_percent);
-                    }
-                    None => {
-                        println!("  No monitoring data yet.");
-                        print_info("Start the node and wait for data collection.");
-                    }
-                }
-                print_separator();
-            }
-            MonitorAction::Alert(a) => {
-                let mut cfg = monitor::load_alert_config();
-                print_box_header("🚨 Alert Configuration");
-
-                if a.enable {
-                    cfg.enabled = true;
-                }
-                if a.disable {
-                    cfg.enabled = false;
-                }
-                if let Some(t) = a.threshold {
-                    cfg.disconnection_threshold_minutes = t;
-                }
-                if let Some(url) = a.webhook {
-                    cfg.webhook_url = Some(url);
-                }
-                if let Some(m) = a.min_connections {
-                    cfg.min_connections = m;
-                }
-
-                if a.enable || a.disable || a.threshold.is_some() || a.min_connections.is_some() {
-                    monitor::save_alert_config(&cfg)?;
-                }
-
-                println!(
-                    "  Enabled:    {}",
-                    if cfg.enabled { "✅ Yes" } else { "❌ No" }
-                );
-                println!(
-                    "  Threshold:  {} minutes",
-                    cfg.disconnection_threshold_minutes
-                );
-                println!("  Min conns:  {}", cfg.min_connections);
-                println!(
-                    "  Webhook:    {}",
-                    cfg.webhook_url.as_deref().unwrap_or("Not configured")
-                );
-                print_separator();
-            }
-        },
 
         // -------------------------------------------------------------------
         // update
@@ -1584,10 +1506,7 @@ async fn main() -> Result<()> {
         // -------------------------------------------------------------------
         // setup
         // -------------------------------------------------------------------
-        Command::Setup(args) => {
-            if args.get_deps {
-                print_info("p2pd is no longer required; nothing to download");
-            }
+        Command::Setup => {
             print_box_header("🔧 KwaaiNet Setup");
             let cfg = KwaaiNetConfig::load_or_create()?;
 

@@ -23,7 +23,7 @@ use anyhow::{bail, Context, Result};
 use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
 use kwaai_inference::{DeviceType, TransformerShard};
 use kwaai_p2p::NetworkConfig;
-use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
+use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 use prost::Message as _;
 use sha1::{Digest, Sha1};
@@ -190,7 +190,7 @@ async fn serve_whole_model_via_ollama(cfg: &KwaaiNetConfig) -> Result<ShardServe
     };
     print_success(&format!("Ollama ready — serving: {}", models.join(", ")));
 
-    let daemon_addr = daemon_socket();
+    let daemon_addr = kwaai_p2p_daemon::daemon_socket();
     let client = match P2PClient::connect(&daemon_addr).await {
         Ok(c) => c,
         Err(_) => {
@@ -335,7 +335,7 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
     // all. `--auto` still forces a fresh gap query.
     let pinned = args.start_block.is_some() || cfg.start_block_pinned();
     let (start_block, end_block, initial_client) = if !args.no_auto && (args.auto || !pinned) {
-        let daemon_addr = daemon_socket();
+        let daemon_addr = kwaai_p2p_daemon::daemon_socket();
         let mut qc = P2PClient::connect(&daemon_addr)
             .await
             .context("Cannot connect to node — start it first with `kwaainet start --daemon`")?;
@@ -452,7 +452,7 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
     // The node will appear on the map immediately while the model loads in the
     // background.  Inference requests arriving before loading completes receive
     // a structured "warming up" error response.
-    let daemon_addr = daemon_socket();
+    let daemon_addr = kwaai_p2p_daemon::daemon_socket();
     let mut client = match initial_client {
         Some(c) => c,
         None => match P2PClient::connect(&daemon_addr).await {
@@ -490,79 +490,10 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
         }
     }
 
-    // Capacity Lease admission gate for this shard-server process — see the
-    // matching construction in node.rs's run_node() for the full rationale
-    // (one table per process, shared by every transport dispatching to this
-    // node's local Ollama instance).
-    let lease_max_concurrent = std::env::var("OLLAMA_NUM_PARALLEL")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(crate::capacity_lease::DEFAULT_MAX_CONCURRENT);
-    let lease_table =
-        crate::capacity_lease::LeaseTable::new(cfg.model.clone(), lease_max_concurrent);
-    let _lease_sweep_handle = lease_table.spawn_periodic_sweep(std::time::Duration::from_secs(5));
-
-    // Ollama proxy — lets remote nodes route LLM requests to our local Ollama.
-    let proxy_handler = crate::ollama_proxy::make_ollama_proxy_handler(lease_table.clone());
-    let _ = client
-        .add_unary_handler(
-            crate::ollama_proxy::OLLAMA_PROXY_PROTO,
-            proxy_handler,
-            false,
-        )
-        .await;
-
-    // Shard proxy — lets remote nodes route requests to our local shard API (no Ollama needed).
-    let shard_proxy_handler = crate::ollama_proxy::make_shard_proxy_handler();
-    let _ = client
-        .add_unary_handler(
-            crate::ollama_proxy::SHARD_PROXY_PROTO,
-            shard_proxy_handler,
-            false,
-        )
-        .await;
-
-    // Capacity-lease unary handler — lets p2p:// (non-persistent-stream)
-    // callers negotiate a slot once per resolve_inference_urls() call.
-    let lease_handler = crate::capacity_lease::make_capacity_lease_handler(lease_table.clone());
-    let _ = client
-        .add_unary_handler(
-            crate::capacity_lease::CAPACITY_LEASE_PROTO,
-            lease_handler,
-            false,
-        )
-        .await;
-
-    // Inference mux — concurrent multiplexed inference via persistent stream.
-    // Retry with backoff: p2pd may still be reconnecting to the relay on startup.
-    let _mux_handle = {
-        let mut handle = None;
-        for attempt in 0..5u32 {
-            match crate::inference_mux::start_inference_mux_server(&mut client, lease_table.clone())
-                .await
-            {
-                Ok(h) => {
-                    handle = Some(h);
-                    break;
-                }
-                Err(e) => {
-                    let delay = std::time::Duration::from_millis(500 * (1u64 << attempt));
-                    if attempt < 4 {
-                        tracing::warn!(
-                            "inference-mux server failed to start: {e} — retrying in {delay:?}"
-                        );
-                        tokio::time::sleep(delay).await;
-                    } else {
-                        tracing::warn!(
-                            "inference-mux server failed to start after 5 attempts: {e}"
-                        );
-                    }
-                }
-            }
-        }
-        handle
-    };
+    // The node serves ollama-proxy, shard-proxy, capacity-lease and the
+    // inference mux itself (`node_native::register_node_handlers` and
+    // `start_native_inference_mux_server`), registered before its control
+    // socket binds, so this process registers only the block protocols.
 
     print_box_header("🧩 KwaaiNet Shard Server");
     println!("  Blocks:      [{}, {})", start_block, end_block);
@@ -738,7 +669,7 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
     } else {
         cfg_rb.initial_peers.clone()
     };
-    let daemon_addr_rb = daemon_socket();
+    let daemon_addr_rb = kwaai_p2p_daemon::daemon_socket();
 
     // oneshot used by the rebalancer to signal the main loop.
     let rebalance_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
@@ -4114,21 +4045,6 @@ fn block_dht_id(prefix: &str, block: usize) -> Vec<u8> {
     let raw = format!("{}.{}", prefix, block);
     let packed = rmp_serde::to_vec(&raw).expect("msgpack key");
     Sha1::new().chain_update(&packed).finalize().to_vec()
-}
-
-/// UDS socket path for p2pd.
-/// Override with `KWAAINET_SOCKET=/tmp/my.sock` to point at a different p2pd instance
-/// (e.g. when running multiple nodes on the same machine).
-pub fn daemon_socket() -> String {
-    #[cfg(unix)]
-    let addr = {
-        let sock =
-            std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-        format!("/unix/{}", sock)
-    };
-    #[cfg(not(unix))]
-    let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
-    addr
 }
 
 /// Collect all `*.safetensors` files in a directory (sorted for determinism).

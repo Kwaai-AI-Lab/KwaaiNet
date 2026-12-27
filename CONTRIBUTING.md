@@ -129,7 +129,7 @@ let listener = TcpListener::bind(&addr).await?;
 // ✅ Friendly detection before bind
 if crate::daemon::port_in_use(port) {
     print_warning(&format!("Port {} is already in use.", port));
-    print_info("Stop with: kwaainet storage stop");
+    print_info("Stop with: kwaainet stop");
     print_separator();
     return Ok(());
 }

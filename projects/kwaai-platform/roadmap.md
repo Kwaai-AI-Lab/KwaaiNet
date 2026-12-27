@@ -8,7 +8,7 @@
 - Shell + PowerShell installers; Homebrew tap (`Kwaai-AI-Lab/homebrew-tap`)
 - p2pd injection into release archives (repack after `dist build`)
 - Shell installer patch: `_bins="kwaainet p2pd"`
-- `kwaainet setup --get-deps` — downloads p2pd for current platform
+- `kwaainet setup --get-deps` — downloaded p2pd (retired with the Go daemon; flag removed)
 - Auto-start service (`--daemon`) on macOS (launchd), Linux (systemd), Windows
 - summit-server (deployed)
 - Tag trigger pattern fixed: `v[0-9]*.[0-9]*.[0-9]*` supports two-digit patch

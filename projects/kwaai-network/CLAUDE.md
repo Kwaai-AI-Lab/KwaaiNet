@@ -3,7 +3,7 @@
 ## Project scope
 
 kwaai-network owns the P2P transport fabric: libp2p with Kademlia DHT (Hivemind-compatible),
-circuit relay for NAT traversal, Yamux stream multiplexing, the p2pd daemon, RPC protocol,
+circuit relay for NAT traversal, Yamux stream multiplexing, the node's worker control socket, RPC protocol,
 and intent-based routing for inference and knowledge requests. It does **not** own inference
 logic, storage, or identity — it uses them.
 
@@ -12,7 +12,7 @@ logic, storage, or identity — it uses them.
 | Crate | Path | Description |
 |-------|------|-------------|
 | `kwaai-p2p` | `core/crates/kwaai-p2p/` | libp2p stack, DHT, relay, transport |
-| `kwaai-p2p-daemon` | `core/crates/kwaai-p2p-daemon/` | Long-running p2pd process |
+| `kwaai-p2p-daemon` | `core/crates/kwaai-p2p-daemon/` | Control-socket protocol (p2pd wire format): the node's `ControlServer` and the `P2PClient` its workers use |
 | `kwaai-hivemind-dht` | `core/crates/kwaai-hivemind-dht/` | Hivemind DHT compatibility layer |
 | `kwaai-rpc` | `core/crates/kwaai-rpc/` | RPC protocol definitions |
 
@@ -22,8 +22,24 @@ CLI entry points in `core/crates/kwaai-cli/src/`:
 
 ## Infrastructure
 
-The p2p daemon runs as a Unix domain socket server:
-- Socket: `/tmp/kwaai-p2pd.sock` (constant `DEFAULT_SOCKET_NAME`)
+The node runs libp2p in-process (`node_native.rs`); there is no separate p2p daemon.
+The CLI and GUI reach the node over gRPC (`kwaai-rpc`, `grpc_server.rs`).
+
+The control socket (`ControlServer`, p2pd wire format) is a **private worker
+protocol** for the two supervised children, `shard serve` and `storage serve`, and
+nothing else (#316):
+- Address: `kwaai_p2p_daemon::daemon_socket()` — `KWAAINET_SOCKET` if set, on every
+  platform, else `/tmp/kwaai-p2pd.sock` on Unix (constant `DEFAULT_SOCKET_NAME`) and
+  `/ip4/127.0.0.1/tcp/5005` on Windows. On Unix the variable is a socket path; on
+  Windows it is the multiaddr itself. The node binds it and the workers dial it
+  through that one function.
+- Served: IDENTIFY, CONNECT, LIST_PEERS and the persistent unary sub-protocol (what
+  the workers use), plus STREAM_OPEN / STREAM_HANDLER for the parked `mux://` design.
+  DISCONNECT, DHT, PUBSUB and CONNMANAGER answer `not supported`.
+- The node serves ollama-proxy, shard-proxy, capacity-lease and the inference mux
+  itself; `shard serve` registers only the block protocols.
+- Do not add CLI commands that dial it: add a gRPC op. `kwaai-cli/tests/no_control_socket.rs`
+  and `peer_rpc/guard.rs` enforce this.
 - VPK discovery sends `DHTProtocol.rpc_find` for `_kwaai.vpk.nodes`
 - Circuit relay enables residential NAT traversal without port forwarding
 
@@ -39,7 +55,7 @@ The p2p daemon runs as a Unix domain socket server:
 # Build network crates
 cargo build -p kwaai-p2p -p kwaai-p2p-daemon -p kwaai-hivemind-dht -p kwaai-rpc
 
-# Run p2pd daemon
+# Run the node
 kwaainet start --daemon
 
 # P2P identity and connected peers
@@ -47,6 +63,7 @@ kwaainet p2p info
 
 # Tests
 cargo test -p kwaai-p2p
+cargo test -p kwaai-p2p-daemon       # control-socket conformance (tests/control_server.rs)
 ```
 
 ## Current state

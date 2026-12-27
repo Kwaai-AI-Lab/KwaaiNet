@@ -29,14 +29,31 @@ their releases and have not been edited.
   plumbing are gone.
 - Go is no longer a build dependency of KwaaiNet.
 - Release archives and the generated installers no longer ship a `p2pd` binary beside
-  `kwaainet`. An upgraded install keeps the old file until `kwaainet uninstall` removes it.
+  `kwaainet`. An upgraded install keeps the old file; delete it by hand. `kwaainet
+  uninstall` no longer removes a `p2pd` it finds beside `kwaainet`, which could be
+  someone else's.
+- `kwaainet setup --get-deps`, a hidden no-op since the Go daemon went.
+- `kwaainet monitor stats` and `kwaainet monitor alert`: nothing wrote the statistics
+  they printed, and nothing read the alert settings they saved.
+- `kwaainet vpk shard`, `kwaainet vpk resolve`, `kwaainet storage start` and `kwaainet
+  storage stop`, which only printed text. `kwaainet start` / `stop` run the storage API.
+- The control socket's DISCONNECT, DHT, PUBSUB and CONNMANAGER verbs, which now answer
+  `not supported`. The socket is a private protocol for the node's `shard serve` and
+  `storage serve` workers; everything else talks to the node over gRPC.
 
 ### Changed
 
 - `native_p2p` in `config.yaml` is ignored; setting it to `false` logs a warning and the
   node starts natively anyway. `kwaainet config set native_p2p` is rejected.
-- `kwaainet setup --get-deps` is a hidden no-op kept for one release — there is nothing
-  left to download.
+- `kwaainet health-status` reports the running node's health from its gRPC `Status` —
+  uptime, shard readiness, peers, bootstrap reachability, CPU and memory — and whether
+  health monitoring is enabled. It used to read a status file nothing wrote, so it always
+  said the data was not available. With no node running it fails with a non-zero exit.
+- `kwaainet identity show` reports the identity the node uses — `identity_key` from
+  config, or the running node's `--identity-key` — and no longer creates a key, config
+  file or credentials directory when none exists.
+- `KWAAINET_SOCKET` is honoured on every platform. On Windows the workers dialled
+  `127.0.0.1:5005` whatever it said, so a second node could reach the wrong socket.
 
 The historical record up to v0.3.7 follows.
 

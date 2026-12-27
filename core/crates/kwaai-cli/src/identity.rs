@@ -115,10 +115,50 @@ pub async fn run_identity_command(args: IdentityArgs) -> Result<()> {
 // show
 // ---------------------------------------------------------------------------
 
+/// The key file the node uses: `identity_key` from config.yaml, with the
+/// running node's own `--identity-key` (its `start-args.json`) on top, else
+/// the default `identity.key`. Read-only: a fresh home gets no config file.
+fn node_key_file() -> Result<(PathBuf, bool)> {
+    let mut cfg = if crate::config::config_file().exists() {
+        crate::config::KwaaiNetConfig::load_or_create()?
+    } else {
+        crate::config::KwaaiNetConfig::default()
+    };
+    // A flag is an override for that run only, so it counts while that node
+    // is up; with no PID file or no start-args.json this changes nothing.
+    if crate::daemon::DaemonManager::new().is_running() {
+        crate::daemon::DaemonManager::read_start_args().apply_to(&mut cfg);
+    }
+    Ok(match cfg.identity_key {
+        Some(path) => (path, true),
+        None => (NodeIdentity::key_file_path(), false),
+    })
+}
+
 async fn show_identity(json: bool) -> Result<()> {
-    let identity = NodeIdentity::load_or_create()?;
-    let store = CredentialStore::open_default()?;
-    let vcs = store.load_valid_for_subject(&identity.did());
+    // Never creates a key: the node mints one on its first start, and an
+    // explicitly configured path that is missing is an error there too.
+    let (key_file, configured) = node_key_file()?;
+    if !key_file.exists() {
+        if configured {
+            anyhow::bail!(
+                "identity_key is set to {}, which does not exist — the node will not start \
+                 with it either",
+                key_file.display()
+            );
+        }
+        anyhow::bail!(
+            "this node has no identity yet ({} does not exist) — `kwaainet start` creates one",
+            key_file.display()
+        );
+    }
+    let identity = NodeIdentity::load_from(&key_file)?;
+    // Opening the store creates its directory, so only read one that exists.
+    let vcs = if CredentialStore::default_dir().exists() {
+        CredentialStore::open_default()?.load_valid_for_subject(&identity.did())
+    } else {
+        Vec::new()
+    };
     let score = TrustScore::from_credentials(&vcs);
 
     if json {
@@ -145,7 +185,7 @@ async fn show_identity(json: bool) -> Result<()> {
     print_box_header("KwaaiNet Node Identity");
     println!("  DID:        {}", identity.did());
     println!("  Peer ID:    {}", identity.peer_id.to_base58());
-    println!("  Key file:   {}", NodeIdentity::key_file_path().display());
+    println!("  Key file:   {}", key_file.display());
     println!("  Cred store: {}", CredentialStore::default_dir().display());
     println!();
     println!(

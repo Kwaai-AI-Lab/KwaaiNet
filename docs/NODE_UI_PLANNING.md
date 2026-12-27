@@ -45,8 +45,8 @@ All of this is already available via the `kwaainet` CLI or local files. The UI w
 | **Configuration** | `~/.kwaainet/config.yaml` or `kwaainet config` | model, blocks, port, use_gpu, public_name, public_ip, announce_addr, etc. |
 | **Logs** | `kwaainet logs` / `~/.kwaainet/logs/kwaainet.log` | Live tail or last N lines |
 | **Identity** | `kwaainet identity show` | DID, Peer ID, trust tier, credential summary |
-| **Health** | `kwaainet health-status` | Health monitoring on/off and status |
-| **P2P / monitor** | `kwaainet monitor stats` | Connection stats (if exposed in a parseable way) |
+| **Health** | `kwaainet health-status` | Uptime, shard ready, peers, bootstrap reachable/total, CPU, memory (from the daemon's gRPC `Status`), and whether health monitoring is enabled |
+| **P2P** | `kwaainet p2p info`, `kwaainet p2p peers list` | Peer ID and live connections, from the daemon over gRPC (`kwaainet monitor stats` was removed: nothing produced its data) |
 | **Shard** | `kwaainet shard status` (if applicable) | Local shard block range, role |
 | **Network context** | [map.kwaai.ai API](https://map.kwaai.ai) (e.g. `/api/v1/state`) | Optional: see where this node appears on the map, bootstrap state |
 
@@ -71,13 +71,12 @@ When the user opens the UI for the first time — or when `~/.kwaainet/` does no
 
 | Step | CLI equivalent | What the UI does |
 |------|----------------|------------------|
-| **1. Initialize** | `kwaainet setup` | Create `~/.kwaainet/`, default config, identity. Show short explanation; one button: "Initialize KwaaiNet". |
+| **1. Initialize** | `kwaainet setup` | Create `~/.kwaainet/` and the default config (the identity key is generated on the node's first start). Show short explanation; one button: "Initialize KwaaiNet". |
 | **2. Config (optional edit)** | `kwaainet config set ...` | Show key settings (public name, public IP, model, blocks, GPU). User can accept defaults or edit; save writes config. |
-| **3. Dependencies (if needed)** | `kwaainet setup --get-deps` | If `p2pd` is missing, offer "Download p2pd" and run it. |
 | **4. Benchmark** | `kwaainet benchmark` | "Measure your hardware" — run benchmark, show progress and result (e.g. throughput tok/s). Optional "Skip for now". |
 | **5. Start node** | `kwaainet start --daemon` | "Start your node" — one click to start; then redirect to main dashboard (status, logs, etc.). |
 
-User can **skip** non-critical steps (e.g. benchmark, or use defaults for config) but must complete at least **Initialize** (and optionally get-deps) before the dashboard is useful. After setup is done, next time the UI starts it goes straight to the dashboard.
+User can **skip** non-critical steps (e.g. benchmark, or use defaults for config) but must complete at least **Initialize** before the dashboard is useful. After setup is done, next time the UI starts it goes straight to the dashboard.
 
 ### 3.3 UX Details
 
@@ -299,7 +298,7 @@ Use **accent blue** for links and key info (e.g. "Open map"), **accent purple** 
 - [x] Decide stack (Rust axum vs Node) and repo location (e.g. `systems/node-dashboard/backend`).
 - [x] Implement local HTTP server on 127.0.0.1 only.
 - [x] Add `GET /api/setup-status` (needs_setup, step: none | config | identity | benchmark | ready).
-- [x] Add allowlisted setup actions: run `kwaainet setup`, `kwaainet setup --get-deps`, `kwaainet benchmark`, `kwaainet start --daemon`.
+- [x] Add allowlisted setup actions: run `kwaainet setup`, `kwaainet benchmark`, `kwaainet start --daemon`.
 - [x] Expose `GET /api/status`, `GET /api/config`, `GET /api/logs`, `GET /api/identity`.
 - [x] Expose `POST /api/restart` (and optionally start/stop) with strict validation.
 

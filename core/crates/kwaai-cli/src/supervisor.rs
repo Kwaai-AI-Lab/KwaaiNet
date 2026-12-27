@@ -331,7 +331,7 @@ async fn terminate(
 /// The children register handlers over the control socket, so it must answer
 /// first. Gives up after [`SOCKET_WAIT`] and lets the spawn/backoff loop cope.
 async fn wait_for_control_socket() {
-    let addr = crate::shard_cmd::daemon_socket();
+    let addr = kwaai_p2p_daemon::daemon_socket();
     let deadline = Instant::now() + SOCKET_WAIT;
     loop {
         if socket_answers(&addr).await {

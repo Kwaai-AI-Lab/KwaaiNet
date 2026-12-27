@@ -10,7 +10,7 @@ route inference and knowledge requests, and traverse residential NAT — without
 1. **FR-N1** Operate a Kademlia DHT that is wire-compatible with the Python Hivemind DHT (rt=1 FoundRegular, rt=2 FoundDictionary).
 2. **FR-N2** Announce node presence on DHT using `DHTServerInfo` Ext(64) msgpack wire format; re-announce on TTL expiry.
 3. **FR-N3** Support circuit relay so nodes behind residential NAT can receive inbound connections.
-4. **FR-N4** Run as a long-lived daemon (`p2pd`) via Unix domain socket (`/tmp/kwaai-p2pd.sock`).
+4. **FR-N4** Run libp2p in the node process. Serve the CLI and GUI over gRPC; keep the control socket (`kwaai_p2p_daemon::daemon_socket()`, honouring `KWAAINET_SOCKET` on every platform) as a private protocol for the supervised `shard serve` and `storage serve` workers only. *(Was: a long-lived Go `p2pd` on `/tmp/kwaai-p2pd.sock`.)*
 5. **FR-N5** Expose `kwaainet p2p status` showing active peers, DHT records, and relay circuits.
 6. **FR-N6** Advertise VPK nodes under `_kwaai.vpk.nodes` DHT key; support `vpk discover` command.
 7. **FR-N7** Support shard chain discovery: find all `{prefix}.{n}` DHT keys and recover peer IDs.
