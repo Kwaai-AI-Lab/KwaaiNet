@@ -593,7 +593,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
 
 // ── Fan-out search ────────────────────────────────────────────────────────────
 
-async fn search_sharded(
+pub(crate) async fn search_sharded(
     shards: &[EveShard],
     query: &[f32],
     top_k: usize,
@@ -734,14 +734,14 @@ async fn bench_qdrant(
 
 // ── Vector generation ────────────────────────────────────────────────────────
 
-fn gen_corpus(seed: u64, n: usize, dim: usize) -> Vec<(i64, Vec<f32>)> {
+pub(crate) fn gen_corpus(seed: u64, n: usize, dim: usize) -> Vec<(i64, Vec<f32>)> {
     let mut state = seed;
     (0..n)
         .map(|i| (i as i64, gen_unit_vec(&mut state, dim)))
         .collect()
 }
 
-fn gen_query_vecs(seed: u64, n: usize, dim: usize) -> Vec<Vec<f32>> {
+pub(crate) fn gen_query_vecs(seed: u64, n: usize, dim: usize) -> Vec<Vec<f32>> {
     let mut state = seed;
     (0..n).map(|_| gen_unit_vec(&mut state, dim)).collect()
 }
@@ -788,10 +788,10 @@ fn percentiles(samples: &mut [Duration]) -> Stats {
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-struct EveShard {
-    peer_id: PeerId,
-    tenant_id: Uuid,
-    client: Arc<Mutex<GrpcPeer>>,
+pub(crate) struct EveShard {
+    pub(crate) peer_id: PeerId,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) client: Arc<Mutex<GrpcPeer>>,
 }
 
 struct ScaleResult {
