@@ -1756,31 +1756,23 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
             || inference_url.starts_with("p2p://")
             || inference_url.starts_with("mux://")
         {
-            use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-            let sock = std::env::var("KWAAINET_SOCKET")
-                .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-            #[cfg(unix)]
-            let addr = format!("/unix/{sock}");
-            #[cfg(not(unix))]
-            let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
             let p2p = std::sync::Arc::new(
-                P2PClient::connect(&addr)
+                crate::peer_rpc::grpc::GrpcPeer::connect()
                     .await
-                    .context("connecting to p2pd for inference URL resolution")?,
+                    .map_err(crate::rpc_client::fail)
+                    .context("connecting to the node for inference URL resolution")?,
             );
 
             // Expand p2p://auto to a concrete peer via DHT discovery.
             let resolved_raw = if inference_url == "p2p://auto" {
                 let global = crate::config::KwaaiNetConfig::load_or_create()?;
-                let our_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+                let our_peer_id = p2p.local_peer_id().await?;
                 let bootstrap_peers = global.initial_peers.clone();
                 let dht_prefix = global.effective_dht_prefix();
                 let total = global.model_total_blocks() as usize;
-                // Open a second client connection for the DHT discovery RPC — P2PClient
-                // is not Clone and the Arc<P2PClient> used for the proxy is shared.
-                let mut disc_client = P2PClient::connect(&addr)
-                    .await
-                    .context("connecting to p2pd for p2p://auto discovery")?;
+                // A clone for discovery: it shares the channel, and the
+                // Arc'd original stays with the proxies.
+                let mut disc_client = (*p2p).clone();
                 match crate::shard_cmd::discover_inference_peer(
                     &mut disc_client,
                     &our_peer_id,
@@ -3025,17 +3017,11 @@ async fn cmd_rebuild(
                 .iter()
                 .any(|u| u.starts_with("p2p://") || u.starts_with("mux://"));
             let (_proxy_handles, resolved_urls) = if has_p2p {
-                use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                let sock = std::env::var("KWAAINET_SOCKET")
-                    .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                #[cfg(unix)]
-                let addr = format!("/unix/{sock}");
-                #[cfg(not(unix))]
-                let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
                 let p2p = Arc::new(
-                    P2PClient::connect(&addr)
+                    crate::peer_rpc::grpc::GrpcPeer::connect()
                         .await
-                        .context("connecting to p2pd for p2p:// URL resolution")?,
+                        .map_err(crate::rpc_client::fail)
+                        .context("connecting to the node for p2p:// URL resolution")?,
                 );
                 let (res, handles) =
                     crate::ollama_proxy::resolve_inference_urls(&timeline_inference_urls, &p2p)
@@ -3176,17 +3162,11 @@ async fn cmd_reembed_vectors(embed_url: Option<String>, kb: String) -> Result<()
         let mut _proxy_handles: Vec<tokio::task::JoinHandle<()>> = vec![];
         let embed_url = match embed_url {
             Some(url) if url.starts_with("p2p://") || url.starts_with("mux://") => {
-                use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                let sock = std::env::var("KWAAINET_SOCKET")
-                    .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                #[cfg(unix)]
-                let addr = format!("/unix/{sock}");
-                #[cfg(not(unix))]
-                let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
                 let p2p = std::sync::Arc::new(
-                    P2PClient::connect(&addr)
+                    crate::peer_rpc::grpc::GrpcPeer::connect()
                         .await
-                        .context("connecting to p2pd for embed URL resolution")?,
+                        .map_err(crate::rpc_client::fail)
+                        .context("connecting to the node for embed URL resolution")?,
                 );
                 let (resolved, handles) =
                     crate::ollama_proxy::resolve_inference_urls(&[url], &p2p).await?;
@@ -3785,17 +3765,11 @@ async fn cmd_graph(action: GraphAction, kb: String) -> Result<()> {
                     .iter()
                     .any(|u| u.starts_with("p2p://") || u.starts_with("mux://"));
                 let (_proxy_handles, resolved_all) = if has_p2p {
-                    use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                    let sock = std::env::var("KWAAINET_SOCKET")
-                        .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                    #[cfg(unix)]
-                    let addr = format!("/unix/{sock}");
-                    #[cfg(not(unix))]
-                    let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
                     let p2p = Arc::new(
-                        P2PClient::connect(&addr)
+                        crate::peer_rpc::grpc::GrpcPeer::connect()
                             .await
-                            .context("connecting to p2pd for p2p:// URL resolution")?,
+                            .map_err(crate::rpc_client::fail)
+                            .context("connecting to the node for p2p:// URL resolution")?,
                     );
                     let (res, handles) =
                         crate::ollama_proxy::resolve_inference_urls(&all_raw, &p2p).await?;
@@ -6215,17 +6189,11 @@ async fn cmd_coref(
     let inference_url: String = if inference_url.starts_with("p2p://")
         || inference_url.starts_with("mux://")
     {
-        use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-        let sock =
-            std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-        #[cfg(unix)]
-        let addr = format!("/unix/{sock}");
-        #[cfg(not(unix))]
-        let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
         let p2p = std::sync::Arc::new(
-            P2PClient::connect(&addr)
+            crate::peer_rpc::grpc::GrpcPeer::connect()
                 .await
-                .context("connecting to p2pd for p2p:// URL resolution")?,
+                .map_err(crate::rpc_client::fail)
+                .context("connecting to the node for p2p:// URL resolution")?,
         );
         let (resolved, handles) =
             crate::ollama_proxy::resolve_inference_urls(&[inference_url.to_string()], &p2p).await?;
@@ -6973,17 +6941,11 @@ async fn cmd_extract_relations(
     let inference_url: String = if inference_url.starts_with("p2p://")
         || inference_url.starts_with("mux://")
     {
-        use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-        let sock =
-            std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-        #[cfg(unix)]
-        let addr = format!("/unix/{sock}");
-        #[cfg(not(unix))]
-        let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
         let p2p = std::sync::Arc::new(
-            P2PClient::connect(&addr)
+            crate::peer_rpc::grpc::GrpcPeer::connect()
                 .await
-                .context("connecting to p2pd for p2p:// URL resolution")?,
+                .map_err(crate::rpc_client::fail)
+                .context("connecting to the node for p2p:// URL resolution")?,
         );
         let (resolved, handles) =
             crate::ollama_proxy::resolve_inference_urls(&[inference_url.to_string()], &p2p).await?;
@@ -8280,17 +8242,11 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                     .iter()
                     .any(|u| u.starts_with("p2p://") || u.starts_with("mux://"));
                 let (_proxy_handles, urls) = if has_p2p {
-                    use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                    let sock = std::env::var("KWAAINET_SOCKET")
-                        .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                    #[cfg(unix)]
-                    let addr = format!("/unix/{sock}");
-                    #[cfg(not(unix))]
-                    let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
                     let p2p = std::sync::Arc::new(
-                        P2PClient::connect(&addr)
+                        crate::peer_rpc::grpc::GrpcPeer::connect()
                             .await
-                            .context("connecting to p2pd for p2p:// URL resolution")?,
+                            .map_err(crate::rpc_client::fail)
+                            .context("connecting to the node for p2p:// URL resolution")?,
                     );
                     let (res, handles) =
                         crate::ollama_proxy::resolve_inference_urls(&raw_urls, &p2p).await?;
@@ -8819,27 +8775,19 @@ async fn cmd_eval(
             || inference_url.starts_with("p2p://")
             || inference_url.starts_with("mux://")
         {
-            use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-            let sock = std::env::var("KWAAINET_SOCKET")
-                .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-            #[cfg(unix)]
-            let addr = format!("/unix/{sock}");
-            #[cfg(not(unix))]
-            let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
             let p2p = std::sync::Arc::new(
-                P2PClient::connect(&addr)
+                crate::peer_rpc::grpc::GrpcPeer::connect()
                     .await
-                    .context("connecting to p2pd for inference URL resolution")?,
+                    .map_err(crate::rpc_client::fail)
+                    .context("connecting to the node for inference URL resolution")?,
             );
             let resolved_raw = if inference_url == "p2p://auto" {
                 let global = crate::config::KwaaiNetConfig::load_or_create()?;
-                let our_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+                let our_peer_id = p2p.local_peer_id().await?;
                 let bootstrap_peers = global.initial_peers.clone();
                 let dht_prefix = global.effective_dht_prefix();
                 let total = global.model_total_blocks() as usize;
-                let mut disc_client = P2PClient::connect(&addr)
-                    .await
-                    .context("connecting to p2pd for p2p://auto discovery")?;
+                let mut disc_client = (*p2p).clone();
                 match crate::shard_cmd::discover_inference_peer(
                     &mut disc_client,
                     &our_peer_id,
@@ -9816,17 +9764,11 @@ async fn cmd_enrich_entities(
             .iter()
             .any(|u| u.starts_with("p2p://") || u.starts_with("mux://"))
         {
-            use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-            let sock = std::env::var("KWAAINET_SOCKET")
-                .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-            #[cfg(unix)]
-            let addr = format!("/unix/{sock}");
-            #[cfg(not(unix))]
-            let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
             let p2p = std::sync::Arc::new(
-                P2PClient::connect(&addr)
+                crate::peer_rpc::grpc::GrpcPeer::connect()
                     .await
-                    .context("connecting to p2pd for p2p:// URL resolution")?,
+                    .map_err(crate::rpc_client::fail)
+                    .context("connecting to the node for p2p:// URL resolution")?,
             );
             let (resolved, handles) =
                 crate::ollama_proxy::resolve_inference_urls(&raw_urls, &p2p).await?;
@@ -10924,16 +10866,10 @@ async fn cmd_graph_timeline(action: TimelineAction, kb: &str) -> Result<()> {
 
                 // Resolve p2p:// / mux:// URLs to local HTTP proxies.
                 let resolved_urls = {
-                    use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                    let sock = std::env::var("KWAAINET_SOCKET")
-                        .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                    #[cfg(unix)]
-                    let addr = format!("/unix/{sock}");
-                    #[cfg(not(unix))]
-                    let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
                     let p2p = std::sync::Arc::new(
-                        P2PClient::connect(&addr)
+                        crate::peer_rpc::grpc::GrpcPeer::connect()
                             .await
+                            .map_err(crate::rpc_client::fail)
                             .context("p2p daemon not running — start with `kwaainet start`")?,
                     );
                     let (resolved, _handles) =

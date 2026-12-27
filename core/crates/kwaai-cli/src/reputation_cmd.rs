@@ -1,16 +1,44 @@
 //! `kwaainet reputation` — display and manage the local peer trust store.
+//!
+//! The daemon is the only writer of `reputation.json` while it runs (#316,
+//! T5): it records observations into one in-memory store and saves from it, so
+//! a CLI writing the file at the same time lost one side's changes. `list` and
+//! `show` therefore ask the daemon (`ReputationList`), and `reset` has the
+//! daemon do it (`ReputationReset`). With no daemon running, `list` and `show`
+//! read the file instead — nothing else is writing it — but `reset` does not
+//! write it: the daemon owns that file.
 
 use anyhow::Result;
+use kwaai_rpc::v1::ReputationPeer;
 
 use crate::cli::{ReputationAction, ReputationArgs};
 use crate::display::*;
-use crate::reputation::{ReputationStore, TrustTier};
+use crate::reputation::ReputationStore;
+use crate::rpc_client::{fail, RpcClient, RpcError};
 
 pub async fn run(args: ReputationArgs) -> Result<()> {
     match args.action {
-        ReputationAction::List => list(),
-        ReputationAction::Show { peer_id } => show(&peer_id),
-        ReputationAction::Reset { peer_id } => reset_peer(&peer_id),
+        ReputationAction::List => list(&peers().await?),
+        ReputationAction::Show { peer_id } => show(&peers().await?, &peer_id),
+        ReputationAction::Reset { peer_id } => reset_peer(&peer_id).await,
+    }
+}
+
+/// Every scored peer, highest first: the running daemon's view, or the file's
+/// when no daemon is running.
+async fn peers() -> Result<Vec<ReputationPeer>> {
+    let daemon = match RpcClient::connect().await {
+        Ok(mut client) => client.reputation_list().await,
+        Err(e) => Err(e),
+    };
+    match daemon {
+        Ok(peers) => Ok(peers),
+        // No daemon, or one too old to answer: reading the file is safe
+        // either way, since reading cannot lose anyone's write.
+        Err(RpcError::NotRunning | RpcError::TooOld) => Ok(crate::grpc_server::reputation_peers(
+            &ReputationStore::load(),
+        )),
+        Err(e) => Err(fail(e)),
     }
 }
 
@@ -23,10 +51,7 @@ pub async fn run(args: ReputationArgs) -> Result<()> {
 const TABLE_SEP: &str =
     "  ───────────────────────────────────────────────────────────────────────────";
 
-fn list() -> Result<()> {
-    let store = ReputationStore::load();
-    let scored = store.all_scored();
-
+fn list(scored: &[ReputationPeer]) -> Result<()> {
     print_box_header("Peer Reputation — Local Trust View");
 
     if scored.is_empty() {
@@ -41,18 +66,15 @@ fn list() -> Result<()> {
     );
     println!("{TABLE_SEP}");
 
-    for (peer_id, score) in &scored {
-        let record = store.peer_record(peer_id);
-        let name = record.map(|r| r.public_name.as_str()).unwrap_or("unknown");
-
+    for p in scored {
         println!(
             "  {:<18}  {:<10}  {:<7.3}  {:<6}  {:<9}  {}",
-            truncate(name, 18),
-            tier_badge(score.tier),
-            score.score,
-            score.sample_count,
-            format_latency(score.avg_latency_ms, score.sample_count),
-            truncate(peer_id, 13),
+            truncate(&p.public_name, 18),
+            tier_badge(&p.tier),
+            p.score,
+            p.sample_count,
+            format_latency(p.avg_latency_ms, p.sample_count as usize),
+            truncate(&p.peer_id, 13),
         );
     }
 
@@ -65,45 +87,37 @@ fn list() -> Result<()> {
 // show
 // ---------------------------------------------------------------------------
 
-fn show(peer_id: &str) -> Result<()> {
-    let store = ReputationStore::load();
-
+fn show(scored: &[ReputationPeer], peer_id: &str) -> Result<()> {
     // Accept prefix match.
-    let matched = store
-        .all_scored()
-        .into_iter()
-        .find(|(id, _)| id == peer_id || id.starts_with(peer_id));
+    let matched = scored
+        .iter()
+        .find(|p| p.peer_id == peer_id || p.peer_id.starts_with(peer_id));
 
-    let Some((full_id, score)) = matched else {
+    let Some(p) = matched else {
         print_error(&format!("No reputation data for peer: {peer_id}"));
         print_info("Run `kwaainet reputation list` to see known peers.");
         return Ok(());
     };
 
-    let record = store.peer_record(&full_id);
-    let name = record.map(|r| r.public_name.as_str()).unwrap_or("unknown");
-
     // Box inner width = 69 display cols; "Peer: " = 6 cols.
     // "..." (U+2026) counts as 2 display cols, so max pure-ASCII name before ellipsis = 61.
-    print_box_header(&format!("Peer: {}", truncate(name, 61)));
-    println!("  ID:           {}", full_id);
-    println!("  Trust tier:   {}", tier_badge(score.tier));
-    println!("  Score:        {:.4}", score.score);
-    println!("  Samples:      {}", score.sample_count);
-    println!("  Availability: {:.1}%", score.availability * 100.0);
+    print_box_header(&format!("Peer: {}", truncate(&p.public_name, 61)));
+    println!("  ID:           {}", p.peer_id);
+    println!("  Trust tier:   {}", tier_badge(&p.tier));
+    println!("  Score:        {:.4}", p.score);
+    println!("  Samples:      {}", p.sample_count);
+    println!("  Availability: {:.1}%", p.availability * 100.0);
     println!(
         "  Avg latency:  {}",
-        format_latency(score.avg_latency_ms, score.sample_count)
+        format_latency(p.avg_latency_ms, p.sample_count as usize)
     );
-    if let Some(ratio) = score.throughput_ratio {
+    if let Some(ratio) = p.throughput_ratio {
         println!("  Throughput:   {:.1}% of claimed", ratio * 100.0);
     } else {
         println!("  Throughput:   — (no TPS measurements)");
     }
-    if let Some(r) = record {
-        println!("  First seen:   {} ago", format_age(r.first_seen_secs));
-        println!("  Last seen:    {} ago", format_age(r.last_seen_secs));
-    }
+    println!("  First seen:   {} ago", format_age(p.first_seen_secs));
+    println!("  Last seen:    {} ago", format_age(p.last_seen_secs));
 
     println!();
     print_info("Tiers: Unknown (<5 samples) | Known (<0.40) | Verified (<0.70) | Trusted (>=0.70)");
@@ -114,23 +128,16 @@ fn show(peer_id: &str) -> Result<()> {
 // reset
 // ---------------------------------------------------------------------------
 
-fn reset_peer(peer_id: &str) -> Result<()> {
-    let mut store = ReputationStore::load();
-
-    // Accept prefix match.
-    let full_id = store
-        .all_scored()
-        .into_iter()
-        .find(|(id, _)| id == peer_id || id.starts_with(peer_id))
-        .map(|(id, _)| id);
-
-    let Some(full_id) = full_id else {
-        print_warning(&format!("No reputation data for peer: {peer_id}"));
-        return Ok(());
-    };
-
-    store.reset(&full_id);
-    print_success(&format!("Cleared reputation data for: {full_id}"));
+/// Have the daemon forget one peer (prefix match, as always).
+///
+/// Needs a running node: the daemon is the file's only writer, and a reset
+/// written behind its back is exactly the lost update this replaced.
+async fn reset_peer(peer_id: &str) -> Result<()> {
+    let mut client = RpcClient::connect().await.map_err(fail)?;
+    match client.reputation_reset(peer_id).await.map_err(fail)? {
+        Some(full_id) => print_success(&format!("Cleared reputation data for: {full_id}")),
+        None => print_warning(&format!("No reputation data for peer: {peer_id}")),
+    }
     Ok(())
 }
 
@@ -138,13 +145,10 @@ fn reset_peer(peer_id: &str) -> Result<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn tier_badge(tier: TrustTier) -> &'static str {
-    match tier {
-        TrustTier::Unknown => "[UNKNOWN]",
-        TrustTier::Known => "[KNOWN]",
-        TrustTier::Verified => "[VERIFIED]",
-        TrustTier::Trusted => "[TRUSTED]",
-    }
+/// `TrustTier::as_str` in brackets — the tier arrives as that string from the
+/// daemon, and from [`crate::grpc_server::reputation_peers`] offline.
+fn tier_badge(tier: &str) -> String {
+    format!("[{tier}]")
 }
 
 /// Truncate a string to `max` Unicode scalar values, appending "..." if cut.

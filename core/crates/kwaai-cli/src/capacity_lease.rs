@@ -513,7 +513,7 @@ pub fn make_capacity_lease_handler(
 /// Applies `apply_breaker_outcome` so both transports feed the breaker
 /// identically.
 pub async fn negotiate_lease_unary(
-    client: &kwaai_p2p_daemon::P2PClient,
+    client: &crate::peer_rpc::grpc::GrpcPeer,
     peer_id: PeerId,
     model: Option<&str>,
     breaker: &CircuitBreaker,
@@ -534,9 +534,10 @@ pub async fn negotiate_lease_unary(
     // involved) — a short timeout is enough, keeping a genuinely
     // unreachable peer from stalling anywhere near as long as a real
     // inference request is allowed to take.
+    let budget = Duration::from_secs(10);
     let outcome = match tokio::time::timeout(
-        Duration::from_secs(10),
-        client.call_unary_handler(&peer_id.to_bytes(), CAPACITY_LEASE_PROTO, &req_bytes),
+        budget,
+        client.call(&peer_id, CAPACITY_LEASE_PROTO, &req_bytes, Some(budget)),
     )
     .await
     {

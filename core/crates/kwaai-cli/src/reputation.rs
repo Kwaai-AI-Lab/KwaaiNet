@@ -177,6 +177,33 @@ impl ReputationStore {
         std::fs::write(&path, json).context("write reputation file")
     }
 
+    /// The daemon's one in-memory store, loaded on first use.
+    ///
+    /// Every writer inside the daemon process — the announce loop in
+    /// `node_native`, `ShardRun`'s routing, and the gRPC `reputation_reset`
+    /// op — goes through this handle. Each used to `load()` its own copy and
+    /// `save()` the whole file from it, so whichever wrote last silently undid
+    /// the others; with one copy behind one lock there is nothing to lose.
+    /// Clients change the store through the daemon's gRPC, never by writing
+    /// the file (#316, T5).
+    pub fn shared() -> std::sync::Arc<std::sync::Mutex<ReputationStore>> {
+        static SHARED: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<ReputationStore>>> =
+            std::sync::OnceLock::new();
+        SHARED
+            .get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(Self::load())))
+            .clone()
+    }
+
+    /// The full id of the peer `peer_id` names — itself, or the
+    /// highest-scored peer it is a prefix of. The CLI has always accepted a
+    /// prefix for `show` and `reset`.
+    pub fn resolve_prefix(&self, peer_id: &str) -> Option<String> {
+        self.all_scored()
+            .into_iter()
+            .find(|(id, _)| id == peer_id || id.starts_with(peer_id))
+            .map(|(id, _)| id)
+    }
+
     // ── Mutation ─────────────────────────────────────────────────────────────
 
     pub fn record(&mut self, peer_id_b58: &str, public_name: &str, obs: PeerObservation) {

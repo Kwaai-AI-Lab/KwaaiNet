@@ -156,10 +156,31 @@ message ClientFrame {
         // /kwaai/p2p/hello/1.0.0 handler, dialling it if needed. One
         // ServerFrame.peer_hello reply, then Done; a failed call ends in
         // Error (UNAVAILABLE). Tag 30 pairs with ServerFrame.peer_hello
-        // (27-28 are reserved by parked branches, and ServerFrame 29 is
-        // taken). A daemon predating this op answers INVALID_ARGUMENT
+        // (27 is dht_lookup, 28 is reserved by a parked branch, and
+        // ServerFrame 29 is taken). A daemon predating this op answers INVALID_ARGUMENT
         // ("ClientFrame missing body").
         PeerHelloRequest peer_hello = 30;
+
+        // Resolve a peer's addresses, or one hivemind DHT key, across the
+        // network. One DhtLookupReply, then Done. Tag 27 was held for this
+        // op since it was parked in October 2026.
+        DhtLookupRequest dht_lookup = 27;
+
+        // One unary request to a remote peer on a named protocol, sent by
+        // the daemon. One PeerCallReply, then Done; a failed call ends in
+        // Error. Only the protocols listed under PeerCallRequest.protocol
+        // are accepted — anything else is PERMISSION_DENIED. A daemon
+        // predating this op answers INVALID_ARGUMENT ("ClientFrame missing
+        // body").
+        PeerCallRequest peer_call = 31;
+
+        // The daemon's reputation store. One ReputationListReply, then Done.
+        ReputationListRequest reputation_list = 32;
+
+        // Forget one peer's reputation record. One ReputationResetReply,
+        // then Done. The daemon is the only writer of reputation.json while
+        // it runs; this is how a client changes it.
+        ReputationResetRequest reputation_reset = 33;
     }
 }
 
@@ -244,12 +265,24 @@ message ServerFrame {
         // conversation cache. Sent on the op id when the cache decision is
         // made (before prefill), again if a reused session falls back to a
         // full prefill (state MISS), and just before Done. Never sent
-        // without a conversation_id. Tags 27-28 are reserved by
-        // parked branches.
+        // without a conversation_id. Tag 27 is dht_lookup; 28 is
+        // reserved by a parked branch.
         ConversationCache conversation_cache = 29;
 
         // Reply to a PeerHelloRequest.
         PeerHelloReply peer_hello = 30;
+
+        // Reply to a DhtLookupRequest.
+        DhtLookupReply dht_lookup = 27;
+
+        // Reply to a PeerCallRequest.
+        PeerCallReply peer_call = 31;
+
+        // Reply to a ReputationListRequest.
+        ReputationListReply reputation_list = 32;
+
+        // Reply to a ReputationResetRequest.
+        ReputationResetReply reputation_reset = 33;
     }
 }
 
@@ -333,6 +366,20 @@ message Error {
         // model (HF download error, Ollama blob missing, OOM, etc.).
         // Only emitted by the `generate` path, not `shard_run`.
         MODEL_LOAD_FAILED = 10;
+
+        // peer_call failure classes (an older client reads them as
+        // UNKNOWN and still has the message).
+
+        // The request named something the daemon will not do on a
+        // client's behalf — a protocol outside peer_call's list.
+        PERMISSION_DENIED = 11;
+
+        // No answer within the request's budget.
+        DEADLINE_EXCEEDED = 12;
+
+        // The far end answered and said no: it does not serve the
+        // protocol, or its handler returned an error.
+        FAILED_PRECONDITION = 13;
     }
     Code code = 1;
     string message = 2;
@@ -1014,6 +1061,13 @@ message ConnectRequest {
     // means resolve. A daemon predating this field ignores it and resolves
     // `peer_id`, so a client should set both.
     string addr = 2;
+
+    // Addresses to record as ways to reach `peer_id` before a routed dial
+    // — multiaddrs with or without a trailing /p2p/<peer>, typically the
+    // ones a peer signed into its DHT record. Ignored when `addr` is set.
+    // A daemon predating this field ignores it and dials by id alone,
+    // which still works whenever the DHT can resolve the peer.
+    repeated string addrs = 3;
 }
 
 message ConnectReply {
@@ -1037,6 +1091,190 @@ message PeerHelloRequest {
 message PeerHelloReply {
     // The peer handler's reply bytes, unchanged (may be empty).
     bytes response = 1;
+}
+
+// One unary request to a remote peer, made by the daemon with its own
+// identity, dialing and relay fallback — the same path the node's own
+// outgoing calls take.
+//
+// It is not a generic tunnel. The daemon accepts only these protocols:
+//
+//   /kwaai/storage/1.0.0         VPK storage (vpk tenant, vpk bench, rag → Eve)
+//   /kwaai/ollama-proxy/1.0.0    p2p:// inference, Ollama behind a peer
+//   /kwaai/shard-proxy/1.0.0     p2p:// inference, a peer's shard API
+//   /kwaai/capacity-lease/1.0.0  p2p:// inference admission
+//   /kwaai/p2p/hello/1.0.0       p2p peers send's default
+//   /kwaai/probe-unrouted/1.0.0  p2p probe's default (refused by design)
+//   DHTProtocol.rpc_ping         hivemind liveness, read-only
+//   DHTProtocol.rpc_find         hivemind lookups, read-only (p2p://auto)
+//
+// Each of these is a request the remote peer authorises on its own, by
+// the caller's peer id where it cares (storage tenants), and none of
+// them carries state the daemon vouches for. What stays out is anything
+// whose checks live on *this* side: DHTProtocol.rpc_store would publish
+// records under the node's identity without the announce path's
+// validation; the inference, inference-chain and inference-mux protocols
+// carry hop and session state that ShardRun builds and checks. A call to
+// the daemon's own peer id is refused too — its handlers would see the
+// node calling itself, which they treat as trusted.
+message PeerCallRequest {
+    // libp2p peer id, base58.
+    string peer_id = 1;
+
+    // The protocol to open, from the list above. Anything else is
+    // PERMISSION_DENIED and nothing is sent.
+    string protocol = 2;
+
+    // The request payload, sent unchanged.
+    bytes payload = 3;
+
+    // Addresses to record for `peer_id` before the call, as
+    // ConnectRequest.addrs. Empty dials from what the node already knows,
+    // resolving through the DHT if it must.
+    repeated string addrs = 4;
+
+    // Budget for the whole call, dial included, in milliseconds. 0 uses
+    // the node's unary request timeout. Capped at 600 000 — and the call
+    // itself still ends at the node's unary request timeout
+    // (`request_timeout`, 60 s by default), so a larger value only helps
+    // on a node configured with a longer one. A client that closes its
+    // session ends the call too.
+    uint32 timeout_ms = 5;
+}
+
+// A successful call. Failures end the op in Error instead, with the
+// transport's own text as the message so a client can tell a refused
+// protocol ("does not support") from a peer it never reached:
+//   PERMISSION_DENIED  protocol not in the list, or the daemon's own id
+//   INVALID_ARGUMENT   unparseable peer_id or addrs
+//   DEADLINE_EXCEEDED  no reply within timeout_ms
+//   FAILED_PRECONDITION the peer refused the protocol, or its handler
+//                       returned an error
+//   UNAVAILABLE        the peer could not be reached
+//   UNIMPLEMENTED      the daemon has no native p2p stack
+message PeerCallReply {
+    // The peer handler's reply bytes, unchanged (may be empty).
+    bytes response = 1;
+}
+
+// What the daemon knows about one peer's reliability, as it scores it.
+message ReputationPeer {
+    // base58 peer id.
+    string peer_id = 1;
+    string public_name = 2;
+    // 0.0 - 1.0; see reputation.rs for the formula.
+    double score = 3;
+    // UNKNOWN, KNOWN, VERIFIED or TRUSTED.
+    string tier = 4;
+    uint32 sample_count = 5;
+    double avg_latency_ms = 6;
+    // Fraction of successful observations, 0.0 - 1.0.
+    double availability = 7;
+    // Observed / claimed throughput, 0.0 - 1.0; absent without data.
+    optional double throughput_ratio = 8;
+    // Unix seconds.
+    uint64 first_seen_secs = 9;
+    uint64 last_seen_secs = 10;
+}
+
+message ReputationListRequest {}
+
+message ReputationListReply {
+    // Sorted by score, highest first.
+    repeated ReputationPeer peers = 1;
+}
+
+message ReputationResetRequest {
+    // A full base58 peer id, or a prefix of one. A prefix matching more
+    // than one peer resets the highest-scored match, as the CLI always has.
+    string peer_id = 1;
+}
+
+message ReputationResetReply {
+    // The full peer id that was cleared; empty when nothing matched.
+    string peer_id = 1;
+}
+
+// Resolve something across the network, on the daemon's swarm. Exactly
+// one of `key` and `peer_id` is set.
+message DhtLookupRequest {
+    // A hivemind key name — `_petals.models`, `_kwaai.vpk.nodes`,
+    // `_kwaai.inference.nodes`, `prefix.N`, or anything else. Hashed to
+    // its DHT id (SHA1(msgpack(name))) and asked of `peers` with
+    // DHTProtocol.rpc_find.
+    string key = 1;
+
+    // Peers to ask for `key`, base58 peer ids. Empty means the node's
+    // configured peers plus its routing table — whoever it was already
+    // going to talk to. A node configured with an explicitly empty peer
+    // list gets UNAVAILABLE, never a fallback to a compiled-in bootstrap.
+    // Capped at 16 peers. Ignored for a `peer_id` lookup.
+    repeated string peers = 2;
+
+    // Budget: per peer for `key`, for the whole walk for `peer_id`.
+    // 0 uses the daemon's default (10 s); capped at 120. A key lookup's
+    // rendered values are capped at 8 MiB per reply; records past that
+    // keep their metadata with `values_truncated` set.
+    uint32 timeout_secs = 3;
+
+    // A libp2p peer id, base58, to locate through Kademlia — what
+    // `kwaainet p2p peers find` asks. The reply's `peer_addrs` holds what
+    // the walk found.
+    string peer_id = 4;
+}
+
+message DhtLookupReply {
+    string server_time = 1;
+
+    // A key lookup echoes the key with the id it hashed to, so a client
+    // can show what was actually asked for. Empty for a peer lookup.
+    string key = 2;
+    string key_id = 3;
+
+    // Key lookup: one entry per peer asked, in the order asked. A peer
+    // that answered NOT_FOUND is a real result — it is how you tell
+    // "nobody has this" from "nobody was reachable".
+    repeated DhtLookupPeer peers = 4;
+
+    // Key lookup: the freshest answer across every peer that returned
+    // one, by outer expiration. Absent when no peer had the key. Its
+    // `in_cache` is always false; `key_name` is the requested key.
+    optional DhtRecord record = 5;
+
+    // Peer lookup: whether the walk located the peer with at least one
+    // address. False covers both "not in the DHT" and "the walk did not
+    // finish within timeout_secs" — Kademlia cannot tell them apart.
+    bool peer_found = 6;
+
+    // Peer lookup: the addresses found, as multiaddr text without a
+    // trailing /p2p/<peer>.
+    repeated string peer_addrs = 7;
+}
+
+message DhtLookupPeer {
+    string peer_id = 1;
+    DhtLookupOutcome outcome = 2;
+
+    // Failure detail when `outcome` is ERROR, empty otherwise.
+    string error = 3;
+
+    // Round trip for this peer, including any dial it had to make.
+    uint32 elapsed_ms = 4;
+
+    // What this peer returned, when `outcome` is FOUND. Kept per peer
+    // rather than only merged, because peers disagreeing about a record
+    // is exactly what a reader is looking for.
+    optional DhtRecord record = 5;
+}
+
+enum DhtLookupOutcome {
+    DHT_LOOKUP_OUTCOME_UNSPECIFIED = 0;
+    // The peer answered and had the key.
+    DHT_LOOKUP_OUTCOME_FOUND = 1;
+    // The peer answered and did not have it.
+    DHT_LOOKUP_OUTCOME_NOT_FOUND = 2;
+    // We never got an answer: dial failure, timeout, or a refusal.
+    DHT_LOOKUP_OUTCOME_ERROR = 3;
 }
 
 // =====================================================================
@@ -1474,7 +1712,8 @@ message RagDeleteReply {
 
 // List the DHT records this node holds locally — the only listing that
 // exists. Kademlia has no key-enumeration operation, so what a node
-// holds is answerable in full while "what is in the DHT" is not.
+// holds is answerable in full while "what is in the DHT" is not; use
+// DhtLookupRequest for a key you already know the name of.
 message DhtRecordsRequest {
     // Fill in `value` and `subkeys`. Requires a non-empty `key_ids`:
     // values run to a megabyte each, so a whole-store listing carrying
@@ -1572,9 +1811,11 @@ message DhtRecord {
     // `latest_expiration`.
     double expiration = 7;
 
-    // Seconds until `expiration`, as of `server_time`. Never negative:
-    // the listing filters expired records. Sent alongside the absolute
-    // time because a client's clock is not the daemon's.
+    // Seconds until `expiration`, as of `server_time`. Never negative
+    // in a local listing, which filters expired records; a DhtLookupReply
+    // record can be, since it is stamped with the answering peer's clock.
+    // Sent alongside the absolute time because a client's clock is not
+    // the daemon's.
     double expires_in_secs = 8;
 
     // `DictionaryDHTValue.latest_expiration_time` — the running maximum

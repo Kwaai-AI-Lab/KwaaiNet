@@ -17,8 +17,8 @@
 //!                              local TCP proxy  ◀──P2P──  ◀──┘
 //! ```
 
+use crate::peer_rpc::grpc::GrpcPeer;
 use anyhow::{Context, Result};
-use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -243,7 +243,7 @@ fn encode_err(status: u16, msg: &str) -> kwaai_p2p_daemon::error::Result<Vec<u8>
 ///
 /// Returns `(local_port, join_handle)`.  Drop the handle to stop the proxy.
 pub async fn start_local_proxy(
-    client: Arc<P2PClient>,
+    client: Arc<GrpcPeer>,
     peer_id: PeerId,
     breaker: Arc<CircuitBreaker>,
     lease_id: Option<LeaseId>,
@@ -262,7 +262,7 @@ pub async fn start_local_proxy(
 ///
 /// Returns `(local_port, join_handle)`.  Drop the handle to stop the proxy.
 pub async fn start_local_shard_proxy(
-    client: Arc<P2PClient>,
+    client: Arc<GrpcPeer>,
     peer_id: PeerId,
     breaker: Arc<CircuitBreaker>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>)> {
@@ -270,7 +270,7 @@ pub async fn start_local_shard_proxy(
 }
 
 async fn start_proxy_with_proto(
-    client: Arc<P2PClient>,
+    client: Arc<GrpcPeer>,
     peer_id: PeerId,
     protocol: &'static str,
     breaker: Arc<CircuitBreaker>,
@@ -343,7 +343,7 @@ impl ProxyLease {
     /// the winner's lease and retries under it.
     async fn renegotiate(
         &self,
-        client: &P2PClient,
+        client: &GrpcPeer,
         peer_id: PeerId,
         breaker: &CircuitBreaker,
         refused: Option<LeaseId>,
@@ -371,7 +371,7 @@ impl ProxyLease {
 
 async fn handle_connection(
     mut stream: tokio::net::TcpStream,
-    client: Arc<P2PClient>,
+    client: Arc<GrpcPeer>,
     peer_id: PeerId,
     protocol: &'static str,
     breaker: Arc<CircuitBreaker>,
@@ -460,7 +460,7 @@ async fn handle_connection(
             })
             .map_err(|e| format!("serialise: {e}"))?;
             client
-                .call_unary_handler(&peer_id.to_bytes(), protocol, &req_bytes)
+                .call(&peer_id, protocol, &req_bytes, None)
                 .await
                 .map_err(|e| format!("P2P call to {peer_id} via {protocol}: {e}"))
         }
@@ -564,7 +564,7 @@ fn status_text(code: u16) -> &'static str {
 /// Probe whether the remote peer has `/kwaai/shard-proxy/1.0.0` available and
 /// its shard API running (returns HTTP 200 for GET /v1/models).
 /// Returns `true` if the shard proxy should be used, `false` to fall back to Ollama.
-async fn probe_shard_proxy(client: &Arc<P2PClient>, peer_id: PeerId) -> bool {
+async fn probe_shard_proxy(client: &Arc<GrpcPeer>, peer_id: PeerId) -> bool {
     let probe = ProxyRequest {
         method: "GET".to_string(),
         path: "/v1/models".to_string(),
@@ -575,9 +575,12 @@ async fn probe_shard_proxy(client: &Arc<P2PClient>, peer_id: PeerId) -> bool {
         Ok(b) => b,
         Err(_) => return false,
     };
+    // The daemon is given the same 2 s, so a peer that never answers does not
+    // keep its side of the call alive after this one has given up.
+    let budget = std::time::Duration::from_secs(2);
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        client.call_unary_handler(&peer_id.to_bytes(), SHARD_PROXY_PROTO, &probe_bytes),
+        budget,
+        client.call(&peer_id, SHARD_PROXY_PROTO, &probe_bytes, Some(budget)),
     )
     .await;
     match result {
@@ -595,7 +598,7 @@ async fn probe_shard_proxy(client: &Arc<P2PClient>, peer_id: PeerId) -> bool {
 /// `resolved_urls` are in use — dropping them stops the proxy listeners.
 pub async fn resolve_inference_urls(
     urls: &[String],
-    client: &Arc<P2PClient>,
+    client: &Arc<GrpcPeer>,
 ) -> Result<(Vec<String>, Vec<tokio::task::JoinHandle<()>>)> {
     let mut resolved = Vec::with_capacity(urls.len());
     let mut handles = Vec::new();

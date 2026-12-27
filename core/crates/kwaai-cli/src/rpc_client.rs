@@ -55,7 +55,15 @@ pub enum RpcError {
     },
     /// The connection broke, or the daemon said something we cannot read.
     Transport(String),
+    /// The running daemon does not know this operation: it predates the
+    /// binary asking (updated without a restart). It answers an unknown
+    /// `ClientFrame` body with INVALID_ARGUMENT "ClientFrame missing body".
+    TooOld,
 }
+
+/// What a daemon says to a `ClientFrame` body it cannot decode — an
+/// operation added after it was built.
+const UNKNOWN_OP: &str = "ClientFrame missing body";
 
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -71,6 +79,10 @@ impl std::fmt::Display for RpcError {
                 write!(f, "the node reported {}: {message}", code.as_str_name())
             }
             RpcError::Transport(detail) => write!(f, "talking to the node failed: {detail}"),
+            RpcError::TooOld => f.write_str(
+                "the running node predates this command — restart it (`kwaainet restart`) \
+                 so it runs the installed binary",
+            ),
         }
     }
 }
@@ -204,6 +216,10 @@ fn from_status(status: tonic::Status) -> RpcError {
 type Inner = KwaaiNetClient<InterceptedService<Channel, BearerAuth>>;
 
 /// An authenticated connection to the local daemon.
+///
+/// Cheap to clone: clones share one channel, and each operation opens its own
+/// `Session` stream on it, so clones can run operations concurrently.
+#[derive(Clone)]
 pub struct RpcClient {
     inner: Inner,
 }
@@ -222,7 +238,9 @@ impl RpcClient {
         let token = loc.token()?;
         let auth = BearerAuth::new(&token).map_err(|e| RpcError::Auth(e.to_string()))?;
         Ok(Self {
-            inner: KwaaiNetClient::with_interceptor(channel, auth),
+            inner: KwaaiNetClient::with_interceptor(channel, auth)
+                .max_decoding_message_size(crate::grpc_server::SESSION_MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(crate::grpc_server::SESSION_MAX_MESSAGE_BYTES),
         })
     }
 
@@ -276,6 +294,12 @@ impl RpcClient {
             }
             match frame.body {
                 Some(server_frame::Body::Done(_)) => break,
+                Some(server_frame::Body::Error(e))
+                    if e.code == kwaai_rpc::v1::error::Code::InvalidArgument as i32
+                        && e.message == UNKNOWN_OP =>
+                {
+                    return Err(RpcError::TooOld)
+                }
                 Some(server_frame::Body::Error(e)) => {
                     return Err(RpcError::Op {
                         code: kwaai_rpc::v1::error::Code::try_from(e.code)
@@ -334,6 +358,7 @@ impl RpcClient {
             .call(client_frame::Body::Connect(kwaai_rpc::v1::ConnectRequest {
                 peer_id: peer_id.to_string(),
                 addr: addr.unwrap_or_default().to_string(),
+                addrs: Vec::new(),
             }))
             .await?;
         replies
@@ -343,6 +368,126 @@ impl RpcClient {
                 _ => None,
             })
             .ok_or_else(|| RpcError::Transport("no ConnectReply before Done".into()))
+    }
+
+    /// `Connect` by id, with `addrs` recorded first as ways to reach the
+    /// peer (the control socket's `CONNECT` with addresses).
+    pub async fn connect_peer_with_addrs(
+        &mut self,
+        peer_id: &str,
+        addrs: &[String],
+    ) -> Result<kwaai_rpc::v1::ConnectReply, RpcError> {
+        let replies = self
+            .call(client_frame::Body::Connect(kwaai_rpc::v1::ConnectRequest {
+                peer_id: peer_id.to_string(),
+                addr: String::new(),
+                addrs: addrs.to_vec(),
+            }))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::Connect(c) => Some(c),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no ConnectReply before Done".into()))
+    }
+
+    /// `PeerCall`: one unary request to `peer_id` on `protocol`, sent by the
+    /// daemon; the peer's reply bytes. `timeout` of `None` takes the daemon's
+    /// unary budget. A failed call is [`RpcError::Op`] carrying the
+    /// transport's own text — see `PeerCallReply` in the proto for the codes.
+    pub async fn peer_call(
+        &mut self,
+        peer_id: &str,
+        protocol: &str,
+        payload: &[u8],
+        addrs: &[String],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, RpcError> {
+        let timeout_ms = timeout
+            .map(|t| t.as_millis().clamp(1, u32::MAX as u128) as u32)
+            .unwrap_or(0);
+        let replies = self
+            .call(client_frame::Body::PeerCall(
+                kwaai_rpc::v1::PeerCallRequest {
+                    peer_id: peer_id.to_string(),
+                    protocol: protocol.to_string(),
+                    payload: payload.to_vec(),
+                    addrs: addrs.to_vec(),
+                    timeout_ms,
+                },
+            ))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::PeerCall(r) => Some(r.response),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no PeerCallReply before Done".into()))
+    }
+
+    /// `DhtLookup` for a peer id: what a Kademlia walk found for it.
+    pub async fn dht_find_peer(
+        &mut self,
+        peer_id: &str,
+        timeout_secs: u32,
+    ) -> Result<kwaai_rpc::v1::DhtLookupReply, RpcError> {
+        let replies = self
+            .call(client_frame::Body::DhtLookup(
+                kwaai_rpc::v1::DhtLookupRequest {
+                    peer_id: peer_id.to_string(),
+                    timeout_secs,
+                    ..Default::default()
+                },
+            ))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::DhtLookup(r) => Some(r),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no DhtLookupReply before Done".into()))
+    }
+
+    /// `ReputationList`: the daemon's reputation store, highest score first.
+    pub async fn reputation_list(
+        &mut self,
+    ) -> Result<Vec<kwaai_rpc::v1::ReputationPeer>, RpcError> {
+        let replies = self
+            .call(client_frame::Body::ReputationList(
+                kwaai_rpc::v1::ReputationListRequest {},
+            ))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::ReputationList(r) => Some(r.peers),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no ReputationListReply before Done".into()))
+    }
+
+    /// `ReputationReset`: the full id cleared, or `None` when nothing matched.
+    pub async fn reputation_reset(&mut self, peer_id: &str) -> Result<Option<String>, RpcError> {
+        let replies = self
+            .call(client_frame::Body::ReputationReset(
+                kwaai_rpc::v1::ReputationResetRequest {
+                    peer_id: peer_id.to_string(),
+                },
+            ))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::ReputationReset(r) => {
+                    Some((!r.peer_id.is_empty()).then_some(r.peer_id))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no ReputationResetReply before Done".into()))
     }
 
     /// `PeerHello`: one call on `peer_id`'s hello handler; the peer's reply.

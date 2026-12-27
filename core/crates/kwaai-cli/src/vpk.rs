@@ -10,9 +10,10 @@
 use anyhow::{Context, Result};
 use std::time::Duration;
 
+use crate::peer_rpc::grpc::GrpcPeer;
 use crate::peer_rpc::PeerRpc;
+use crate::rpc_client::fail;
 use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
-use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 use prost::Message as _;
 use sha1::{Digest, Sha1};
@@ -401,14 +402,15 @@ async fn tenant(action: TenantAction) -> Result<()> {
     }
 }
 
-pub(crate) async fn p2p_connect() -> Result<(P2PClient, PeerId)> {
-    let daemon_addr = crate::shard_cmd::daemon_socket();
-    let client = P2PClient::connect(&daemon_addr)
-        .await
-        .context("connect to p2pd — is 'kwaainet start --daemon' running?")?;
-    let identity =
-        crate::identity::NodeIdentity::load_or_create().context("load local identity")?;
-    Ok((client, identity.peer_id))
+/// The route to remote peers for a storage command — the daemon's gRPC
+/// `peer_call` — and this node's peer id, as the daemon reports it.
+///
+/// The id used to come from loading (or creating) the identity key here; the
+/// daemon owns that key, and asking it means a CLI run never writes one.
+pub(crate) async fn p2p_connect() -> Result<(GrpcPeer, PeerId)> {
+    let client = GrpcPeer::connect().await.map_err(fail)?;
+    let peer_id = client.local_peer_id().await?;
+    Ok((client, peer_id))
 }
 
 fn parse_peer_id(s: &str) -> Result<PeerId> {

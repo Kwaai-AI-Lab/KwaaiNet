@@ -566,7 +566,9 @@ pub async fn run_native_node(
     // Same 300 s ± 30 s jittered cadence as the p2pd path: the DHT TTL is 360 s,
     // so every record keeps at least 30 s of headroom, and the jitter stops a
     // mass restart from thundering-herding the bootstraps.
-    let mut rep_store = crate::reputation::ReputationStore::load();
+    // The process-wide store: gRPC `reputation_reset` and ShardRun write the
+    // same copy, so none of them undoes another's change.
+    let rep_store = crate::reputation::ReputationStore::shared();
     let mut next_announce = Box::pin(tokio::time::sleep(Duration::from_secs(
         crate::node::jitter_secs(300, 30),
     )));
@@ -664,7 +666,10 @@ pub async fn run_native_node(
                     );
                     match node.announce(&ctx, &mut server_info, bootstrap_peers).await {
                         Ok(timings) => {
-                            record_reputation(&mut rep_store, timings);
+                            record_reputation(
+                                &mut rep_store.lock().unwrap_or_else(|p| p.into_inner()),
+                                timings,
+                            );
                             if tick_state.announceable {
                                 last_announced_epoch = tick_state.epoch;
                             }
