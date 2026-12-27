@@ -46,12 +46,18 @@ pub async fn fetch_missing(
     let models = ModelSet::new(media_models_dir());
     for f in models.missing(wanted_files(&models, media)?) {
         let name = f.dest.display().to_string();
-        crate::hf::fetch_file(
-            f.repo,
-            &f.file,
-            &models.root().join(&f.dest),
-            &mut |d, t| progress(&name, d, t),
-        )
+        let dest = models.root().join(&f.dest);
+        let Some(sha256) = f.sha256 else {
+            bail!(
+                "{}/{} has no pinned checksum in this build, so it is not fetched; place it at {} by hand",
+                f.repo,
+                f.file,
+                dest.display()
+            );
+        };
+        crate::hf::fetch_file(f.repo, f.revision, &f.file, sha256, &dest, &mut |d, t| {
+            progress(&name, d, t)
+        })
         .await?;
     }
     Ok(())

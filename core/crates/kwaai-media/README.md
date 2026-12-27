@@ -37,6 +37,8 @@ On macOS the only extra link is the system `libc++`, which every Mac ships.
 
 The crate never downloads anything. `models::ModelSet` names the files and where they go. kwaai-cli fetches them into `$KWAAINET_HOME/models/media`, using `kwaainet media models --fetch` or a Session `media_status` request with `fetch_models` set.
 
+Each file is pinned to a commit of its Hugging Face repo and to a SHA-256. A download that hashes differently is deleted before it reaches its place. The pins cover every `ggml-*.bin` in `ggerganov/whisper.cpp` and every Kokoro voice at the pinned commits. A model or voice name outside them still works if its file is placed by hand, but is not fetched.
+
 | Default | Size |
 |---|---|
 | whisper `base.en` | 148 MB |

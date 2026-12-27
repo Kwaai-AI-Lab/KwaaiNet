@@ -106,6 +106,8 @@ tempfile = "3"
 kwaai-media = { workspace = true }
 # WAV in/out for the `media` subcommands.
 hound = "3.5"
+# Checks each media model download against its pinned SHA-256 (hf.rs).
+sha2 = "0.10"
 
 # Trust graph dependencies
 dirs = { workspace = true }
@@ -141,9 +143,6 @@ tempfile = "3"
 # they assert on exact boundaries instead of racing the wall clock. See the
 # `Clock` docs in capacity_lease.rs for why that matters here.
 tokio = { workspace = true, features = ["test-util"] }
-# `placement`'s keyspace test asserts that placement is *not* computed in
-# libp2p-kad's SHA256 space. Test-only: nothing in the binary hashes with it.
-sha2 = "0.10"
 # Dial the gRPC Unix socket in the auth tests; both already in the lockfile.
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.4", features = ["util"] }
