@@ -5493,6 +5493,8 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
     let svc_state = KwaaiNetService::new(config);
     let net_slot = svc_state.net.clone();
     let dht_slot = svc_state.dht.clone();
+    #[cfg(all(test, feature = "rag"))]
+    let rag_state = svc_state.rag.clone();
     let token = kwaai_rpc::auth::generate().context("generating gRPC token")?;
     let service = InterceptedService::new(
         KwaaiNetServer::new(svc_state)
@@ -5576,6 +5578,8 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
             shutdown_unix: Some(shutdown_unix_tx),
             net: net_slot,
             dht: dht_slot,
+            #[cfg(all(test, feature = "rag"))]
+            rag: rag_state,
             port_file,
             token_file: token_file.keep(),
         })
@@ -5587,6 +5591,8 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
             shutdown_tcp,
             net: net_slot,
             dht: dht_slot,
+            #[cfg(all(test, feature = "rag"))]
+            rag: rag_state,
             port_file,
             token_file: token_file.keep(),
         })
@@ -5694,6 +5700,10 @@ pub struct GrpcServerHandle {
     net: Arc<RwLock<Option<NetworkHandle>>>,
     /// The service's DHT-store slot; see [`GrpcServerHandle::attach_dht_storage`].
     dht: Arc<RwLock<Option<DHTStorage>>>,
+    /// The service's RAG state, so a test can see its store cache, writes in
+    /// flight and destroy's order of work.
+    #[cfg(all(test, feature = "rag"))]
+    rag: RagShared,
     /// `run/kwaainet.grpc`, when we managed to write it. Removed on shutdown.
     port_file: Option<PathBuf>,
     /// `run/kwaainet.token` and the token we wrote to it. Removed on shutdown
@@ -7140,6 +7150,10 @@ pub(crate) mod tests {
         };
         use tokio_stream::wrappers::ReceiverStream;
         use tokio_stream::StreamExt as _;
+
+        /// The rag writers through the daemon, end to end, against the
+        /// `kwaainet` binary (#316, T6).
+        mod writes_e2e;
 
         /// Boilerplate shared by every RAG round-trip test: bring the
         /// server up, open a Session, send exactly one ClientFrame, and

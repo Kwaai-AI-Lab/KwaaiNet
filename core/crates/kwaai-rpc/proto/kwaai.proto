@@ -1871,7 +1871,9 @@ message RagReembedRequest {
     }
     // KB to re-embed. Empty means "default".
     string kb = 1;
-    // Embedding endpoint (an Ollama base URL). Empty: the KB's own.
+    // Embedding endpoint (an Ollama base URL). Empty: the daemon's default
+    // (OLLAMA_BASE_URL in its environment, else localhost), as `rag
+    // reembed-vectors` without --embed-url always did.
     string embed_url = 2;
     Target target = 3;
     // Entity tags per chunk, for RAG_REEMBED_ENTITY_TAGGED. 0: 3.
