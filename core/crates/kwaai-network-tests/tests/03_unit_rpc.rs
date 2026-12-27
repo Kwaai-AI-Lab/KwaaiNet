@@ -412,6 +412,12 @@ fn server_frame_status_roundtrip() {
         version: "9.9.9-test".to_string(),
         bootstrap_total: 2,
         bootstrap_reachable: 1,
+        peer_id: "12D3KooWTest".to_string(),
+        pid: 4242,
+        resources: Some(kwaai_rpc::v1::ProcessResources {
+            cpu_percent: 1.5,
+            memory_mb: 256.0,
+        }),
     };
     let decoded = encode_decode_server_frame(server_frame::Body::Status(reply));
     if let Some(server_frame::Body::Status(s)) = decoded.body {
@@ -422,6 +428,9 @@ fn server_frame_status_roundtrip() {
         assert_eq!(s.version, "9.9.9-test");
         assert_eq!(s.bootstrap_total, 2);
         assert_eq!(s.bootstrap_reachable, 1);
+        assert_eq!(s.peer_id, "12D3KooWTest");
+        assert_eq!(s.pid, 4242);
+        assert_eq!(s.resources.map(|r| r.memory_mb), Some(256.0));
     } else {
         panic!("wrong variant");
     }

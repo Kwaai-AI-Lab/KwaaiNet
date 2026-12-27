@@ -6,7 +6,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use sysinfo::{Pid, System};
 use tracing::{debug, info, warn};
 
@@ -156,45 +156,6 @@ impl DaemonManager {
                 sys.process(Pid::from_u32(pid)).is_some()
             }
             None => false,
-        }
-    }
-
-    pub fn get_status(&self) -> NodeStatus {
-        let pid = match self.read_pid() {
-            Some(p) => p,
-            None => return NodeStatus::default(),
-        };
-
-        let mut sys = System::new_all();
-        sys.refresh_all();
-
-        let sysinfo_pid = Pid::from_u32(pid);
-        let proc = match sys.process(sysinfo_pid) {
-            Some(p) => p,
-            None => {
-                self.remove_pid();
-                return NodeStatus::default();
-            }
-        };
-
-        let started_at = proc.start_time();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let uptime_secs = now.saturating_sub(started_at);
-
-        NodeStatus {
-            running: true,
-            pid: Some(pid),
-            uptime_secs: Some(uptime_secs),
-            cpu_percent: Some(proc.cpu_usage()),
-            memory_mb: Some(proc.memory() as f64 / 1_048_576.0),
-            memory_percent: None,
-            connections: None,
-            threads: None,
-            started_at: Some(started_at),
-            health_monitoring: self.read_status().and_then(|s| s.health_monitoring),
         }
     }
 

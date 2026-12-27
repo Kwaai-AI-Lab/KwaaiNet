@@ -1,0 +1,2 @@
+[{"public_name":"alpha","peer_id":"12D3KooWDMCQbZZvLgHiHntG1KwcHoqHPAxL37KvhgibWqFtpqUY","mode":"eve","capacity_gb":250,"tenant_count":2},{"public_name":"bravo","peer_id":"12D3KooWLnZUpcaBwbz9uD1XsyyHnbXUrJRmxnsMiRnuCmvPix67","mode":"eve","capacity_gb":250,"tenant_count":0},{"public_name":"charlie","peer_id":"not-a-peer-id","mode":"eve","capacity_gb":250,"tenant_count":1},{"public_name":"unknown","peer_id":"unknown","mode":"eve","capacity_gb":250,"tenant_count":0}]
+[]

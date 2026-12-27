@@ -1,0 +1,35 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                    🛰  KwaaiNet P2P — Manual Dial                    │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Target peer: 12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+  Multiaddr:   /ip4/192.0.2.2/tcp/8080/p2p/12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+
+  ✅ Connected.
+  ✅ Sent hello to 12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3 — see their logs.
+  💡 Response (7 bytes): hi back
+─────────────────────────────────────────────────────────────────────
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                    🛰  KwaaiNet P2P — Manual Dial                    │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Target peer: 12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+  Multiaddr:   /ip4/192.0.2.2/tcp/8080/p2p/12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+
+  ✅ Connected.
+  ✅ Sent hello to 12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3 — see their logs.
+  💡 Response (80 bytes): 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f …
+─────────────────────────────────────────────────────────────────────
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                    🛰  KwaaiNet P2P — Manual Dial                    │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Target peer: 12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+  Multiaddr:   /ip4/192.0.2.2/tcp/8080/p2p/12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3
+
+  ✅ Connected.
+[stderr]   ❌ hello send failed: stream reset
+─────────────────────────────────────────────────────────────────────

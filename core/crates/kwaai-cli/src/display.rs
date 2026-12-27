@@ -10,19 +10,111 @@ pub fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
-pub fn print_box_header(title: &str) {
-    println!();
-    println!("╭{}╮", "─".repeat(WIDTH));
+/// The five lines [`print_box_header`] prints, blank lines included.
+fn box_header_lines(title: &str) -> [String; 5] {
     let title_w = display_width(title);
     let pad = (WIDTH.saturating_sub(title_w)) / 2;
     let right_pad = WIDTH.saturating_sub(pad + title_w);
-    println!("│{}{}{}│", " ".repeat(pad), title, " ".repeat(right_pad));
-    println!("╰{}╯", "─".repeat(WIDTH));
-    println!();
+    [
+        String::new(),
+        format!("╭{}╮", "─".repeat(WIDTH)),
+        format!("│{}{}{}│", " ".repeat(pad), title, " ".repeat(right_pad)),
+        format!("╰{}╯", "─".repeat(WIDTH)),
+        String::new(),
+    ]
+}
+
+pub fn print_box_header(title: &str) {
+    for line in box_header_lines(title) {
+        println!("{line}");
+    }
 }
 
 pub fn print_separator() {
     println!("{}", "─".repeat(WIDTH));
+}
+
+/// A command's console output, built first and printed second.
+///
+/// The `print_*` helpers write straight to the terminal, which leaves nothing
+/// for a test to compare. A command that renders into a `Report` instead can
+/// be checked line for line — stdout and stderr kept apart, the way a user's
+/// shell sees them — against a golden transcript, and then [`Report::emit`]s
+/// exactly what it was checked against.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// Each line and whether it goes to stderr.
+    lines: Vec<(bool, String)>,
+}
+
+impl Report {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One stdout line, exactly as given.
+    pub fn line(&mut self, s: impl Into<String>) {
+        self.lines.push((false, s.into()));
+    }
+
+    /// An empty stdout line (`println!()`).
+    pub fn blank(&mut self) {
+        self.line(String::new());
+    }
+
+    pub fn box_header(&mut self, title: &str) {
+        for l in box_header_lines(title) {
+            self.line(l);
+        }
+    }
+
+    pub fn separator(&mut self) {
+        self.line("─".repeat(WIDTH));
+    }
+
+    pub fn success(&mut self, msg: &str) {
+        self.line(format!("  ✅ {}", msg));
+    }
+
+    /// Goes to stderr, as [`print_error`] does.
+    pub fn error(&mut self, msg: &str) {
+        self.lines.push((true, format!("  ❌ {}", msg)));
+    }
+
+    pub fn warning(&mut self, msg: &str) {
+        self.line(format!("  ⚠️  {}", msg));
+    }
+
+    pub fn info(&mut self, msg: &str) {
+        self.line(format!("  💡 {}", msg));
+    }
+
+    /// Print every line to the stream it belongs to.
+    pub fn emit(&self) {
+        for (stderr, line) in &self.lines {
+            if *stderr {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+        }
+    }
+
+    /// The transcript a golden file holds: one line per output line, stderr
+    /// lines prefixed `[stderr] ` so a line that moves between the streams is
+    /// a difference too.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn transcript(&self) -> String {
+        let mut out = String::new();
+        for (stderr, line) in &self.lines {
+            if *stderr {
+                out.push_str("[stderr] ");
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
 }
 
 /// Format seconds into a human-readable uptime string.

@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use crate::peer_rpc::PeerRpc;
 use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
-use kwaai_p2p::NetworkConfig;
 use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 use prost::Message as _;
@@ -161,120 +160,172 @@ async fn status() -> Result<()> {
 // spawning a new daemon. Requires `kwaainet start --daemon` to be running.
 // ---------------------------------------------------------------------------
 
-async fn discover(json_output: bool) -> Result<()> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
+/// What the reachability check said about one discovered node.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RelayStatus {
+    /// Answered a storage health RPC.
+    Reachable { tenant_count: i64, gb_free: f64 },
+    /// Has a valid peer id but did not answer.
+    Unreachable,
+    /// The advertised peer id does not parse.
+    InvalidPeerId,
+    /// The record carried no peer id (a FoundRegular value).
+    NoPeerId,
+}
 
-    if !json_output {
-        print_box_header("🔐 VPK Node Discovery");
-        println!("  Querying DHT for VPK-capable nodes…");
-        println!();
-    }
-
-    // Connect to the running node's p2pd over its IPC socket.
-    // Respects KWAAINET_SOCKET so multi-instance setups (KWAAINET_HOME) work.
-    let daemon_addr = crate::shard_cmd::daemon_socket();
-
-    let mut client = match P2PClient::connect(&daemon_addr).await {
-        Ok(c) => c,
-        Err(_) => {
-            print_error("Cannot connect to the KwaaiNet node — is it running?");
-            print_info("Start it:     kwaainet start --daemon");
-            print_info("Check status: kwaainet status");
-            print_info("View logs:    kwaainet logs --follow");
-            print_separator();
-            return Ok(());
-        }
-    };
-
-    // Identify ourselves so we can populate the FindRequest's peer field.
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let peer_id = PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse peer ID")?;
-
-    let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
-        NetworkConfig::with_petals_bootstrap().bootstrap_peers
-    } else {
-        cfg.initial_peers.clone()
-    };
-
-    let found = discover_nodes(&mut client, &peer_id, &bootstrap_peers).await?;
-
-    if found.is_empty() {
-        if json_output {
-            println!("[]");
+impl RelayStatus {
+    /// The status that needs no probe: `None` when the peer id is dialable.
+    fn without_probe(peer_id: &str) -> Option<Self> {
+        if peer_id == "unknown" {
+            Some(Self::NoPeerId)
+        } else if peer_id.parse::<PeerId>().is_err() {
+            Some(Self::InvalidPeerId)
         } else {
-            println!();
-            print_warning("No VPK-capable nodes found in DHT.");
-            print_info("If VPK was just enabled, wait up to 120 s for the first announce cycle.");
-            print_info("Enable VPK on a node: kwaainet storage init then kwaainet start --daemon");
-            print_separator();
+            None
         }
-        return Ok(());
+    }
+}
+
+/// `vpk discover --json`: the advertised registry, one JSON array.
+pub(crate) fn render_discover_json(found: &[VpkNodeEntry]) -> String {
+    if found.is_empty() {
+        return "[]".to_string();
+    }
+    // Machine-readable output — one JSON array, no ANSI codes.
+    let mut items: Vec<String> = Vec::new();
+    for entry in found {
+        items.push(format!(
+            r#"{{"public_name":{},"peer_id":{},"mode":{},"capacity_gb":{},"tenant_count":{}}}"#,
+            serde_json::to_string(&entry.public_name).unwrap_or_default(),
+            serde_json::to_string(&entry.peer_id).unwrap_or_default(),
+            serde_json::to_string(&entry.mode).unwrap_or_default(),
+            entry.capacity_gb,
+            entry.tenant_count,
+        ));
+    }
+    format!("[{}]", items.join(","))
+}
+
+/// The lines `vpk discover` prints before it queries anything.
+pub(crate) fn render_discover_header() -> Report {
+    let mut r = Report::new();
+    r.box_header("🔐 VPK Node Discovery");
+    r.line("  Querying DHT for VPK-capable nodes…");
+    r.blank();
+    r
+}
+
+/// Everything `vpk discover` prints after the header: each node with its
+/// reachability, or the empty-registry advice.
+pub(crate) fn render_discover(found: &[(VpkNodeEntry, RelayStatus)]) -> Report {
+    let mut r = Report::new();
+    if found.is_empty() {
+        r.blank();
+        r.warning("No VPK-capable nodes found in DHT.");
+        r.info("If VPK was just enabled, wait up to 120 s for the first announce cycle.");
+        r.info("Enable VPK on a node: kwaainet storage init then kwaainet start --daemon");
+        r.separator();
+        return r;
     }
 
-    if json_output {
-        // Machine-readable output — one JSON array, no ANSI codes.
-        let mut items: Vec<String> = Vec::new();
-        for entry in &found {
-            items.push(format!(
-                r#"{{"public_name":{},"peer_id":{},"mode":{},"capacity_gb":{},"tenant_count":{}}}"#,
-                serde_json::to_string(&entry.public_name).unwrap_or_default(),
-                serde_json::to_string(&entry.peer_id).unwrap_or_default(),
-                serde_json::to_string(&entry.mode).unwrap_or_default(),
-                entry.capacity_gb,
-                entry.tenant_count,
-            ));
-        }
-        println!("[{}]", items.join(","));
-        return Ok(());
-    }
-
-    println!();
-    println!(
+    r.blank();
+    r.line(format!(
         "  Found {} VPK-capable node(s) — verifying reachability…\n",
         found.len()
-    );
+    ));
 
-    for (i, entry) in found.iter().enumerate() {
+    for (i, (entry, status)) in found.iter().enumerate() {
         let short_id = if entry.peer_id.len() > 20 {
             format!("{}…", &entry.peer_id[..20])
         } else {
             entry.peer_id.clone()
         };
 
-        // Verify reachability via P2P relay.
-        let relay_status = if entry.peer_id != "unknown" {
-            if let Ok(pid) = entry.peer_id.parse::<PeerId>() {
-                match crate::storage_rpc::rpc_health(&client, &pid).await {
-                    Ok(h) => format!(
-                        "🟢 relay  {} tenant(s)  {:.1} GB free",
-                        h.tenant_count, h.capacity_gb_available
-                    ),
-                    Err(_) => "🟡 relay unreachable".to_string(),
-                }
-            } else {
-                "🟡 invalid peer_id".to_string()
-            }
-        } else {
-            "⚫ no peer_id".to_string()
+        let relay_status = match status {
+            RelayStatus::Reachable {
+                tenant_count,
+                gb_free,
+            } => format!(
+                "🟢 relay  {} tenant(s)  {:.1} GB free",
+                tenant_count, gb_free
+            ),
+            RelayStatus::Unreachable => "🟡 relay unreachable".to_string(),
+            RelayStatus::InvalidPeerId => "🟡 invalid peer_id".to_string(),
+            RelayStatus::NoPeerId => "⚫ no peer_id".to_string(),
         };
 
-        println!("  [{:>2}] {}", i + 1, relay_status);
+        r.line(format!("  [{:>2}] {}", i + 1, relay_status));
         if !entry.public_name.is_empty() && entry.public_name != "unknown" {
-            println!("       Name:     {}", entry.public_name);
+            r.line(format!("       Name:     {}", entry.public_name));
         }
-        println!("       PeerID:   {}", short_id);
-        println!("       Mode:     {}", entry.mode);
+        r.line(format!("       PeerID:   {}", short_id));
+        r.line(format!("       Mode:     {}", entry.mode));
         if entry.vpk_version != "unknown" {
-            println!("       Version:  {}", entry.vpk_version);
+            r.line(format!("       Version:  {}", entry.vpk_version));
         }
-        println!(
+        r.line(format!(
             "       Capacity: {:.1} GB  |  Tenants: {}",
             entry.capacity_gb, entry.tenant_count
-        );
-        println!();
+        ));
+        r.blank();
     }
 
-    print_separator();
+    r.separator();
+    r
+}
+
+/// A discovered node from the daemon's `StorageUpdate`, as the CLI's DHT
+/// decode produced it.
+pub(crate) fn entry_from_wire(p: &kwaai_rpc::v1::StoragePeer) -> VpkNodeEntry {
+    VpkNodeEntry {
+        peer_id: p.peer_id.clone(),
+        mode: p.mode.clone(),
+        capacity_gb: p.capacity_gb,
+        tenant_count: p.tenant_count,
+        vpk_version: p.vpk_version.clone(),
+        public_name: p.public_name.clone(),
+    }
+}
+
+/// A node and its reachability from a resolved `StorageUpdate`.
+///
+/// The daemon probes every peer, an unparseable id included (it can only
+/// fail); the CLI has always named those cases itself, so they are told
+/// apart here before the probe result is read.
+pub(crate) fn probed_from_wire(p: &kwaai_rpc::v1::StoragePeer) -> (VpkNodeEntry, RelayStatus) {
+    use kwaai_rpc::v1::StorageReachability;
+    let status = match RelayStatus::without_probe(&p.peer_id) {
+        Some(s) => s,
+        None if p.reachability == StorageReachability::Reachable as i32 => RelayStatus::Reachable {
+            tenant_count: p.tenant_count as i64,
+            gb_free: p.capacity_gb_free,
+        },
+        None => RelayStatus::Unreachable,
+    };
+    (entry_from_wire(p), status)
+}
+
+/// `vpk discover`: the daemon's `StorageDiscovery` op, one round.
+///
+/// `--json` has only ever printed the advertised registry, so it skips the
+/// reachability probes.
+async fn discover(json_output: bool) -> Result<()> {
+    use crate::rpc_client::{fail, RpcClient};
+
+    let mut client = RpcClient::connect().await.map_err(fail)?;
+
+    if json_output {
+        let update = client.storage_discovery(true).await.map_err(fail)?;
+        let found: Vec<VpkNodeEntry> = update.peers.iter().map(entry_from_wire).collect();
+        println!("{}", render_discover_json(&found));
+        return Ok(());
+    }
+
+    render_discover_header().emit();
+    let update = client.storage_discovery(false).await.map_err(fail)?;
+    let probed: Vec<(VpkNodeEntry, RelayStatus)> =
+        update.peers.iter().map(probed_from_wire).collect();
+    render_discover(&probed).emit();
     Ok(())
 }
 
@@ -604,6 +655,7 @@ pub async fn discover_nodes<P: PeerRpc>(
 }
 
 /// A decoded VPK node advertisement from the DHT.
+#[derive(Debug, Clone, PartialEq)]
 pub struct VpkNodeEntry {
     pub peer_id: String,
     pub mode: String,

@@ -1,0 +1,2 @@
+{"running":true,"pid":4242,"uptime_secs":90061,"cpu_percent":12.345,"memory_mb":512.4,"shard_running":true,"shard_pid":4343}
+{"running":false,"pid":null,"uptime_secs":null,"cpu_percent":null,"memory_mb":null,"shard_running":false,"shard_pid":null}

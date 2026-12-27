@@ -1,0 +1,18 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                       📊 KwaaiNet Node Status                       │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  🟢 Status:  Running
+  🔢 PID:     4242
+  ⏱️  Uptime:  unknown
+  💻 CPU:     n/a
+  🧠 Memory:  n/a
+
+  ⚫ Shard:   Not running
+  💡 Block-shard serving is opt-in — enable with: kwaainet start --daemon --shard
+  💡 Or persist it: kwaainet config set contribute.shards true
+
+  🔴 Storage: Not running
+  💡 Restart node: kwaainet stop && kwaainet start --daemon
+─────────────────────────────────────────────────────────────────────
