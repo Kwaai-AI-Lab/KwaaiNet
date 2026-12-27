@@ -78,3 +78,89 @@ fn silence_produces_no_events() {
     events.extend(s.finish().unwrap());
     assert!(events.is_empty(), "{events:?}");
 }
+
+/// About `secs` of unbroken speech: sentences back to back, no silence.
+fn speech(tts: &TtsEngine, secs: usize) -> Vec<i16> {
+    let mut out = Vec::new();
+    while out.len() < secs * STT_SAMPLE_RATE as usize {
+        let mut pcm24 = Vec::new();
+        tts.synthesize(
+            "The quick brown fox jumps over the lazy dog, and keeps on running",
+            &mut |c| pcm24.extend(c),
+        )
+        .unwrap();
+        out.extend(pcm::resample_linear(
+            &pcm24,
+            tts.sample_rate(),
+            STT_SAMPLE_RATE,
+        ));
+    }
+    out
+}
+
+fn stt_with(m: &ModelSet, adjust: impl FnOnce(&mut SttConfig)) -> SttEngine {
+    let mut c = SttConfig::new(m.whisper_path(DEFAULT_STT_MODEL).unwrap(), m.vad_path());
+    adjust(&mut c);
+    SttEngine::load(c).unwrap()
+}
+
+/// Speech that never pauses is cut into pieces at `max_utterance_ms`; the
+/// audio before the current piece must be dropped, not kept for the session.
+#[test]
+#[ignore = "needs model files"]
+fn continuous_speech_keeps_a_bounded_buffer() {
+    let m = models();
+    let tts = TtsEngine::load(TtsConfig::new(m.kokoro_dir(), DEFAULT_TTS_VOICE)).unwrap();
+    let audio = speech(&tts, 40);
+    let stt = stt_with(&m, |c| {
+        c.max_utterance_ms = 4_000;
+        c.partial_interval_ms = 0;
+        // Sentence gaps must not end the utterance: this is about one that never ends.
+        c.vad.hang_ms = 5_000;
+    });
+    let mut session = stt.session().unwrap();
+    let (mut most, mut finals) = (0, 0);
+    for chunk in audio.chunks(1600) {
+        let events = session.push(chunk).unwrap();
+        finals += events
+            .iter()
+            .filter(|e| matches!(e, SttEvent::Final { .. }))
+            .count();
+        most = most.max(session.buffered_samples());
+    }
+    assert!(finals >= 5, "speech was cut into pieces: {finals} finals");
+    let bound = STT_SAMPLE_RATE as usize * 6; // the 4 s piece, plus the VAD's tail
+    assert!(
+        most < bound,
+        "buffer reached {most} samples (~{} s) over {} s of speech",
+        most / STT_SAMPLE_RATE as usize,
+        audio.len() / STT_SAMPLE_RATE as usize
+    );
+}
+
+/// A push holding a backlog catches up with one partial, not one per interval.
+#[test]
+#[ignore = "needs model files"]
+fn a_backlog_push_runs_one_partial() {
+    let m = models();
+    let tts = TtsEngine::load(TtsConfig::new(m.kokoro_dir(), DEFAULT_TTS_VOICE)).unwrap();
+    let mut audio = silence(500);
+    audio.extend(speech(&tts, 8));
+    let stt = stt_with(&m, |c| c.vad.hang_ms = 5_000);
+    let mut session = stt.session().unwrap();
+    let events = session.push(&audio).unwrap();
+    let partials = events
+        .iter()
+        .filter(|e| matches!(e, SttEvent::Partial { .. }))
+        .count();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SttEvent::SpeechStart { .. })),
+        "{events:?}"
+    );
+    assert!(
+        partials <= 1,
+        "{partials} partials from one push: {events:?}"
+    );
+}

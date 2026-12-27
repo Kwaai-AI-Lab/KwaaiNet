@@ -94,6 +94,9 @@ impl SttEngine {
     pub fn session_with(&self, adjust: impl FnOnce(&mut SttConfig)) -> Result<SttSession> {
         let mut cfg = self.cfg.clone();
         adjust(&mut cfg);
+        if let Some(lang) = cfg.language.as_deref() {
+            check_language(lang)?;
+        }
         let state = self
             .ctx
             .create_state()
@@ -140,12 +143,19 @@ impl SttSession {
         let mut out = Vec::new();
         while self.buf.len() - self.processed >= HOP {
             self.processed += HOP;
-            self.step(self.processed, &mut out)?;
+            // A push holding a backlog runs one partial, at its end, not one
+            // per interval inside it: catching up must cost less than real time.
+            let last = self.buf.len() - self.processed < HOP;
+            self.step(self.processed, last, &mut out)?;
         }
-        if self.utt_start.is_none() {
-            self.trim();
-        }
+        self.trim();
         Ok(out)
+    }
+
+    /// Samples held for the VAD and the utterance in progress.
+    #[doc(hidden)]
+    pub fn buffered_samples(&self) -> usize {
+        self.buf.len()
     }
 
     /// Ends the stream: an utterance still in progress is finalised.
@@ -159,7 +169,7 @@ impl SttSession {
         Ok(out)
     }
 
-    fn step(&mut self, end: usize, out: &mut Vec<SttEvent>) -> Result<()> {
+    fn step(&mut self, end: usize, partial_ok: bool, out: &mut Vec<SttEvent>) -> Result<()> {
         let tail_end = end - end % VAD_WIN;
         let tail = &self.buf[tail_end.saturating_sub(VAD_TAIL)..tail_end];
         if tail.is_empty() {
@@ -187,12 +197,18 @@ impl SttSession {
                 out.push(SttEvent::SpeechEnd { t_ms: now });
                 self.finalise(end, out)?;
             }
-            None => self.while_speaking(end, now, out)?,
+            None => self.while_speaking(end, now, partial_ok, out)?,
         }
         Ok(())
     }
 
-    fn while_speaking(&mut self, end: usize, now: u64, out: &mut Vec<SttEvent>) -> Result<()> {
+    fn while_speaking(
+        &mut self,
+        end: usize,
+        now: u64,
+        partial_ok: bool,
+        out: &mut Vec<SttEvent>,
+    ) -> Result<()> {
         let Some(start) = self.utt_start else {
             return Ok(());
         };
@@ -202,7 +218,7 @@ impl SttSession {
             return Ok(());
         }
         let every = self.cfg.partial_interval_ms;
-        if every > 0 && now - self.last_partial_ms >= every {
+        if partial_ok && every > 0 && now - self.last_partial_ms >= every {
             self.last_partial_ms = now;
             let text = self.transcribe(start, end)?;
             if !text.is_empty() && text != self.last_partial {
@@ -250,19 +266,42 @@ impl SttSession {
         Ok(strip_annotations(&raw))
     }
 
-    /// Drops audio no future utterance can reach back to.
+    /// Drops audio neither the VAD nor the utterance in progress can reach
+    /// back to. During continuous speech that is everything before the
+    /// current piece, which `max_utterance_ms` keeps bounded.
     fn trim(&mut self) {
-        let keep_from = self.processed.saturating_sub(VAD_TAIL.max(PREROLL + HOP));
+        let keep_from = trim_point(self.processed, self.utt_start);
         if keep_from > 0 {
             self.buf.drain(..keep_from);
             self.base += keep_from;
             self.processed -= keep_from;
+            if let Some(start) = &mut self.utt_start {
+                *start -= keep_from;
+            }
         }
     }
 
     fn ms(&self, idx: usize) -> u64 {
         ((self.base + idx) * 1000 / SR) as u64
     }
+}
+
+/// How much of the buffer's front [`SttSession::trim`] may drop.
+fn trim_point(processed: usize, utt_start: Option<usize>) -> usize {
+    let vad_floor = processed.saturating_sub(VAD_TAIL.max(PREROLL + HOP));
+    utt_start.map_or(vad_floor, |start| vad_floor.min(start))
+}
+
+/// A language whisper knows, or empty / "auto" to detect it. Checked here
+/// because whisper-rs panics on a NUL in it rather than returning an error.
+fn check_language(lang: &str) -> Result<()> {
+    if lang.is_empty() || lang == "auto" {
+        return Ok(());
+    }
+    if lang.contains('\0') || whisper_rs::get_lang_id(lang).is_none() {
+        return Err(MediaError::Input(format!("unknown language {lang:?}")));
+    }
+    Ok(())
 }
 
 /// Removes whisper's non-speech tags such as `[BLANK_AUDIO]` and `(music)`.
@@ -289,6 +328,32 @@ fn path_str(p: &std::path::Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trimming_keeps_the_utterance_and_the_vad_tail() {
+        let tail = VAD_TAIL.max(PREROLL + HOP);
+        assert_eq!(trim_point(tail / 2, None), 0);
+        assert_eq!(trim_point(10 * SR, None), 10 * SR - tail);
+        // Speech in progress: nothing of the utterance goes...
+        assert_eq!(trim_point(10 * SR, Some(2 * SR)), 2 * SR);
+        // ...but everything before it does, which is what bounds the buffer
+        // when `max_utterance_ms` moves the start along during long speech.
+        assert_eq!(trim_point(40 * SR, Some(28 * SR)), 28 * SR);
+        assert_eq!(trim_point(40 * SR, Some(40 * SR - 10)), 40 * SR - tail);
+    }
+
+    #[test]
+    fn languages_are_checked_not_panicked_on() {
+        for ok in ["", "auto", "en", "de", "japanese"] {
+            assert!(check_language(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["e\0n", "klingon", "\0"] {
+            assert!(
+                matches!(check_language(bad), Err(MediaError::Input(_))),
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn annotations_stripped() {
