@@ -1,0 +1,10 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                         RAG Init (chartest)                         │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  💡 Probing Ollama (nomic-embed-text)…
+  ✅ Embedding model OK (8 dimensions)
+  💡 Knowledge base 'chartest':  <HOME>/rag/chartest
+  ✅ Already initialised (tenant <TENANT>) — embedding model updated.
+  Next:  kwaainet rag ingest <file> --kb chartest

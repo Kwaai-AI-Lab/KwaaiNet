@@ -59,9 +59,12 @@ use kwaai_rpc::v1::{
 };
 #[cfg(feature = "rag")]
 use kwaai_rpc::v1::{
-    rag_progress::RagPhase, RagChunk, RagDeleteReply, RagDeleteRequest, RagDoc, RagIngestReply,
-    RagIngestRequest, RagInitReply, RagInitRequest, RagKb, RagProgress, RagQueryReply,
-    RagQueryRequest, RagStatusUpdate,
+    rag_note::Level as NoteLevel, rag_progress::RagPhase,
+    rag_reembed_request::Target as ReembedTarget, rag_sync_reply, RagChunk, RagDeleteReply,
+    RagDeleteRequest, RagDestroyReply, RagDestroyRequest, RagDoc, RagIngestOptions, RagIngestReply,
+    RagIngestRequest, RagInitReply, RagInitRequest, RagKb, RagNote, RagProgress, RagQueryReply,
+    RagQueryRequest, RagReembedReply, RagReembedRequest, RagStatusRequest, RagStatusUpdate,
+    RagSyncReply, RagSyncRequest,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,20 +157,34 @@ struct RagShared {
     /// HNSW graph — O(corpus) work that would otherwise run on every
     /// RAG op. The daemon is long-lived, so open once and reuse, exactly
     /// as `rag serve` does. All users hold `lock`, so the map itself
-    /// sees no contention. Inherited trade-off from `rag serve`: vectors
-    /// written by another process (e.g. a CLI ingest) aren't visible
-    /// until the daemon restarts.
+    /// sees no contention. Vectors written by another process would not
+    /// be visible until the daemon restarts, which is why the daemon is
+    /// the only writer while it runs: `kwaainet rag` sends its writes
+    /// here (init, ingest, delete-doc, destroy, sync, reembed-vectors,
+    /// graph chunk-tag). `rag_destroy` evicts a KB's entry before it
+    /// removes the files.
     stores: RagStores,
     /// Caps uploads in flight across all sessions; each spools to disk.
     upload_slots: Arc<tokio::sync::Semaphore>,
+    /// The writes in flight per KB, and the KBs being destroyed. See
+    /// [`KbWriters`].
+    writers: Arc<std::sync::Mutex<HashMap<String, KbWriters>>>,
+    /// The node's swarm, for writes into a KB outsourced to an Eve over P2P.
+    /// The same late-bound slot as [`KwaaiNetService::net`].
+    net: Arc<RwLock<Option<NetworkHandle>>>,
+    /// What destroy did to the store cache and the disk, in order, so a test
+    /// can check that the cached store is gone before any file is.
+    #[cfg(test)]
+    events: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl KwaaiNetService {
     pub fn new(config: KwaaiNetConfig) -> Self {
+        let net: Arc<RwLock<Option<NetworkHandle>>> = Arc::new(RwLock::new(None));
         Self {
             config: Arc::new(config),
             inference: Arc::new(Mutex::new(None)),
-            net: Arc::new(RwLock::new(None)),
+            net: net.clone(),
             dht: Arc::new(RwLock::new(None)),
             started_at: Instant::now(),
             conversations: Arc::default(),
@@ -177,6 +194,10 @@ impl KwaaiNetService {
                 config_lock: Arc::new(Mutex::new(())),
                 stores: Arc::new(Mutex::new(HashMap::new())),
                 upload_slots: Arc::new(tokio::sync::Semaphore::new(RAG_MAX_UPLOADS)),
+                writers: Arc::default(),
+                net,
+                #[cfg(test)]
+                events: Arc::default(),
             },
         }
     }
@@ -275,6 +296,11 @@ impl KwaaiNet for KwaaiNetService {
         let rag = self.rag.clone();
         #[cfg(feature = "rag")]
         let rag_uploads: RagUploads = Arc::new(Mutex::new(HashMap::new()));
+        // This session's RAG writes (ingests, reembeds) still running, so a
+        // session that closes cancels them: nobody is left to read the
+        // outcome, and a half-finished write must not be committed.
+        #[cfg(feature = "rag")]
+        let rag_writes: RagSessionWrites = Arc::default();
 
         tokio::spawn(async move {
             loop {
@@ -494,8 +520,8 @@ impl KwaaiNet for KwaaiNetService {
                     // stall the dispatch loop, and takes its locks inside
                     // that task (see `RagShared`). Upload pieces never wait.
                     #[cfg(feature = "rag")]
-                    client_frame::Body::RagStatus(_) => {
-                        spawn_session_rag_status(id, out_tx.clone(), rag.config_lock.clone());
+                    client_frame::Body::RagStatus(req) => {
+                        spawn_session_rag_status(id, req, out_tx.clone(), rag.config_lock.clone());
                     }
 
                     #[cfg(feature = "rag")]
@@ -512,6 +538,7 @@ impl KwaaiNet for KwaaiNetService {
                             cancels.clone(),
                             rag.clone(),
                             rag_uploads.clone(),
+                            rag_writes.clone(),
                         )
                         .await;
                     }
@@ -531,6 +558,29 @@ impl KwaaiNet for KwaaiNetService {
                         spawn_session_rag_delete(id, req, out_tx.clone(), rag.clone());
                     }
 
+                    #[cfg(feature = "rag")]
+                    client_frame::Body::RagDestroy(req) => {
+                        spawn_session_rag_destroy(id, req, out_tx.clone(), rag.clone());
+                    }
+
+                    #[cfg(feature = "rag")]
+                    client_frame::Body::RagSync(req) => {
+                        spawn_session_rag_sync(id, req, out_tx.clone(), rag.clone());
+                    }
+
+                    #[cfg(feature = "rag")]
+                    client_frame::Body::RagReembed(req) => {
+                        spawn_session_rag_reembed(
+                            id,
+                            req,
+                            out_tx.clone(),
+                            cancels.clone(),
+                            rag.clone(),
+                            rag_writes.clone(),
+                        )
+                        .await;
+                    }
+
                     // Built without the `rag` feature: the frames still
                     // decode (the proto is one wire format for every
                     // build), so answer UNIMPLEMENTED rather than
@@ -540,7 +590,10 @@ impl KwaaiNet for KwaaiNetService {
                     | client_frame::Body::RagInit(_)
                     | client_frame::Body::RagIngest(_)
                     | client_frame::Body::RagQuery(_)
-                    | client_frame::Body::RagDelete(_) => {
+                    | client_frame::Body::RagDelete(_)
+                    | client_frame::Body::RagDestroy(_)
+                    | client_frame::Body::RagSync(_)
+                    | client_frame::Body::RagReembed(_) => {
                         let _ = out_tx
                             .send(Ok(error_frame(
                                 id,
@@ -556,9 +609,11 @@ impl KwaaiNet for KwaaiNetService {
                 }
             }
 
-            // Uploads still waiting on pieces can never get them now.
+            // The client sends no more: an ingest still waiting for pieces
+            // ends now, and the rest end as soon as nobody reads their
+            // outcome (a client gone, not one that only half-closed).
             #[cfg(feature = "rag")]
-            end_session_uploads(&rag_uploads, &cancels).await;
+            end_session_rag_writes(&rag_writes, &rag_uploads, &cancels, out_tx.clone()).await;
         });
 
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
@@ -861,6 +916,10 @@ struct RagUpload {
     tx: mpsc::Sender<Vec<u8>>,
     /// Set when a piece found the buffer full. Also identifies the upload.
     overrun: Arc<std::sync::atomic::AtomicBool>,
+    /// Bytes routed so far, against the declared size: an upload with all
+    /// its bytes routed needs nothing more from the client.
+    routed: u64,
+    size: u64,
 }
 
 /// In-flight uploads by ingest op id; `rag_ingest_data` frames are routed here.
@@ -922,6 +981,287 @@ async fn cached_local_vs(
     Ok(vs)
 }
 
+/// `RagStatusUpdate.rag_api_version` this daemon serves: 1 is "the daemon
+/// is the KB writer" (rag_destroy, rag_sync, rag_reembed, rag_note, and the
+/// writer fields on init and ingest). `kwaainet rag` refuses to write
+/// through a daemon reporting less.
+#[cfg(feature = "rag")]
+const RAG_API_VERSION: u32 = 1;
+
+/// Prefix of an ingest's text-extraction failure, so a client can tell "this
+/// file does not parse" (which `rag sync` skips) from a failed write.
+#[cfg(feature = "rag")]
+pub(crate) const RAG_EXTRACT_FAILED: &str = "cannot extract text: ";
+
+/// A session's RAG writes still running, by op id.
+#[cfg(feature = "rag")]
+type RagSessionWrites = Arc<Mutex<std::collections::HashSet<u64>>>;
+
+/// The writes in flight into one KB, and whether it is being destroyed.
+///
+/// Destroy refuses rather than waits while `active` is above 0: an ingest
+/// can sit in its upload or embedding for minutes, and a destroy that queued
+/// behind it would look hung. While `destroying`, a new write is refused the
+/// same way. Every write registers before it reads its first byte or opens
+/// a store, so the two can never interleave.
+#[cfg(feature = "rag")]
+#[derive(Default)]
+struct KbWriters {
+    active: usize,
+    destroying: bool,
+}
+
+/// One write's registration in [`RagShared::writers`]; dropping it ends it.
+#[cfg(feature = "rag")]
+struct WriteGuard {
+    writers: Arc<std::sync::Mutex<HashMap<String, KbWriters>>>,
+    kb: String,
+}
+
+#[cfg(feature = "rag")]
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        let mut map = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = map.get_mut(&self.kb) {
+            w.active = w.active.saturating_sub(1);
+            if w.active == 0 && !w.destroying {
+                map.remove(&self.kb);
+            }
+        }
+    }
+}
+
+/// A destroy's claim on its KB; dropping it lets writes in again.
+#[cfg(feature = "rag")]
+struct DestroyGuard {
+    writers: Arc<std::sync::Mutex<HashMap<String, KbWriters>>>,
+    kb: String,
+}
+
+#[cfg(feature = "rag")]
+impl Drop for DestroyGuard {
+    fn drop(&mut self) {
+        let mut map = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = map.get_mut(&self.kb) {
+            w.destroying = false;
+            if w.active == 0 {
+                map.remove(&self.kb);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "rag")]
+impl RagShared {
+    /// Register a write into `kb`, unless it is being destroyed.
+    fn begin_write(&self, kb: &str) -> Result<WriteGuard> {
+        let mut map = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        let w = map.entry(kb.to_string()).or_default();
+        if w.destroying {
+            anyhow::bail!("KB '{kb}' is being destroyed; retry once the destroy has finished");
+        }
+        w.active += 1;
+        Ok(WriteGuard {
+            writers: self.writers.clone(),
+            kb: kb.to_string(),
+        })
+    }
+
+    /// Claim `kb` for a destroy, unless a write into it is in flight.
+    fn begin_destroy(&self, kb: &str) -> Result<DestroyGuard> {
+        let mut map = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        let w = map.entry(kb.to_string()).or_default();
+        if w.destroying {
+            anyhow::bail!("KB '{kb}' is being destroyed; retry once the destroy has finished");
+        }
+        if w.active > 0 {
+            let n = w.active;
+            anyhow::bail!(
+                "KB '{kb}' has {n} write(s) in flight (an ingest, sync or reembed); destroy \
+                 does not wait for them. Let them finish or cancel them, then retry"
+            );
+        }
+        w.destroying = true;
+        Ok(DestroyGuard {
+            writers: self.writers.clone(),
+            kb: kb.to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    fn record(&self, event: String) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event);
+    }
+
+    #[cfg(not(test))]
+    fn record(&self, _event: String) {}
+}
+
+/// Sends an op's `RagNote` frames, when its request asked for them.
+#[cfg(feature = "rag")]
+struct NoteTx {
+    id: u64,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+    enabled: bool,
+}
+
+#[cfg(feature = "rag")]
+impl NoteTx {
+    fn new(id: u64, out_tx: &mpsc::Sender<Result<ServerFrame, Status>>, enabled: bool) -> Self {
+        Self {
+            id,
+            out_tx: out_tx.clone(),
+            enabled,
+        }
+    }
+
+    async fn send(&self, level: NoteLevel, text: impl Into<String>) {
+        if !self.enabled {
+            return;
+        }
+        let _ = self
+            .out_tx
+            .send(Ok(ServerFrame {
+                id: self.id,
+                body: Some(server_frame::Body::RagNote(note(level, text))),
+            }))
+            .await;
+    }
+}
+
+#[cfg(feature = "rag")]
+fn note(level: NoteLevel, text: impl Into<String>) -> RagNote {
+    RagNote {
+        text: text.into(),
+        level: level as i32,
+    }
+}
+
+/// Where a KB's vectors live, for a write: the daemon's cached local store,
+/// an Eve over HTTP, or an Eve reached from this node's own swarm.
+#[cfg(feature = "rag")]
+#[derive(Clone)]
+enum VectorTarget {
+    Local(Arc<kwaai_storage::VectorStore>),
+    Http {
+        client: reqwest::Client,
+        url: String,
+    },
+    P2p {
+        net: NetworkHandle,
+        eve: libp2p::PeerId,
+    },
+}
+
+/// The [`VectorTarget`] for a KB. Callers hold the RAG lock (see
+/// [`cached_local_vs`]).
+#[cfg(feature = "rag")]
+async fn vector_target(
+    rag: &RagShared,
+    rag_cfg: &crate::config::RagConfig,
+    data_dir: &std::path::Path,
+) -> Result<VectorTarget> {
+    match rag_cfg.storage_url.as_deref() {
+        Some("local") => Ok(VectorTarget::Local(
+            cached_local_vs(&rag.stores, data_dir).await?,
+        )),
+        Some(url) => Ok(VectorTarget::Http {
+            client: reqwest::Client::new(),
+            url: url.to_string(),
+        }),
+        None => {
+            let eve = crate::rag_cmd::eve_peer_id(rag_cfg)?;
+            let net = rag.net.read().await.clone().context(
+                "this node's p2p stack is not up yet, so the KB's Eve cannot be reached; retry shortly",
+            )?;
+            Ok(VectorTarget::P2p { net, eve })
+        }
+    }
+}
+
+#[cfg(feature = "rag")]
+impl VectorTarget {
+    async fn upload(&self, tenant_id: uuid::Uuid, vectors: Vec<(i64, Vec<f32>)>) -> Result<usize> {
+        match self {
+            VectorTarget::Local(vs) => {
+                let vs = vs.clone();
+                tokio::task::spawn_blocking(move || {
+                    futures::executor::block_on(vs.upload(tenant_id, &vectors))
+                })
+                .await
+                .context("vector upload task panicked")?
+            }
+            VectorTarget::Http { client, url } => {
+                crate::storage_rpc::http_upload_vectors(client, url, tenant_id, vectors).await
+            }
+            VectorTarget::P2p { net, eve } => {
+                crate::storage_rpc::rpc_upload_vectors(net, eve, tenant_id, vectors).await
+            }
+        }
+    }
+
+    async fn delete(&self, tenant_id: uuid::Uuid, ids: Vec<i64>) -> Result<usize> {
+        match self {
+            // `VectorStore::delete` is `async` in name only: its body is a
+            // SQLite transaction and a std Mutex over the in-memory index.
+            // Awaiting it on the reactor blocks a thread for one statement
+            // per chunk while the RAG lock is held, so it goes to the
+            // blocking pool like the other sync work on this path.
+            VectorTarget::Local(vs) => {
+                let vs = vs.clone();
+                tokio::task::spawn_blocking(move || {
+                    futures::executor::block_on(vs.delete(tenant_id, &ids))
+                })
+                .await
+                .context("vector delete task panicked")?
+            }
+            VectorTarget::Http { client, url } => {
+                crate::storage_rpc::http_delete_vectors(client, url, tenant_id, ids).await
+            }
+            VectorTarget::P2p { net, eve } => {
+                crate::storage_rpc::rpc_delete_vectors(net, eve, tenant_id, ids).await
+            }
+        }
+    }
+}
+
+/// Remove `doc` from the metadata store, the keyword index and the vectors,
+/// as `rag sync` did before re-ingesting or after its file went away. The
+/// metadata delete is the commit point; a vector delete that fails only
+/// leaves vectors nothing points at, so it is logged rather than fatal.
+/// Returns the chunks removed (0 when the KB did not hold the document).
+#[cfg(feature = "rag")]
+async fn remove_doc_everywhere(
+    meta: &Arc<kwaai_rag::meta_store::MetaStore>,
+    bm25: Option<&kwaai_rag::bm25::BM25Index>,
+    target: &VectorTarget,
+    tenant_id: uuid::Uuid,
+    doc: &str,
+) -> Result<usize> {
+    let m = meta.clone();
+    let d = doc.to_string();
+    let ids = tokio::task::spawn_blocking(move || m.delete_doc(&d))
+        .await
+        .context("metadata delete task panicked")??;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    if let Some(idx) = bm25 {
+        let _ = idx.delete_doc(doc);
+    }
+    let n = ids.len();
+    if let Err(e) = target.delete(tenant_id, ids).await {
+        warn!(
+            error = format!("{e:#}"),
+            doc, "vectors of a removed document were not deleted"
+        );
+    }
+    Ok(n)
+}
+
 /// Map an anyhow error off the RAG path onto a wire [`ErrorCode`].
 ///
 /// The RAG layer signals failure classes through message text (the CLI
@@ -939,15 +1279,26 @@ fn classify_rag_error(msg: &str) -> ErrorCode {
     if msg.contains("not initialised") || msg.contains("is not in KB") {
         return ErrorCode::NotFound;
     }
+    // A write that would interleave with a destroy of the same KB: retry.
+    if msg.contains("write(s) in flight") || msg.contains("is being destroyed") {
+        return ErrorCode::Unavailable;
+    }
     // Caller-supplied arguments we rejected before touching any store,
     // including an upload that broke its own declared size or stalled.
     if msg.contains("rag_ingest upload")
         || msg.contains("invalid KB name")
         || msg.contains("rag_init cannot switch")
+        || msg.contains("rag_init cannot move")
+        || msg.contains("unknown reembed target")
+        || msg.starts_with(RAG_EXTRACT_FAILED)
         || msg.contains("requires non-empty query text")
         || msg.contains("requires a document name")
     {
         return ErrorCode::InvalidArgument;
+    }
+    // A destroy that would remove other KBs' files with its own.
+    if msg.contains("cannot be destroyed: its directory") {
+        return ErrorCode::FailedPrecondition;
     }
     // Phase-1 transport limit — the KB exists but we can't serve it here.
     if msg.contains("not yet supported over gRPC") {
@@ -956,6 +1307,7 @@ fn classify_rag_error(msg: &str) -> ErrorCode {
     // Both branches of init_kb's probe_dim remap, plus the generic
     // reqwest connect failure if it ever escapes unmapped.
     if msg.contains("Cannot reach Ollama")
+        || msg.contains("p2p stack is not up yet")
         || msg.contains("is not available in Ollama")
         || msg.contains("Connection refused")
         || msg.contains("error sending request")
@@ -1053,10 +1405,25 @@ fn sweep_stale_spools(dir: &std::path::Path, older_than: std::time::Duration) ->
 #[cfg(feature = "rag")]
 fn spawn_session_rag_status(
     id: u64,
+    req: RagStatusRequest,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     config_lock: Arc<Mutex<()>>,
 ) {
     tokio::spawn(async move {
+        if req.capabilities_only {
+            let _ = out_tx
+                .send(Ok(ServerFrame {
+                    id,
+                    body: Some(server_frame::Body::RagStatus(RagStatusUpdate {
+                        kbs: Vec::new(),
+                        rag_api_version: RAG_API_VERSION,
+                    })),
+                }))
+                .await;
+            let _ = out_tx.send(Ok(done_frame(id))).await;
+            return;
+        }
+
         let _guard = config_lock.lock().await;
 
         let kbs = tokio::task::spawn_blocking(collect_rag_kbs).await;
@@ -1066,7 +1433,10 @@ fn spawn_session_rag_status(
                 let _ = out_tx
                     .send(Ok(ServerFrame {
                         id,
-                        body: Some(server_frame::Body::RagStatus(RagStatusUpdate { kbs })),
+                        body: Some(server_frame::Body::RagStatus(RagStatusUpdate {
+                            kbs,
+                            rag_api_version: RAG_API_VERSION,
+                        })),
                     }))
                     .await;
                 let _ = out_tx.send(Ok(done_frame(id))).await;
@@ -1138,12 +1508,21 @@ fn spawn_session_rag_init(
             Ok(kb) => kb,
             Err(e) => return send_rag_error(id, &e, &out_tx).await,
         };
+        // A destroy of this KB must not run halfway through its init.
+        let _write = match rag.begin_write(&kb) {
+            Ok(w) => w,
+            Err(e) => return send_rag_error(id, &e, &out_tx).await,
+        };
+        let notes = NoteTx::new(id, &out_tx, req.notes);
         let requested = req.embed_model.trim().to_string();
+        let requested_dir = req.rag_dir.trim().to_string();
         let kb_for_args = kb.clone();
-        let args = tokio::task::spawn_blocking(move || rag_init_args(&kb_for_args, &requested))
-            .await
-            .context("rag init task panicked")
-            .and_then(|r| r);
+        let args = tokio::task::spawn_blocking(move || {
+            rag_init_args(&kb_for_args, &requested, &requested_dir)
+        })
+        .await
+        .context("rag init task panicked")
+        .and_then(|r| r);
         let (embed_model, rag_dir) = match args {
             Ok(args) => args,
             Err(e) => return send_rag_error(id, &e, &out_tx).await,
@@ -1151,8 +1530,27 @@ fn spawn_session_rag_init(
 
         // init_kb is async (it awaits the Ollama probe and the tenant
         // create), so it is driven directly; its store opens, which replay
-        // the corpus, run on the blocking pool inside it.
-        match crate::rag_cmd::init_kb(&kb, embed_model, rag_dir, |_| {}).await {
+        // the corpus, run on the blocking pool inside it. Its status lines
+        // are the CLI's: "Probing…" is informational, anything else a
+        // warning. They are sent once it returns, before the outcome.
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let outcome = crate::rag_cmd::init_kb(&kb, embed_model, rag_dir, |line| {
+            info!(kb = %kb, "{line}");
+            lines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(line.to_string());
+        })
+        .await;
+        for line in lines.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            let level = if line.starts_with("Probing") {
+                NoteLevel::Info
+            } else {
+                NoteLevel::Warning
+            };
+            notes.send(level, line).await;
+        }
+        match outcome {
             Ok(outcome) => {
                 // A tenant init created is absent from a store cached before it.
                 rag.stores.lock().await.remove(&outcome.data_dir);
@@ -1169,6 +1567,10 @@ fn spawn_session_rag_init(
                                 id,
                                 body: Some(server_frame::Body::RagInit(RagInitReply {
                                     kb: Some(kb_msg),
+                                    embed_dim: outcome.embed_dim as u32,
+                                    data_dir: outcome.data_dir.to_string_lossy().into_owned(),
+                                    tenant_id: outcome.tenant_id.to_string(),
+                                    already_initialised: outcome.already_initialised,
                                 })),
                             }))
                             .await;
@@ -1194,10 +1596,27 @@ fn spawn_session_rag_init(
 /// `init_kb`'s model and data dir for `kb`. An existing KB keeps its data
 /// dir, and its model unless the request names another and it holds no
 /// documents, whose vectors the new model could not be compared against.
+/// `requested_dir` places a new KB; for an existing one it may only name
+/// the directory the KB already has.
 #[cfg(feature = "rag")]
-fn rag_init_args(kb: &str, requested: &str) -> Result<(String, Option<PathBuf>)> {
+fn rag_init_args(
+    kb: &str,
+    requested: &str,
+    requested_dir: &str,
+) -> Result<(String, Option<PathBuf>)> {
     use kwaai_rag::meta_store::MetaStore;
 
+    let requested_dir = if requested_dir.is_empty() {
+        None
+    } else {
+        let dir = PathBuf::from(requested_dir);
+        if !dir.is_absolute() {
+            anyhow::bail!(
+                "rag_init cannot move KB '{kb}' to '{requested_dir}': the data directory must be an absolute path"
+            );
+        }
+        Some(dir)
+    };
     let cfg = KwaaiNetConfig::load_or_create()?;
     let Some(existing) = cfg.get_rag_kb(kb) else {
         let model = if requested.is_empty() {
@@ -1205,11 +1624,18 @@ fn rag_init_args(kb: &str, requested: &str) -> Result<(String, Option<PathBuf>)>
         } else {
             requested.to_string()
         };
-        return Ok((model, None));
+        return Ok((model, requested_dir));
     };
     // init_kb would replace a remote KB with a fresh local one.
     reject_if_remote(kb, existing)?;
     let data_dir = existing.data_dir();
+    if let Some(dir) = requested_dir.filter(|d| *d != data_dir) {
+        anyhow::bail!(
+            "rag_init cannot move KB '{kb}' from {} to {}: init never moves a KB. Destroy it first, or init a new KB there",
+            data_dir.display(),
+            dir.display()
+        );
+    }
     if requested.is_empty() || requested == existing.embed_model {
         return Ok((existing.embed_model.clone(), Some(data_dir)));
     }
@@ -1246,9 +1672,10 @@ fn single_rag_kb(kb: &str) -> Result<RagKb> {
 #[cfg(feature = "rag")]
 async fn route_rag_piece(uploads: &RagUploads, id: u64, data: Vec<u8>) {
     let mut uploads = uploads.lock().await;
-    let Some(up) = uploads.get(&id) else {
+    let Some(up) = uploads.get_mut(&id) else {
         return;
     };
+    up.routed = up.routed.saturating_add(data.len() as u64);
     if let Err(mpsc::error::TrySendError::Full(_)) = up.tx.try_send(data) {
         up.overrun.store(true, Ordering::SeqCst);
         // Closing the channel wakes an ingest waiting on a piece that was dropped.
@@ -1256,26 +1683,68 @@ async fn route_rag_piece(uploads: &RagUploads, id: u64, data: Vec<u8>) {
     }
 }
 
-/// Cancel a closed session's uploads that are still waiting on pieces.
-/// Ingests already past their upload run to completion.
+/// The session's request stream has ended. An ingest still waiting for
+/// pieces can never get them, so it is cancelled now. Every other RAG write
+/// the session runs — an ingest extracting or embedding, a reembed — goes on
+/// while the client still reads replies (a half-close, as base allowed),
+/// and is cancelled the moment it stops reading (the client went away).
+/// Each ends as a client cancel does: nothing it stored without committing
+/// is kept.
 #[cfg(feature = "rag")]
-async fn end_session_uploads(
+async fn end_session_rag_writes(
+    writes: &RagSessionWrites,
     uploads: &RagUploads,
     cancels: &Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
 ) {
-    let waiting: Vec<u64> = uploads
-        .lock()
-        .await
-        .iter()
-        .filter(|(_, up)| !up.tx.is_closed())
-        .map(|(id, _)| *id)
-        .collect();
-    let mut cancels = cancels.lock().await;
-    for id in waiting {
-        if let Some(tx) = cancels.remove(&id) {
-            let _ = tx.send(());
+    async fn cancel(
+        ids: impl IntoIterator<Item = u64>,
+        cancels: &Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    ) {
+        let mut cancels = cancels.lock().await;
+        for id in ids {
+            if let Some(tx) = cancels.remove(&id) {
+                let _ = tx.send(());
+            }
         }
     }
+
+    // No more pieces will come: an ingest still short of its declared size
+    // is cancelled now, as a session closing mid-upload always was.
+    let waiting: Vec<u64> = {
+        let uploads = uploads.lock().await;
+        let mut writes = writes.lock().await;
+        let ids: Vec<u64> = writes
+            .iter()
+            .copied()
+            .filter(|id| uploads.get(id).is_some_and(|up| up.routed < up.size))
+            .collect();
+        for id in &ids {
+            writes.remove(id);
+        }
+        ids
+    };
+    cancel(waiting, cancels).await;
+
+    let (writes, cancels) = (writes.clone(), cancels.clone());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = out_tx.closed() => {
+                    let running: Vec<u64> = writes.lock().await.drain().collect();
+                    cancel(running, &cancels).await;
+                    return;
+                }
+                // Holding a sender keeps the reply stream open: let go once
+                // the session's writes have all ended on their own.
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if writes.lock().await.is_empty() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// `rag_ingest` — receive one document over the session, then chunk, embed
@@ -1288,6 +1757,7 @@ async fn spawn_session_rag_ingest(
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     rag: RagShared,
     rag_uploads: RagUploads,
+    rag_writes: RagSessionWrites,
 ) {
     // A reused id would cross-wire this op's pieces and cancel with another's.
     let in_flight =
@@ -1299,6 +1769,16 @@ async fn spawn_session_rag_ingest(
             .await;
         return;
     }
+    // Counted from before the first piece is read, so a destroy of this KB
+    // refuses for as long as anything of the ingest is still to run. A bad
+    // name registers nothing; the ingest itself reports it.
+    let write = match rag_kb_or_default(&req.kb) {
+        Ok(kb) => match rag.begin_write(&kb) {
+            Ok(w) => Some(w),
+            Err(e) => return send_rag_error(id, &e, &out_tx).await,
+        },
+        Err(_) => None,
+    };
     let Ok(slot) = rag.upload_slots.clone().try_acquire_owned() else {
         let msg = format!("{RAG_MAX_UPLOADS} uploads already in flight; retry when one ends");
         let _ = out_tx
@@ -1312,6 +1792,7 @@ async fn spawn_session_rag_ingest(
     // inside the task would race the dispatch loop.
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
     cancels.lock().await.insert(id, cancel_tx);
+    rag_writes.lock().await.insert(id);
     // Likewise the upload, or the first data frame could arrive before it.
     let (data_tx, pieces) = mpsc::channel::<Vec<u8>>(RAG_UPLOAD_BUFFER);
     let overrun = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1320,6 +1801,8 @@ async fn spawn_session_rag_ingest(
         RagUpload {
             tx: data_tx,
             overrun: overrun.clone(),
+            routed: 0,
+            size: req.size,
         },
     );
 
@@ -1363,6 +1846,12 @@ async fn spawn_session_rag_ingest(
             }
         }
 
+        // Clean up and free the KB before the terminal frame: a client told
+        // the ingest is over may destroy the KB at once.
+        discard_unindexed_vectors(&residue, &rag.lock).await;
+        rag_writes.lock().await.remove(&id);
+        drop(write);
+
         match result {
             None => {
                 let _ = out_tx
@@ -1384,8 +1873,6 @@ async fn spawn_session_rag_ingest(
             }
             Some(Err(e)) => send_rag_error(id, &e, &out_tx).await,
         }
-
-        discard_unindexed_vectors(&residue, &rag.lock).await;
     });
 }
 
@@ -1427,6 +1914,10 @@ async fn discard_unindexed_vectors(residue: &Residue, lock: &Arc<Mutex<()>>) {
 
 /// The ingest pipeline proper. Emits progress frames as it goes and
 /// returns the terminal counts; the caller frames the outcome.
+///
+/// The steps, and what a client sees of them, are those `kwaainet rag
+/// ingest` took when it wrote the KB itself; with `notes` set, its status
+/// lines arrive as `RagNote` frames in the same order.
 #[cfg(feature = "rag")]
 async fn run_rag_ingest(
     id: u64,
@@ -1444,15 +1935,18 @@ async fn run_rag_ingest(
     };
     use std::pin::Pin;
 
+    let notes = NoteTx::new(id, &out_tx, req.notes);
     let kb = rag_kb_or_default(&req.kb)?;
     let (rag_cfg, tenant_id) = crate::rag_cmd::load_rag_config_for(&kb)?;
-    reject_if_remote(&kb, &rag_cfg)?;
+    let options = req.options.clone().unwrap_or_default();
+    let sync = options.sync.clone();
 
     let doc_name = req.doc_name.trim().to_string();
     if doc_name.is_empty() {
         anyhow::bail!("rag_ingest upload requires a document name: its extension picks the parser");
     }
-    if req.size == 0 {
+    // A synced file that became empty replaces its old copy with nothing.
+    if req.size == 0 && sync.is_none() {
         anyhow::bail!("rag_ingest upload is empty: size must be above 0");
     }
     if req.size > RAG_INGEST_MAX_BYTES {
@@ -1462,6 +1956,8 @@ async fn run_rag_ingest(
             RAG_INGEST_MAX_BYTES
         );
     }
+    // Parsed before the upload, so a bad option costs the client nothing.
+    let mut cfg_template = ingest_options(&options)?;
 
     // Received before taking the RAG lock, so another ingest's pipeline
     // cannot hold this upload's pieces up in the session loop.
@@ -1494,7 +1990,9 @@ async fn run_rag_ingest(
         document::extract_text(spool.path())
     });
     let text = match tokio::time::timeout(RAG_EXTRACT_TIMEOUT, extract).await {
-        Ok(joined) => joined.context("text extraction task panicked")??,
+        Ok(joined) => joined
+            .context("text extraction task panicked")?
+            .map_err(|e| anyhow::anyhow!("{RAG_EXTRACT_FAILED}{e:#}"))?,
         Err(_) => anyhow::bail!(
             "text extraction timed out after {}s — the file may be too large or too \
              complex for the parser (extraction continues in the background; restart \
@@ -1505,31 +2003,80 @@ async fn run_rag_ingest(
     // Shared rather than copied: a 256 MiB upload can extract to a lot of text.
     let text = Arc::new(text);
 
+    // A folder sync's file is ingested as `rag sync` always did: no
+    // per-document header line and no document preparation.
+    if sync.is_none() {
+        notes
+            .send(
+                NoteLevel::Info,
+                format!(
+                    "Ingesting '{}' ({} chars, {} byte file)",
+                    doc_name,
+                    text.chars().count(),
+                    text.len()
+                ),
+            )
+            .await;
+    }
+    if !cfg_template.doc_meta.is_empty() && sync.is_none() {
+        notes
+            .send(
+                NoteLevel::Info,
+                format!("Doc-meta loaded: {} entries", cfg_template.doc_meta.len()),
+            )
+            .await;
+    }
+
     // Shared with each vector upload, so one this op abandons on cancel
     // still lands under the lock.
     let guard = Arc::new(rag.lock.clone().lock_owned().await);
 
-    // The same per-document steps the CLI takes (title, doc schema, its
-    // metadata), so a file chunks the same way through either. The CLI's
-    // `--doc-schema` file and `--ontology-library` selection read paths on
-    // the daemon's disk, so a client cannot ask for them; without them the
-    // CLI auto-detects the schema and keeps the KB's ontology, as here.
-    let schema = {
+    // The same per-document steps the CLI took (title, doc schema, its
+    // metadata), so a file chunks the same way through either. A doc
+    // schema arrives as YAML and is handed to the loader as a file, which
+    // is what it reads. The CLI's `--ontology-library` selection reads a
+    // directory on the client's disk, so the client makes it before the
+    // upload.
+    let schema = if sync.is_some() {
+        None
+    } else {
         let rag_cfg = rag_cfg.clone();
         let doc_name = doc_name.clone();
         let text = text.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::rag_cmd::prepare_document(
+        let schema_yaml = options.doc_schema_yaml.clone();
+        let (schema, lines) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let schema_file = if schema_yaml.trim().is_empty() {
+                None
+            } else {
+                let mut f = tempfile::Builder::new()
+                    .prefix("kwaai-rag-schema-")
+                    .suffix(".yaml")
+                    .tempfile()
+                    .context("creating the doc schema file")?;
+                std::io::Write::write_all(&mut f, schema_yaml.as_bytes())
+                    .context("writing the doc schema file")?;
+                Some(f)
+            };
+            let mut lines = Vec::new();
+            let schema = crate::rag_cmd::prepare_document(
                 &rag_cfg,
                 tenant_id,
                 &doc_name,
                 &text,
-                None,
-                &mut |line| info!(doc = %doc_name, "{line}"),
-            )
+                schema_file.as_ref().map(|f| f.path()),
+                &mut |line| {
+                    info!(doc = %doc_name, "{line}");
+                    lines.push(line.to_string());
+                },
+            )?;
+            Ok((schema, lines))
         })
         .await
-        .context("document preparation task panicked")??
+        .context("document preparation task panicked")??;
+        for line in lines {
+            notes.send(NoteLevel::Info, line).await;
+        }
+        schema
     };
 
     let data_dir = rag_cfg.data_dir();
@@ -1538,8 +2085,10 @@ async fn run_rag_ingest(
         .await
         .context("metadata store task panicked")??;
 
-    let vs = cached_local_vs(&rag.stores, &data_dir).await?;
-    residue_lock(&residue).store = Some((vs.clone(), tenant_id, data_dir.clone()));
+    let target = vector_target(&rag, &rag_cfg, &data_dir).await?;
+    if let VectorTarget::Local(vs) = &target {
+        residue_lock(&residue).store = Some((vs.clone(), tenant_id, data_dir.clone()));
+    }
 
     // Persistent keyword index, kept in step with this ingest so queries
     // never rebuild it from the full corpus. Opening may backfill a
@@ -1565,10 +2114,72 @@ async fn run_rag_ingest(
         .map(Arc::new)
     };
 
+    // A synced file replaces the copy an earlier sync ingested, now that
+    // the new one has extracted: a file that no longer parses keeps its
+    // old copy. Deleting first means the new chunks never sit beside it.
+    if sync.is_some() {
+        remove_doc_everywhere(&meta, bm25.as_deref(), &target, tenant_id, &doc_name).await?;
+        let m = meta.clone();
+        let d = doc_name.clone();
+        tokio::task::spawn_blocking(move || m.delete_sync_meta(&d))
+            .await
+            .context("sync record task panicked")??;
+    }
+
     let embed = EmbedClient::new(rag_cfg.embed_url.clone(), Some(rag_cfg.embed_model.clone()));
     let mut cfg = IngestConfig::new(embed);
+    cfg.chunk_cfg = std::mem::take(&mut cfg_template.chunk_cfg);
+    cfg.doc_meta = std::mem::take(&mut cfg_template.doc_meta);
     cfg.bm25 = bm25;
-    cfg.doc_schema = schema;
+    cfg.doc_schema = schema.clone();
+    if options.extract_entities {
+        let infer_url = if options.inference_url.trim().is_empty() {
+            rag_cfg.inference_url.clone()
+        } else {
+            options.inference_url.trim().to_string()
+        };
+        let model = if options.extraction_model.trim().is_empty() {
+            "default".to_string()
+        } else {
+            options.extraction_model.trim().to_string()
+        };
+        let dir = data_dir.clone();
+        let store = tokio::task::spawn_blocking(move || {
+            kwaai_rag::graph::GraphStore::open(&dir, tenant_id)
+        })
+        .await
+        .context("graph store task panicked")?;
+        match store {
+            Ok(store) => {
+                cfg.graph = Some(crate::rag_cmd::entity_graph_config(store, infer_url, model));
+                if sync.is_none() {
+                    notes
+                        .send(
+                            NoteLevel::Info,
+                            "Entity extraction enabled — knowledge graph will be updated",
+                        )
+                        .await;
+                }
+            }
+            // `rag sync` went on without the graph; `rag ingest` stopped.
+            Err(e) if sync.is_none() => return Err(e.context("opening graph store")),
+            Err(_) => {}
+        }
+    }
+
+    // Embedding starts: a client that asked for notes learns of it before
+    // the first chunk is done, which can be a long wait.
+    if notes.enabled {
+        let _ = out_tx
+            .send(Ok(rag_progress_frame(
+                id,
+                RagPhase::Embedding,
+                0,
+                0,
+                &doc_name,
+            )))
+            .await;
+    }
 
     // `ingest_text`'s progress callback is sync and called from inside the
     // ingest future, so it can't await. Hand counts to a forwarder over an
@@ -1612,7 +2223,7 @@ async fn run_rag_ingest(
         }
     };
 
-    let upload_vs = vs.clone();
+    let upload_target = target.clone();
     let upload_residue = residue.clone();
     let ingest = ingest_text(
         &cfg,
@@ -1620,20 +2231,26 @@ async fn run_rag_ingest(
         &doc_name,
         &text,
         move |vectors| {
-            let vs = upload_vs.clone();
+            let target = upload_target.clone();
             let residue = upload_residue.clone();
             let held = guard.clone();
             Box::pin(async move {
-                tokio::task::spawn_blocking(move || {
-                    let _held = held;
-                    let n = futures::executor::block_on(vs.upload(tenant_id, &vectors))?;
-                    residue_lock(&residue)
-                        .ids
-                        .extend(vectors.iter().map(|(id, _)| *id));
-                    Ok(n)
-                })
-                .await
-                .context("vector upload task panicked")?
+                match target {
+                    VectorTarget::Local(vs) => tokio::task::spawn_blocking(move || {
+                        let _held = held;
+                        let n = futures::executor::block_on(vs.upload(tenant_id, &vectors))?;
+                        residue_lock(&residue)
+                            .ids
+                            .extend(vectors.iter().map(|(id, _)| *id));
+                        Ok(n)
+                    })
+                    .await
+                    .context("vector upload task panicked")?,
+                    remote => {
+                        let _held = held;
+                        remote.upload(tenant_id, vectors).await
+                    }
+                }
             }) as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>
         },
         // Dropped when the ingest future completes, which ends the forwarder.
@@ -1646,9 +2263,82 @@ async fn run_rag_ingest(
     // Metadata committed: the vectors are no longer residue.
     residue_lock(&residue).store = None;
 
+    if let Some(file) = &sync {
+        let record = kwaai_rag::meta_store::SyncMeta {
+            file_path: file.file_path.clone(),
+            mtime_secs: file.mtime_secs,
+            file_size: file.file_size,
+        };
+        let m = meta.clone();
+        let d = doc_name.clone();
+        tokio::task::spawn_blocking(move || m.put_sync_meta(&d, &record))
+            .await
+            .context("sync record task panicked")??;
+    }
+
+    // What `rag ingest` printed after its result line.
+    let mut after = Vec::new();
+    if let Some(graph_cfg) = cfg.graph.as_ref() {
+        let (summary, warning) = crate::rag_cmd::chunk_drop_stats_report(&graph_cfg.drop_stats);
+        after.push(note(NoteLevel::Plain, summary));
+        if let Some(w) = warning {
+            after.push(note(NoteLevel::Warning, w));
+        }
+    }
+    if let Some(schema) = schema.as_ref().filter(|s| s.has_index_seeds()) {
+        let embed = EmbedClient::new(rag_cfg.embed_url.clone(), Some(rag_cfg.embed_model.clone()));
+        let mut sink = |level: NoteLevel, line: String| {
+            info!(doc = %doc_name, "{line}");
+            after.push(note(level, line));
+        };
+        crate::rag_cmd::inject_index_seeds(&text, schema, &rag_cfg, tenant_id, &embed, &mut sink)
+            .await;
+    }
+
     Ok(RagIngestReply {
         chunks_ingested: result.chunks_ingested as u32,
         vectors_uploaded: result.vectors_uploaded as u32,
+        notes: if notes.enabled { after } else { Vec::new() },
+    })
+}
+
+/// An `IngestConfig`'s client-chosen parts, from `RagIngestOptions`. Zero
+/// values keep the defaults `kwaainet rag ingest` documents.
+#[cfg(feature = "rag")]
+struct IngestChoices {
+    chunk_cfg: kwaai_rag::chunker::ChunkConfig,
+    doc_meta: std::collections::HashMap<String, String>,
+}
+
+#[cfg(feature = "rag")]
+fn ingest_options(o: &RagIngestOptions) -> Result<IngestChoices> {
+    let mut chunk_cfg = kwaai_rag::chunker::ChunkConfig::default();
+    if let Some(n) = o.chunk_size {
+        if n == 0 {
+            anyhow::bail!("rag_ingest upload requires a chunk size above 0");
+        }
+        chunk_cfg.chunk_size = n as usize;
+    }
+    if let Some(n) = o.chunk_overlap {
+        chunk_cfg.chunk_overlap = n as usize;
+    }
+    if let Some(n) = o.min_chunk_len {
+        chunk_cfg.min_chunk_len = n as usize;
+    }
+    if !o.chunk_strategy.trim().is_empty() {
+        chunk_cfg.strategy = crate::rag_cmd::parse_chunk_strategy(&o.chunk_strategy);
+    }
+    if !o.surr_mode.trim().is_empty() {
+        chunk_cfg.surr_mode = crate::rag_cmd::parse_surr_mode(&o.surr_mode);
+    }
+    if let Some(sync) = &o.sync {
+        if sync.doc_name.trim().is_empty() {
+            anyhow::bail!("rag_ingest upload requires a document name in its sync source");
+        }
+    }
+    Ok(IngestChoices {
+        chunk_cfg,
+        doc_meta: o.doc_meta.clone().into_iter().collect(),
     })
 }
 
@@ -1741,6 +2431,7 @@ fn rag_progress_frame(
             done,
             total,
             detail: detail.to_string(),
+            vectors_uploaded: 0,
         })),
     }
 }
@@ -1877,9 +2568,13 @@ fn spawn_session_rag_delete(
     rag: RagShared,
 ) {
     tokio::spawn(async move {
+        let _write = match rag_kb_or_default(&req.kb).and_then(|kb| rag.begin_write(&kb)) {
+            Ok(w) => w,
+            Err(e) => return send_rag_error(id, &e, &out_tx).await,
+        };
         let _guard = rag.lock.lock().await;
 
-        match run_rag_delete(req, rag.stores.clone()).await {
+        match run_rag_delete(req, &rag).await {
             Ok(reply) => {
                 let _ = out_tx
                     .send(Ok(ServerFrame {
@@ -1905,7 +2600,7 @@ fn spawn_session_rag_delete(
 /// ignored: both are logged, and the vector store's is the one worth
 /// reclaiming, so it fails the op rather than reporting a clean delete.
 #[cfg(feature = "rag")]
-async fn run_rag_delete(req: RagDeleteRequest, rag_stores: RagStores) -> Result<RagDeleteReply> {
+async fn run_rag_delete(req: RagDeleteRequest, rag: &RagShared) -> Result<RagDeleteReply> {
     use kwaai_rag::meta_store::MetaStore;
 
     let kb = rag_kb_or_default(&req.kb)?;
@@ -1915,7 +2610,6 @@ async fn run_rag_delete(req: RagDeleteRequest, rag_stores: RagStores) -> Result<
     }
 
     let (rag_cfg, tenant_id) = crate::rag_cmd::load_rag_config_for(&kb)?;
-    reject_if_remote(&kb, &rag_cfg)?;
 
     let data_dir = rag_cfg.data_dir();
     let meta_dir = data_dir.clone();
@@ -1934,22 +2628,12 @@ async fn run_rag_delete(req: RagDeleteRequest, rag_stores: RagStores) -> Result<
         anyhow::bail!("document '{doc_name}' is not in KB '{kb}'");
     }
 
-    // `VectorStore::delete` is `async` in name only: its body is a SQLite
-    // transaction and a std Mutex over the in-memory index, with nothing
-    // to await. Awaiting it directly blocks a reactor thread for one
-    // statement per chunk — ~900 for a single book-sized document — while
-    // this op holds the RAG lock, which stalls every other RAG request and
-    // reads to the user as a hang. Hand it to the blocking pool like the
-    // other sync work on this path.
-    let vs = cached_local_vs(&rag_stores, &data_dir).await?;
-    let delete_ids = ids.clone();
-    let vs_for_delete = vs.clone();
-    tokio::task::spawn_blocking(move || {
-        futures::executor::block_on(vs_for_delete.delete(tenant_id, &delete_ids))
-    })
-    .await
-    .context("vector delete task panicked")?
-    .with_context(|| format!("removing {} vectors for '{doc_name}'", ids.len()))?;
+    // Local, HTTP Eve or P2P Eve: see `VectorTarget::delete`.
+    let target = vector_target(rag, &rag_cfg, &data_dir).await?;
+    target
+        .delete(tenant_id, ids.clone())
+        .await
+        .with_context(|| format!("removing {} vectors for '{doc_name}'", ids.len()))?;
 
     // Best-effort by design: the index is a derived cache, and a stale
     // entry only costs a keyword hit on text that no longer resolves to a
@@ -1972,6 +2656,518 @@ async fn run_rag_delete(req: RagDeleteRequest, rag_stores: RagStores) -> Result<
     Ok(RagDeleteReply {
         chunks_deleted: ids.len() as u32,
     })
+}
+
+/// Send an op's single reply body then Done, or its error.
+#[cfg(feature = "rag")]
+async fn send_rag_reply(
+    id: u64,
+    result: Result<server_frame::Body>,
+    out_tx: &mpsc::Sender<Result<ServerFrame, Status>>,
+) {
+    match result {
+        Ok(body) => {
+            let _ = out_tx
+                .send(Ok(ServerFrame {
+                    id,
+                    body: Some(body),
+                }))
+                .await;
+            let _ = out_tx.send(Ok(done_frame(id))).await;
+        }
+        Err(e) => send_rag_error(id, &e, out_tx).await,
+    }
+}
+
+/// `rag_destroy` — delete a whole knowledge base.
+#[cfg(feature = "rag")]
+fn spawn_session_rag_destroy(
+    id: u64,
+    req: RagDestroyRequest,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+    rag: RagShared,
+) {
+    tokio::spawn(async move {
+        let result = run_rag_destroy(req, &rag)
+            .await
+            .map(server_frame::Body::RagDestroy);
+        send_rag_reply(id, result, &out_tx).await;
+    });
+}
+
+/// Destroy one KB, in this order:
+///
+/// 1. claim the KB, refusing (UNAVAILABLE) while any write into it is in
+///    flight — never waiting, see [`KbWriters`];
+/// 2. under the RAG lock, so no query or delete holds its store, take the
+///    KB's vector store out of the cache and close it — the in-memory index
+///    is gone before any file is;
+/// 3. remove the data directory;
+/// 4. remove the KB from config, so rag_status stops listing it.
+///
+/// A later rag_init of the same name creates a new tenant in a new directory
+/// and opens its store afresh; nothing of the old index survives.
+#[cfg(feature = "rag")]
+async fn run_rag_destroy(req: RagDestroyRequest, rag: &RagShared) -> Result<RagDestroyReply> {
+    let kb = rag_kb_or_default(&req.kb)?;
+    let _claim = rag.begin_destroy(&kb)?;
+    let _guard = rag.lock.lock().await;
+    let _config = rag.config_lock.lock().await;
+
+    let kb_for_task = kb.clone();
+    let (data_dir, tenant_id) =
+        tokio::task::spawn_blocking(move || crate::rag_cmd::kb_location(&kb_for_task))
+            .await
+            .context("rag destroy task panicked")??;
+
+    // Removing the directory would take those KBs' files with it, under
+    // their cached stores and any write into them.
+    let (dir, kb_for_task) = (data_dir.clone(), kb.clone());
+    let nested =
+        tokio::task::spawn_blocking(move || crate::rag_cmd::kbs_inside(&dir, &kb_for_task))
+            .await
+            .context("rag destroy task panicked")??;
+    if !nested.is_empty() {
+        anyhow::bail!(
+            "KB '{kb}' cannot be destroyed: its directory {} holds KB(s) {}. Destroy those first",
+            data_dir.display(),
+            nested.join(", ")
+        );
+    }
+
+    let cached = rag.stores.lock().await.remove(&data_dir);
+    if let Some(vs) = cached {
+        // Every op that used the store held the RAG lock (released) or is a
+        // registered write (refused above), so this is the last reference.
+        match Arc::try_unwrap(vs) {
+            Ok(vs) => tokio::task::spawn_blocking(move || drop(vs))
+                .await
+                .context("closing the vector store panicked")?,
+            Err(still_shared) => {
+                rag.stores
+                    .lock()
+                    .await
+                    .insert(data_dir.clone(), still_shared);
+                anyhow::bail!(
+                    "KB '{kb}' is still in use by another operation; retry once it has finished"
+                );
+            }
+        }
+    }
+    rag.record(format!("evict {}", data_dir.display()));
+
+    if data_dir.exists() {
+        let dir = data_dir.clone();
+        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir))
+            .await
+            .context("data directory removal panicked")?
+            .with_context(|| format!("deleting {}", data_dir.display()))?;
+    }
+    rag.record(format!("remove {}", data_dir.display()));
+
+    let kb_for_task = kb.clone();
+    tokio::task::spawn_blocking(move || crate::rag_cmd::forget_kb(&kb_for_task))
+        .await
+        .context("config update task panicked")??;
+    info!(kb = %kb, dir = %data_dir.display(), "knowledge base destroyed");
+
+    Ok(RagDestroyReply {
+        data_dir: data_dir.to_string_lossy().into_owned(),
+        tenant_id: tenant_id.unwrap_or_default(),
+    })
+}
+
+/// `rag_sync` — plan a folder-sync pass, or apply its deletions.
+#[cfg(feature = "rag")]
+fn spawn_session_rag_sync(
+    id: u64,
+    req: RagSyncRequest,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+    rag: RagShared,
+) {
+    tokio::spawn(async move {
+        let result = run_rag_sync(req, &rag)
+            .await
+            .map(server_frame::Body::RagSync);
+        send_rag_reply(id, result, &out_tx).await;
+    });
+}
+
+#[cfg(feature = "rag")]
+async fn run_rag_sync(req: RagSyncRequest, rag: &RagShared) -> Result<RagSyncReply> {
+    use kwaai_rag::meta_store::MetaStore;
+    use rag_sync_reply::{Action, Deleted, Planned};
+
+    let kb = rag_kb_or_default(&req.kb)?;
+    // A plan only reads; applying deletions is a write.
+    let _write = if req.apply_deletes {
+        Some(rag.begin_write(&kb)?)
+    } else {
+        None
+    };
+    let _guard = rag.lock.lock().await;
+    let (rag_cfg, tenant_id) = crate::rag_cmd::load_rag_config_for(&kb)?;
+    let data_dir = rag_cfg.data_dir();
+    let meta_dir = data_dir.clone();
+    let meta = Arc::new(
+        tokio::task::spawn_blocking(move || MetaStore::open(&meta_dir, tenant_id))
+            .await
+            .context("metadata store task panicked")??,
+    );
+
+    if !req.apply_deletes {
+        let m = meta.clone();
+        let files = req.files;
+        let planned = tokio::task::spawn_blocking(move || -> Result<Vec<Planned>> {
+            files
+                .into_iter()
+                .map(|f| {
+                    let action = match m.get_sync_meta(&f.doc_name)? {
+                        None => Action::RagSyncIngest,
+                        Some(prev)
+                            if prev.mtime_secs == f.mtime_secs && prev.file_size == f.file_size =>
+                        {
+                            Action::RagSyncSkip
+                        }
+                        Some(_) => Action::RagSyncUpdate,
+                    };
+                    Ok(Planned {
+                        doc_name: f.doc_name,
+                        action: action as i32,
+                    })
+                })
+                .collect()
+        })
+        .await
+        .context("sync plan task panicked")??;
+        return Ok(RagSyncReply {
+            planned,
+            deleted: Vec::new(),
+        });
+    }
+
+    let keep: std::collections::HashSet<String> =
+        req.files.into_iter().map(|f| f.doc_name).collect();
+    let m = meta.clone();
+    let stale: Vec<_> = tokio::task::spawn_blocking(move || m.all_sync_metas())
+        .await
+        .context("sync records task panicked")??
+        .into_iter()
+        .filter(|(doc, _)| !keep.contains(doc))
+        .collect();
+    if stale.is_empty() {
+        return Ok(RagSyncReply::default());
+    }
+
+    let target = vector_target(rag, &rag_cfg, &data_dir).await?;
+    let bm25_dir = data_dir.clone();
+    let bm25 =
+        tokio::task::spawn_blocking(move || kwaai_rag::bm25::BM25Index::open(&bm25_dir, tenant_id))
+            .await
+            .context("BM25 open task panicked")?
+            .ok();
+    let mut deleted = Vec::with_capacity(stale.len());
+    for (doc, source) in stale {
+        let n = remove_doc_everywhere(&meta, bm25.as_ref(), &target, tenant_id, &doc).await?;
+        let m = meta.clone();
+        let d = doc.clone();
+        tokio::task::spawn_blocking(move || m.delete_sync_meta(&d))
+            .await
+            .context("sync record task panicked")??;
+        deleted.push(Deleted {
+            doc_name: doc,
+            file_path: source.file_path,
+            chunks_deleted: n as u32,
+        });
+    }
+    Ok(RagSyncReply {
+        planned: Vec::new(),
+        deleted,
+    })
+}
+
+/// Chunks a reembed embeds per call, as the CLI did.
+#[cfg(feature = "rag")]
+const RAG_REEMBED_BATCH: usize = 32;
+
+/// `rag_reembed` — re-embed a KB's chunks into its vector store.
+#[cfg(feature = "rag")]
+async fn spawn_session_rag_reembed(
+    id: u64,
+    req: RagReembedRequest,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
+    cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    rag: RagShared,
+    rag_writes: RagSessionWrites,
+) {
+    if cancels.lock().await.contains_key(&id) {
+        let msg = format!("rag_reembed id {id} is already in flight");
+        let _ = out_tx
+            .send(Ok(error_frame(id, ErrorCode::InvalidArgument, &msg)))
+            .await;
+        return;
+    }
+    let write = match rag_kb_or_default(&req.kb).and_then(|kb| rag.begin_write(&kb)) {
+        Ok(w) => w,
+        Err(e) => return send_rag_error(id, &e, &out_tx).await,
+    };
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    cancels.lock().await.insert(id, cancel_tx);
+    rag_writes.lock().await.insert(id);
+
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            biased;
+            _ = cancel_rx => None,
+            r = run_rag_reembed(id, req, &out_tx, &rag) => Some(r),
+        };
+        {
+            let mut cancels = cancels.lock().await;
+            if cancels.get(&id).is_some_and(|tx| tx.is_closed()) {
+                cancels.remove(&id);
+            }
+        }
+        // Free the KB before the terminal frame, as an ingest does.
+        rag_writes.lock().await.remove(&id);
+        drop(write);
+        match result {
+            None => {
+                let _ = out_tx
+                    .send(Ok(error_frame(
+                        id,
+                        ErrorCode::Cancelled,
+                        "reembed cancelled by client",
+                    )))
+                    .await;
+            }
+            Some(r) => {
+                send_rag_reply(id, r.map(server_frame::Body::RagReembed), &out_tx).await;
+            }
+        }
+    });
+}
+
+#[cfg(feature = "rag")]
+async fn run_rag_reembed(
+    id: u64,
+    req: RagReembedRequest,
+    out_tx: &mpsc::Sender<Result<ServerFrame, Status>>,
+    rag: &RagShared,
+) -> Result<RagReembedReply> {
+    use kwaai_rag::{embedder::EmbedClient, meta_store::MetaStore};
+
+    let notes = NoteTx::new(id, out_tx, req.notes);
+    let kb = rag_kb_or_default(&req.kb)?;
+    let target_kind = ReembedTarget::try_from(req.target)
+        .map_err(|_| anyhow::anyhow!("rag_reembed names an unknown reembed target"))?;
+    let max_tags = if req.max_tags == 0 {
+        3
+    } else {
+        req.max_tags as usize
+    };
+
+    // Held for the whole run, as an ingest holds it while it embeds: the
+    // vectors change under every query of this KB until it ends.
+    let _guard = rag.lock.lock().await;
+    let (rag_cfg, tenant_id) = crate::rag_cmd::load_rag_config_for(&kb)?;
+    let data_dir = rag_cfg.data_dir();
+    let meta_dir = data_dir.clone();
+    let meta = Arc::new(
+        tokio::task::spawn_blocking(move || MetaStore::open(&meta_dir, tenant_id))
+            .await
+            .context("metadata store task panicked")??,
+    );
+
+    // (chunk id, text to embed), and how many candidates there were.
+    let (items, candidates): (Vec<(i64, String)>, usize) = match target_kind {
+        ReembedTarget::RagReembedAll => {
+            let m = meta.clone();
+            let chunks = tokio::task::spawn_blocking(move || m.all_chunks())
+                .await
+                .context("chunk load task panicked")?
+                .context("loading chunks")?;
+            let n = chunks.len();
+            notes
+                .send(NoteLevel::Plain, format!("  Chunks to re-embed: {n}"))
+                .await;
+            if n == 0 {
+                notes
+                    .send(
+                        NoteLevel::Plain,
+                        "  Nothing to re-embed — run `rag ingest` first.\n",
+                    )
+                    .await;
+                return Ok(RagReembedReply::default());
+            }
+            (chunks.into_iter().map(|(id, m)| (id, m.text)).collect(), n)
+        }
+        ReembedTarget::RagReembedEntityTagged | ReembedTarget::RagReembedEntityRestore => {
+            let restore = target_kind == ReembedTarget::RagReembedEntityRestore;
+            let m = meta.clone();
+            let dir = data_dir.clone();
+            let (pairs, metas) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let graph = kwaai_rag::graph::GraphStore::open(&dir, tenant_id)
+                    .context("opening graph store")?;
+                let mut pairs = graph.chunk_entity_tag_prefixes(max_tags);
+                pairs.sort_by_key(|(cid, _)| *cid);
+                let ids: Vec<i64> = pairs.iter().map(|(cid, _)| *cid).collect();
+                let metas = m.get_chunks(&ids).context("reading chunk metadata")?;
+                Ok((pairs, metas))
+            })
+            .await
+            .context("chunk-tag selection task panicked")??;
+            let total = pairs.len();
+            notes
+                .send(
+                    NoteLevel::Plain,
+                    format!("  Chunks linked to entities: {total}"),
+                )
+                .await;
+            if total == 0 {
+                notes
+                    .send(
+                        NoteLevel::Plain,
+                        "  Nothing to tag — run `rag graph build` first.\n",
+                    )
+                    .await;
+                return Ok(RagReembedReply::default());
+            }
+            let items: Vec<(i64, String)> = pairs
+                .iter()
+                .zip(metas.iter())
+                .filter_map(|((cid, entity), m)| {
+                    let m = m.as_ref()?;
+                    let text = if restore {
+                        m.text.clone()
+                    } else {
+                        format!("[{entity}] {}", m.text)
+                    };
+                    Some((*cid, text))
+                })
+                .collect();
+            let found = items.len();
+            if total > found {
+                notes
+                    .send(
+                        NoteLevel::Plain,
+                        format!(
+                            "  Chunks missing from meta store (skipped): {}",
+                            total - found
+                        ),
+                    )
+                    .await;
+            }
+            let line = if restore {
+                format!("  Restoring and re-embedding {found} chunks…\n")
+            } else {
+                format!(
+                    "  Tagging and re-embedding {found} chunks (up to {max_tags} entity tags each)…\n"
+                )
+            };
+            notes.send(NoteLevel::Plain, line).await;
+            (items, found)
+        }
+    };
+
+    let target = if target_kind == ReembedTarget::RagReembedAll
+        && rag_cfg.storage_url.as_deref() == Some("local")
+    {
+        // A store recreated fresh (a backend change) has lost the tenant
+        // record although chunks and graph survived; restore it under the
+        // same id, on the very handle the cached store then uses.
+        let restored =
+            reopen_with_tenant(rag, &data_dir, tenant_id, &kb, rag_cfg.embed_dim).await?;
+        if restored {
+            notes
+                .send(
+                    NoteLevel::Info,
+                    "Tenant record missing from vector store — restoring it.",
+                )
+                .await;
+        }
+        vector_target(rag, &rag_cfg, &data_dir).await?
+    } else {
+        vector_target(rag, &rag_cfg, &data_dir).await?
+    };
+
+    let embed_url = Some(req.embed_url.trim().to_string()).filter(|u| !u.is_empty());
+    let embed = EmbedClient::new(embed_url, Some(rag_cfg.embed_model.clone()));
+    let progress = |done: usize, uploaded: usize| ServerFrame {
+        id,
+        body: Some(server_frame::Body::RagProgress(RagProgress {
+            phase: RagPhase::Embedding as i32,
+            done: done as u32,
+            total: candidates as u32,
+            detail: kb.clone(),
+            vectors_uploaded: uploaded as u32,
+        })),
+    };
+    // Embedding starts.
+    let _ = out_tx.send(Ok(progress(0, 0))).await;
+
+    let batches: Vec<&[(i64, String)]> = items.chunks(RAG_REEMBED_BATCH).collect();
+    let n_batches = batches.len();
+    let mut uploaded = 0usize;
+    for (bi, batch) in batches.into_iter().enumerate() {
+        let texts: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
+        let embeddings = embed
+            .embed_batch(&texts)
+            .await
+            .with_context(|| format!("embedding batch {}/{n_batches}", bi + 1))?;
+        let vectors: Vec<(i64, Vec<f32>)> = batch
+            .iter()
+            .zip(embeddings)
+            .map(|((cid, _), e)| (*cid, e))
+            .collect();
+        uploaded += target.upload(tenant_id, vectors).await?;
+        let done = ((bi + 1) * RAG_REEMBED_BATCH).min(candidates);
+        let _ = out_tx.send(Ok(progress(done, uploaded))).await;
+    }
+
+    Ok(RagReembedReply {
+        chunks_total: candidates as u32,
+        vectors_uploaded: uploaded as u32,
+    })
+}
+
+/// Reopen a local KB's store, restoring its tenant record if the store has
+/// lost it, and cache the reopened store. True when it was restored.
+#[cfg(feature = "rag")]
+async fn reopen_with_tenant(
+    rag: &RagShared,
+    data_dir: &std::path::Path,
+    tenant_id: uuid::Uuid,
+    kb: &str,
+    embed_dim: usize,
+) -> Result<bool> {
+    // The cached store would not see a tenant restored on another handle.
+    rag.stores.lock().await.remove(data_dir);
+    let dir = data_dir.to_path_buf();
+    let db = tokio::task::spawn_blocking(move || kwaai_storage::StorageDb::open(&dir))
+        .await
+        .context("storage open task panicked")?
+        .context("opening local vector store")?;
+    let tm = kwaai_storage::TenantManager::new(db.clone());
+    let restored = if tm.get(tenant_id).await?.is_none() {
+        let peer = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+        tm.create_with_id(
+            tenant_id,
+            &peer.to_base58(),
+            0,
+            Some(&format!("kwaai-rag/{kb}")),
+            embed_dim,
+        )
+        .await
+        .context("restoring tenant record")?;
+        true
+    } else {
+        false
+    };
+    rag.stores.lock().await.insert(
+        data_dir.to_path_buf(),
+        Arc::new(kwaai_storage::VectorStore::new(db)),
+    );
+    Ok(restored)
 }
 
 /// Classify a local `generate` failure. The biggest category is model
@@ -4374,6 +5570,8 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
     let svc_state = KwaaiNetService::new(config);
     let net_slot = svc_state.net.clone();
     let dht_slot = svc_state.dht.clone();
+    #[cfg(all(test, feature = "rag"))]
+    let rag_state = svc_state.rag.clone();
     let token = kwaai_rpc::auth::generate().context("generating gRPC token")?;
     let service = InterceptedService::new(
         KwaaiNetServer::new(svc_state)
@@ -4457,6 +5655,8 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
             shutdown_unix: Some(shutdown_unix_tx),
             net: net_slot,
             dht: dht_slot,
+            #[cfg(all(test, feature = "rag"))]
+            rag: rag_state,
             port_file,
             token_file: token_file.keep(),
         })
@@ -4468,6 +5668,8 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
             shutdown_tcp,
             net: net_slot,
             dht: dht_slot,
+            #[cfg(all(test, feature = "rag"))]
+            rag: rag_state,
             port_file,
             token_file: token_file.keep(),
         })
@@ -4575,6 +5777,10 @@ pub struct GrpcServerHandle {
     net: Arc<RwLock<Option<NetworkHandle>>>,
     /// The service's DHT-store slot; see [`GrpcServerHandle::attach_dht_storage`].
     dht: Arc<RwLock<Option<DHTStorage>>>,
+    /// The service's RAG state, so a test can see its store cache, writes in
+    /// flight and destroy's order of work.
+    #[cfg(all(test, feature = "rag"))]
+    rag: RagShared,
     /// `run/kwaainet.grpc`, when we managed to write it. Removed on shutdown.
     port_file: Option<PathBuf>,
     /// `run/kwaainet.token` and the token we wrote to it. Removed on shutdown
@@ -6022,6 +7228,10 @@ pub(crate) mod tests {
         use tokio_stream::wrappers::ReceiverStream;
         use tokio_stream::StreamExt as _;
 
+        /// The rag writers through the daemon, end to end, against the
+        /// `kwaainet` binary (#316, T6).
+        mod writes_e2e;
+
         /// Boilerplate shared by every RAG round-trip test: bring the
         /// server up, open a Session, send exactly one ClientFrame, and
         /// collect ServerFrames until the op terminates.
@@ -6169,7 +7379,11 @@ pub(crate) mod tests {
             let _env = EnvGuard::set(tmp.path());
 
             let (handle, port) = spawn_test_server().await;
-            let bodies = round_trip(port, client_frame::Body::RagStatus(RagStatusRequest {})).await;
+            let bodies = round_trip(
+                port,
+                client_frame::Body::RagStatus(RagStatusRequest::default()),
+            )
+            .await;
 
             assert!(
                 matches!(bodies.last(), Some(server_frame::Body::Done(_))),
@@ -6238,6 +7452,7 @@ pub(crate) mod tests {
                 kb: "default".into(),
                 doc_name: doc_name.into(),
                 size,
+                ..Default::default()
             })
         }
 
@@ -6460,6 +7675,7 @@ pub(crate) mod tests {
                 client_frame::Body::RagInit(RagInitRequest {
                     kb: "probe".into(),
                     embed_model: "nomic-embed-text".into(),
+                    ..Default::default()
                 }),
             )
             .await;
@@ -6761,6 +7977,7 @@ pub(crate) mod tests {
                 client_frame::Body::RagInit(RagInitRequest {
                     kb: "default".into(),
                     embed_model: other.into(),
+                    ..Default::default()
                 }),
             )
             .await;
@@ -6789,6 +8006,7 @@ pub(crate) mod tests {
                     client_frame::Body::RagInit(RagInitRequest {
                         kb: kb.into(),
                         embed_model: String::new(),
+                        ..Default::default()
                     }),
                 )
                 .await;
@@ -6879,6 +8097,7 @@ pub(crate) mod tests {
                         kb: kb.into(),
                         doc_name: doc_name.into(),
                         size: doc.len() as u64,
+                        ..Default::default()
                     }),
                     piece(doc),
                 ],
@@ -6887,7 +8106,7 @@ pub(crate) mod tests {
             bodies
                 .iter()
                 .find_map(|b| match b {
-                    server_frame::Body::RagIngest(r) => Some(*r),
+                    server_frame::Body::RagIngest(r) => Some(r.clone()),
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("no ingest reply: {bodies:?}"))
@@ -6911,6 +8130,7 @@ pub(crate) mod tests {
                 client_frame::Body::RagInit(RagInitRequest {
                     kb: "kb1".into(),
                     embed_model: String::new(),
+                    ..Default::default()
                 }),
             )
             .await;
@@ -6924,7 +8144,11 @@ pub(crate) mod tests {
             let reply = ingest_doc(port, "kb1", "handbook.txt", &doc).await;
             assert!(reply.chunks_ingested > 0, "{reply:?}");
 
-            let bodies = round_trip(port, client_frame::Body::RagStatus(RagStatusRequest {})).await;
+            let bodies = round_trip(
+                port,
+                client_frame::Body::RagStatus(RagStatusRequest::default()),
+            )
+            .await;
             let docs: Vec<(String, u32)> = bodies
                 .iter()
                 .find_map(|b| match b {
@@ -7003,6 +8227,7 @@ pub(crate) mod tests {
                 client_frame::Body::RagInit(RagInitRequest {
                     kb: "default".into(),
                     embed_model: String::new(),
+                    ..Default::default()
                 }),
             )
             .await;

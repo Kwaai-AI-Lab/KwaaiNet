@@ -103,9 +103,13 @@ message ClientFrame {
         // frames under this op's id. Emits ServerFrame.rag_progress
         // frames before the terminal rag_ingest reply. Reusing the id
         // of an op still in flight fails with INVALID_ARGUMENT.
-        // Cancellable. A cancel, or the session closing, mid-upload ends
-        // the ingest; one that fails or is cancelled after storing
-        // vectors removes them again (best-effort).
+        // Cancellable. A cancel, or the session closing, at any point
+        // before the reply ends the ingest; one that fails or is
+        // cancelled after storing vectors removes them again
+        // (best-effort), and its document is never committed, so no
+        // partial document is ever visible. (Daemons before
+        // rag_api_version 1 let an ingest past its upload run on after
+        // the session closed.)
         RagIngestRequest rag_ingest = 22;
 
         // One piece of an ingest's document, sent in order with
@@ -181,6 +185,36 @@ message ClientFrame {
         // then Done. The daemon is the only writer of reputation.json while
         // it runs; this is how a client changes it.
         ReputationResetRequest reputation_reset = 33;
+
+        // --- RAG writers (tags 34-36, #316 T6) ---
+        //
+        // The daemon is the only writer of a knowledge base while it runs:
+        // it caches each local KB's vector index in memory, and a write
+        // from another process would leave that index stale. `kwaainet
+        // rag` sends every write here. Each tag pairs with the ServerFrame
+        // reply of the same number. A daemon predating these ops answers
+        // INVALID_ARGUMENT ("ClientFrame missing body"); a client can ask
+        // first with RagStatusRequest.capabilities_only (rag_api_version).
+        // ClientFrame 37 is deliberately unused: it pairs with
+        // ServerFrame.rag_note, which has no request.
+
+        // Delete a whole knowledge base: its data directory and its entry
+        // in config. One RagDestroyReply, then Done. The daemon closes the
+        // KB's cached vector store before it removes any file. Refused
+        // with UNAVAILABLE while any write into that KB (an ingest, sync
+        // or reembed) is in flight — it never waits. Not rag_delete, which
+        // removes one document.
+        RagDestroyRequest rag_destroy = 34;
+
+        // Plan one pass of a folder sync, or apply its deletions. One
+        // RagSyncReply, then Done. The files themselves are uploaded as
+        // ordinary rag_ingest ops carrying RagIngestOptions.sync.
+        RagSyncRequest rag_sync = 35;
+
+        // Re-embed a KB's chunks into its vector store. RagProgress
+        // (EMBEDDING) frames, then one RagReembedReply, then Done.
+        // Cancellable; the session closing cancels it too.
+        RagReembedRequest rag_reembed = 36;
     }
 }
 
@@ -283,6 +317,21 @@ message ServerFrame {
 
         // Reply to a ReputationResetRequest.
         ReputationResetReply reputation_reset = 33;
+
+        // Reply to a RagDestroyRequest.
+        RagDestroyReply rag_destroy = 34;
+
+        // Reply to a RagSyncRequest.
+        RagSyncReply rag_sync = 35;
+
+        // Terminal reply to a RagReembedRequest.
+        RagReembedReply rag_reembed = 36;
+
+        // A status line for a person, from a RAG write in progress (what
+        // `kwaainet rag` prints). Sent only to a request that set its
+        // `notes` field, so a client that never asks never sees this body.
+        // Never terminal. No ClientFrame pairs with 37.
+        RagNote rag_note = 37;
     }
 }
 
@@ -1521,10 +1570,13 @@ message InferenceEvent {
 // carries the document itself rather than a path: the client and the
 // daemon need not share a filesystem.
 //
-// Transport note: phase 1 serves only knowledge bases whose
-// storage_url is "local" (the embedded vector store). KBs outsourced
-// to a remote Eve node answer UNIMPLEMENTED rather than silently
-// returning nothing.
+// Transport note: rag_query serves only knowledge bases whose
+// storage_url is "local" (the embedded vector store); a KB outsourced to
+// a remote Eve node answers UNIMPLEMENTED rather than silently returning
+// nothing. The writers (rag_ingest, rag_delete, rag_sync, rag_reembed)
+// serve Eve KBs too, reaching the Eve from the daemon's own swarm (P2P)
+// or over HTTP, as `kwaainet rag` did before it sent its writes here.
+// rag_init never turns an Eve KB back into a local one.
 // =====================================================================
 
 // One knowledge base as reported by rag_status / rag_init.
@@ -1560,11 +1612,23 @@ message RagDoc {
 }
 
 message RagStatusRequest {
+    // Skip the per-KB scan and answer only rag_api_version, with kbs
+    // empty. A daemon predating the field ignores it and sends the full
+    // status, whose rag_api_version reads 0.
+    bool capabilities_only = 1;
 }
 
 message RagStatusUpdate {
-    // Empty when RAG is compiled in but no KB has been initialised.
+    // Empty when RAG is compiled in but no KB has been initialised, and
+    // always empty for a capabilities_only request.
     repeated RagKb kbs = 1;
+
+    // Which RAG writer surface this daemon serves. 0 (absent): only the
+    // original ops. 1: the daemon is the KB writer — rag_destroy,
+    // rag_sync, rag_reembed and rag_note, RagInitRequest.rag_dir and
+    // notes, the RagInitReply detail fields, RagIngestRequest.options
+    // and notes, and RagProgress.vectors_uploaded.
+    uint32 rag_api_version = 2;
 }
 
 message RagInitRequest {
@@ -1577,12 +1641,31 @@ message RagInitRequest {
     // KB and the current model for an existing one. Changing the model of
     // a KB that holds documents fails with INVALID_ARGUMENT.
     string embed_model = 2;
+
+    // Absolute data directory for a new KB. Empty means the default
+    // (<KWAAINET_HOME>/rag/<kb>). Naming a directory other than an
+    // existing KB's fails with INVALID_ARGUMENT: init never moves a KB.
+    string rag_dir = 3;
+
+    // Send RagNote frames (the embedding probe, a tenant being
+    // recreated) before the reply.
+    bool notes = 4;
 }
 
 message RagInitReply {
     // The KB as it exists after init. `documents` is empty for a fresh
     // KB and populated when init refreshed an existing one.
     RagKb kb = 1;
+
+    // Detail a CLI reports (rag_api_version 1; absent from older daemons).
+    // Dimension the embedding model produced when probed.
+    uint32 embed_dim = 2;
+    // The KB's data directory on the daemon's disk.
+    string data_dir = 3;
+    // The KB's tenant id.
+    string tenant_id = 4;
+    // True when the KB already existed and init only refreshed it.
+    bool already_initialised = 5;
 }
 
 message RagIngestRequest {
@@ -1601,6 +1684,44 @@ message RagIngestRequest {
     // A daemon receives at most 4 uploads at once; beyond that the
     // ingest fails with UNAVAILABLE before any piece is read.
     uint64 size = 3;
+
+    // How to chunk and index the document. Absent means the daemon's
+    // defaults, which is what every client before rag_api_version 1 got.
+    RagIngestOptions options = 4;
+
+    // Send RagNote frames (what the document turned out to be, schema
+    // detection) before the reply, and an EMBEDDING progress frame with
+    // done = total = 0 when embedding starts.
+    bool notes = 5;
+}
+
+// Ingest choices the `kwaainet rag ingest` / `rag sync` flags carry. Every
+// absent or empty field means "the daemon's default", so an empty message
+// is the same as an absent one.
+message RagIngestOptions {
+    // Chunk size, overlap and minimum length, in characters. Absent: the
+    // default (800, 200, 20). Present and 0 is a real choice for overlap.
+    optional uint32 chunk_size = 1;
+    optional uint32 chunk_overlap = 2;
+    optional uint32 min_chunk_len = 3;
+    // "character" or "paragraph"; empty: character.
+    string chunk_strategy = 4;
+    // "truncated" or "full"; empty: truncated.
+    string surr_mode = 5;
+    // Metadata to attach to chunks (the --doc-meta file's entries).
+    map<string, string> doc_meta = 6;
+    // A doc schema, as the YAML a --doc-schema file holds. Empty:
+    // auto-detect one from the document's header.
+    string doc_schema_yaml = 7;
+    // Extract entities into the KB's graph while ingesting, with this
+    // inference endpoint and model (empty: the KB's endpoint / "default").
+    bool extract_entities = 8;
+    string inference_url = 9;
+    string extraction_model = 10;
+    // Set when the document comes from a folder sync: the daemon replaces
+    // any document of the same name once this one has been extracted, and
+    // records this source so the next sync pass can skip it if unchanged.
+    RagSyncFile sync = 11;
 }
 
 // A piece of the document an ingest is uploading. Keep each well under
@@ -1647,10 +1768,123 @@ message RagProgress {
 
     // Optional human-readable detail (e.g. the document name).
     string detail = 4;
+
+    // Vectors stored so far, for an op that reports it (rag_reembed).
+    // 0 otherwise.
+    uint32 vectors_uploaded = 5;
 }
 
 message RagIngestReply {
     uint32 chunks_ingested = 1;
+    uint32 vectors_uploaded = 2;
+
+    // Status lines about what happened after the chunks were stored (graph
+    // extraction totals, index seeds). Filled only when the request set
+    // `notes`.
+    repeated RagNote notes = 3;
+}
+
+// A status line for a person. See ServerFrame.rag_note.
+message RagNote {
+    enum Level {
+        // Informational (the CLI prefixes 💡).
+        INFO = 0;
+        // Something the operator should look at (⚠️).
+        WARNING = 1;
+        // A step that succeeded (✅).
+        SUCCESS = 2;
+        // Printed exactly as it stands (it carries its own indent).
+        PLAIN = 3;
+    }
+    string text = 1;
+    Level level = 2;
+}
+
+message RagDestroyRequest {
+    // KB to destroy. Empty means "default".
+    string kb = 1;
+}
+
+message RagDestroyReply {
+    // The data directory that was removed, and the KB's tenant id ("" if
+    // config held none).
+    string data_dir = 1;
+    string tenant_id = 2;
+}
+
+// One file of a folder sync, as the client's disk describes it.
+message RagSyncFile {
+    // The document name: the file's path relative to the synced folder.
+    string doc_name = 1;
+    // Where the file lives on the client's disk, recorded for display.
+    string file_path = 2;
+    uint64 mtime_secs = 3;
+    uint64 file_size = 4;
+}
+
+message RagSyncRequest {
+    // KB to sync into. Empty means "default".
+    string kb = 1;
+    // Every file the folder now holds.
+    repeated RagSyncFile files = 2;
+    // false: plan only — say which files need ingesting; write nothing.
+    // true: delete every document an earlier sync recorded whose file is
+    // no longer among `files`, and report each.
+    bool apply_deletes = 3;
+}
+
+message RagSyncReply {
+    enum Action {
+        // Unchanged since the last sync: nothing to do.
+        RAG_SYNC_SKIP = 0;
+        // Not in the KB: ingest it.
+        RAG_SYNC_INGEST = 1;
+        // Changed since the last sync: ingest it, replacing the old copy.
+        RAG_SYNC_UPDATE = 2;
+    }
+    message Planned {
+        string doc_name = 1;
+        Action action = 2;
+    }
+    message Deleted {
+        string doc_name = 1;
+        // The source the earlier sync recorded.
+        string file_path = 2;
+        uint32 chunks_deleted = 3;
+    }
+    // One per request file, in request order (plan only).
+    repeated Planned planned = 1;
+    // apply_deletes only.
+    repeated Deleted deleted = 2;
+}
+
+message RagReembedRequest {
+    enum Target {
+        // Every chunk, with its stored text (`rag reembed-vectors`).
+        RAG_REEMBED_ALL = 0;
+        // Chunks linked to graph entities, prefixed with up to max_tags
+        // entity names (`rag graph chunk-tag`).
+        RAG_REEMBED_ENTITY_TAGGED = 1;
+        // The same chunks, back to their untagged text
+        // (`rag graph chunk-tag --restore`).
+        RAG_REEMBED_ENTITY_RESTORE = 2;
+    }
+    // KB to re-embed. Empty means "default".
+    string kb = 1;
+    // Embedding endpoint (an Ollama base URL). Empty: the daemon's default
+    // (OLLAMA_BASE_URL in its environment, else localhost), as `rag
+    // reembed-vectors` without --embed-url always did.
+    string embed_url = 2;
+    Target target = 3;
+    // Entity tags per chunk, for RAG_REEMBED_ENTITY_TAGGED. 0: 3.
+    uint32 max_tags = 4;
+    // Send RagNote frames (what will be re-embedded) as it goes.
+    bool notes = 5;
+}
+
+message RagReembedReply {
+    // Chunks selected for re-embedding, and vectors stored for them.
+    uint32 chunks_total = 1;
     uint32 vectors_uploaded = 2;
 }
 

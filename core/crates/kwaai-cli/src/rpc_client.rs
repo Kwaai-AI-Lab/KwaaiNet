@@ -59,6 +59,10 @@ pub enum RpcError {
     /// binary asking (updated without a restart). It answers an unknown
     /// `ClientFrame` body with INVALID_ARGUMENT "ClientFrame missing body".
     TooOld,
+    /// The operation was cancelled because the user interrupted it (SIGINT):
+    /// the daemon acknowledged the cancel, or did not within a grace period.
+    #[cfg_attr(not(feature = "rag"), allow(dead_code))]
+    Interrupted,
 }
 
 /// What a daemon says to a `ClientFrame` body it cannot decode — an
@@ -83,6 +87,7 @@ impl std::fmt::Display for RpcError {
                 "the running node predates this command — restart it (`kwaainet restart`) \
                  so it runs the installed binary",
             ),
+            RpcError::Interrupted => f.write_str("interrupted"),
         }
     }
 }
@@ -532,6 +537,208 @@ impl RpcClient {
             })
             .next_back()
             .ok_or_else(|| RpcError::Transport("no StorageUpdate before Done".into()))
+    }
+}
+
+/// The upload window of `rag_ingest`: pieces that may be unacknowledged.
+/// Matches the daemon's buffer (`RAG_UPLOAD_BUFFER`); a client that overruns
+/// it fails the ingest.
+#[cfg(feature = "rag")]
+const RAG_UPLOAD_WINDOW: usize = 8;
+
+/// Bytes per `rag_ingest_data` piece: well under the 4 MiB frame limit.
+#[cfg(feature = "rag")]
+const RAG_PIECE_BYTES: usize = 256 * 1024;
+
+/// How long an interrupted operation waits for the daemon to confirm its
+/// cancel before the command gives up on it.
+#[cfg(feature = "rag")]
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// The RAG writes. These need a daemon at `rag_api_version` 1 or later; the
+/// caller checks with [`RpcClient::rag_api_version`] first.
+#[cfg(feature = "rag")]
+impl RpcClient {
+    /// `RagStatus` with `capabilities_only`: the writer surface the daemon
+    /// serves. 0 for a daemon that predates the field.
+    pub async fn rag_api_version(&mut self) -> Result<u32, RpcError> {
+        let replies = self
+            .call(client_frame::Body::RagStatus(
+                kwaai_rpc::v1::RagStatusRequest {
+                    capabilities_only: true,
+                },
+            ))
+            .await?;
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                server_frame::Body::RagStatus(s) => Some(s.rag_api_version),
+                _ => None,
+            })
+            .ok_or_else(|| RpcError::Transport("no RagStatusUpdate before Done".into()))
+    }
+
+    /// `RagIngest`: upload `data` as the document `req` describes, within
+    /// the daemon's upload window, and return its reply. Every other reply
+    /// body (progress, notes) goes to `on_event` as it lands. When
+    /// `interrupt` resolves the ingest is cancelled and the result is
+    /// [`RpcError::Interrupted`].
+    pub async fn rag_ingest(
+        &mut self,
+        req: kwaai_rpc::v1::RagIngestRequest,
+        data: &[u8],
+        interrupt: impl std::future::Future<Output = ()>,
+        mut on_event: impl FnMut(server_frame::Body),
+    ) -> Result<kwaai_rpc::v1::RagIngestReply, RpcError> {
+        let mut reply = None;
+        self.run_cancellable(
+            client_frame::Body::RagIngest(req),
+            data,
+            interrupt,
+            |b| match b {
+                server_frame::Body::RagIngest(r) => reply = Some(r),
+                other => on_event(other),
+            },
+        )
+        .await?;
+        reply.ok_or_else(|| RpcError::Transport("no RagIngestReply before Done".into()))
+    }
+
+    /// `RagReembed`, cancelled like [`Self::rag_ingest`] when `interrupt`
+    /// resolves. Progress and notes go to `on_event`.
+    pub async fn rag_reembed(
+        &mut self,
+        req: kwaai_rpc::v1::RagReembedRequest,
+        interrupt: impl std::future::Future<Output = ()>,
+        mut on_event: impl FnMut(server_frame::Body),
+    ) -> Result<kwaai_rpc::v1::RagReembedReply, RpcError> {
+        let mut reply = None;
+        self.run_cancellable(
+            client_frame::Body::RagReembed(req),
+            &[],
+            interrupt,
+            |b| match b {
+                server_frame::Body::RagReembed(r) => reply = Some(r),
+                other => on_event(other),
+            },
+        )
+        .await?;
+        reply.ok_or_else(|| RpcError::Transport("no RagReembedReply before Done".into()))
+    }
+
+    /// One operation whose request is followed by `data` as `rag_ingest_data`
+    /// pieces (none when empty), each acknowledged by a RECEIVING progress
+    /// frame. `interrupt` resolving sends a `Cancel` for the op and waits up
+    /// to [`CANCEL_GRACE`] for the daemon to end it.
+    async fn run_cancellable(
+        &mut self,
+        request: client_frame::Body,
+        data: &[u8],
+        interrupt: impl std::future::Future<Output = ()>,
+        mut on_reply: impl FnMut(server_frame::Body),
+    ) -> Result<(), RpcError> {
+        use kwaai_rpc::v1::{rag_progress::RagPhase, Cancel, RagIngestData};
+
+        const OP_ID: u64 = 1;
+        const CANCEL_ID: u64 = 2;
+        let closed = || RpcError::Transport("request channel closed".into());
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(RAG_UPLOAD_WINDOW + 2);
+        tx.send(ClientFrame {
+            id: OP_ID,
+            body: Some(request),
+        })
+        .await
+        .map_err(|_| closed())?;
+        let mut replies = self
+            .inner
+            .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .map_err(from_status)?
+            .into_inner();
+
+        let mut pieces = data.chunks(RAG_PIECE_BYTES);
+        let mut unacked = 0usize;
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
+        let interrupt = std::pin::pin!(interrupt);
+        let mut interrupt = interrupt;
+        loop {
+            if cancel_deadline.is_none() {
+                while unacked < RAG_UPLOAD_WINDOW {
+                    let Some(piece) = pieces.next() else { break };
+                    tx.send(ClientFrame {
+                        id: OP_ID,
+                        body: Some(client_frame::Body::RagIngestData(RagIngestData {
+                            data: piece.to_vec(),
+                        })),
+                    })
+                    .await
+                    .map_err(|_| closed())?;
+                    unacked += 1;
+                }
+            }
+            let next = tokio::select! {
+                biased;
+                _ = &mut interrupt, if cancel_deadline.is_none() => {
+                    let _ = tx
+                        .send(ClientFrame {
+                            id: CANCEL_ID,
+                            body: Some(client_frame::Body::Cancel(Cancel { target_id: OP_ID })),
+                        })
+                        .await;
+                    cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
+                    continue;
+                }
+                _ = tokio::time::sleep_until(
+                    cancel_deadline.unwrap_or_else(tokio::time::Instant::now)
+                ), if cancel_deadline.is_some() => return Err(RpcError::Interrupted),
+                next = replies.message() => next,
+            };
+            let cancelled = cancel_deadline.is_some();
+            let frame = match next {
+                Ok(Some(frame)) => frame,
+                Ok(None) if cancelled => return Err(RpcError::Interrupted),
+                Ok(None) => {
+                    return Err(RpcError::Transport(
+                        "the node closed the session before the operation finished".into(),
+                    ))
+                }
+                Err(_) if cancelled => return Err(RpcError::Interrupted),
+                Err(status) => return Err(from_status(status)),
+            };
+            if frame.id != OP_ID {
+                continue;
+            }
+            match frame.body {
+                Some(server_frame::Body::Done(_)) => break,
+                Some(server_frame::Body::Error(_)) if cancelled => {
+                    return Err(RpcError::Interrupted)
+                }
+                Some(server_frame::Body::Error(e))
+                    if e.code == kwaai_rpc::v1::error::Code::InvalidArgument as i32
+                        && e.message == UNKNOWN_OP =>
+                {
+                    return Err(RpcError::TooOld)
+                }
+                Some(server_frame::Body::Error(e)) => {
+                    return Err(RpcError::Op {
+                        code: kwaai_rpc::v1::error::Code::try_from(e.code)
+                            .unwrap_or(kwaai_rpc::v1::error::Code::Unknown),
+                        message: e.message,
+                    })
+                }
+                Some(server_frame::Body::RagProgress(p))
+                    if p.phase == RagPhase::Receiving as i32 =>
+                {
+                    unacked = unacked.saturating_sub(1);
+                    on_reply(server_frame::Body::RagProgress(p));
+                }
+                Some(other) => on_reply(other),
+                None => {}
+            }
+        }
+        drop(tx);
+        Ok(())
     }
 }
 

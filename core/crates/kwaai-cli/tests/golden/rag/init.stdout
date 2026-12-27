@@ -1,0 +1,11 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                         RAG Init (chartest)                         │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  💡 Probing Ollama (nomic-embed-text)…
+  ✅ Embedding model OK (8 dimensions)
+  💡 Knowledge base 'chartest':  <HOME>/rag/chartest
+  ✅ Knowledge base 'chartest' initialised  (tenant <TENANT>)
+  Next:  kwaainet rag ingest <file> --kb chartest
+  Later: kwaainet rag connect-eve <peer-id> --kb chartest  # outsource to Eve

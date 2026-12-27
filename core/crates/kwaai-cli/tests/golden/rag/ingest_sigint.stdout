@@ -1,0 +1,4 @@
+  💡 Ingesting 'handbook.txt' (5297 chars, 5297 byte file)
+  💡 Doc-schema auto-detected: type=Book, metadata_keys=[isbn]
+  💡 Doc metadata persisted: 1 key(s)
+  Ingesting……
