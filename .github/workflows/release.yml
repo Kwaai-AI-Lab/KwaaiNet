@@ -128,8 +128,6 @@ jobs:
       # Use an absolute path so the path is consistent between run: steps
       # (which execute from core/) and uses: steps (which use the repo root).
       BUILD_MANIFEST_NAME: ${{ github.workspace }}/core/target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
-      # `voice` builds whisper.cpp: portable CPU code, not the runner's.
-      GGML_NATIVE: "OFF"
     steps:
       - name: enable windows longpaths
         run: |
@@ -255,7 +253,6 @@ jobs:
     container: ${{ matrix.container || null }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GGML_NATIVE: "OFF"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -334,7 +331,7 @@ jobs:
         shell: pwsh
         run: |
           nvcc --version
-          cargo build --release -p kwaainet --features cuda-windows,voice
+          cargo build --release -p kwaainet --features cuda-windows
       - name: Package CUDA archive (Windows)
         if: runner.os == 'Windows'
         working-directory: core
@@ -392,7 +389,7 @@ jobs:
         shell: bash
         run: |
           nvcc --version
-          cargo build --release -p kwaainet --features cuda,voice
+          cargo build --release -p kwaainet --features cuda
       - name: Report flash-attn kernel reuse (Linux container)
         if: matrix.container
         continue-on-error: true

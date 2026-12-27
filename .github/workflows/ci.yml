@@ -29,6 +29,11 @@ env:
   # Every build includes `voice` (whisper.cpp via cmake). Portable CPU code,
   # as in releases: ggml's native detection ties objects to the runner's CPU.
   GGML_NATIVE: "OFF"
+  # `voice` pulls in lindera-ipadic (through any-tts's Kokoro), whose build
+  # script downloads a Japanese dictionary from lindera.dev. Built once into
+  # this directory and cached (the "Cache Lindera dictionary" steps), so a
+  # build does not depend on that host being up.
+  LINDERA_DICTIONARIES_PATH: ${{ github.workspace }}/.lindera
 
 jobs:
   # ── 1. Formatting (instant fail-fast, no cargo cache needed) ───────────────
@@ -142,6 +147,17 @@ jobs:
       # restored everywhere but saved only from main: a PR that changes
       # Cargo.lock or a build.rs would otherwise save its own multi-GB copy and
       # evict main's. sccache follows the same rule (see Install sccache).
+      - name: Lindera dictionary version
+        id: lindera
+        shell: bash
+        run: echo "version=$(awk '/^name = "lindera-ipadic"$/ { getline; gsub(/"/, "", $3); print $3 }' core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lindera dictionary
+        uses: actions/cache@v4
+        with:
+          path: .lindera
+          key: lindera-ipadic-${{ runner.os }}-${{ steps.lindera.outputs.version }}
+
       - name: Cache cargo + target
         id: cargo-cache
         uses: actions/cache/restore@v4
@@ -234,6 +250,17 @@ jobs:
       # sccache (Linux hit ~92% on a main push with main's sccache warm);
       # Windows has no sccache and stays as uncached as it effectively was
       # when it restored Windows check's check-only target/.
+      - name: Lindera dictionary version
+        id: lindera
+        shell: bash
+        run: echo "version=$(awk '/^name = "lindera-ipadic"$/ { getline; gsub(/"/, "", $3); print $3 }' core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lindera dictionary
+        uses: actions/cache@v4
+        with:
+          path: .lindera
+          key: lindera-ipadic-${{ runner.os }}-${{ steps.lindera.outputs.version }}
+
       - name: Cache cargo registry
         id: cargo-cache
         uses: actions/cache/restore@v4
@@ -350,6 +377,17 @@ jobs:
           if ($dir) {
             echo "OPENSSL_DIR=$dir" >> $env:GITHUB_ENV
           }
+
+      - name: Lindera dictionary version
+        id: lindera
+        shell: bash
+        run: echo "version=$(awk '/^name = "lindera-ipadic"$/ { getline; gsub(/"/, "", $3); print $3 }' core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lindera dictionary
+        uses: actions/cache@v4
+        with:
+          path: .lindera
+          key: lindera-ipadic-${{ runner.os }}-${{ steps.lindera.outputs.version }}
 
       - name: Cache cargo + target
         id: cargo-cache
@@ -503,6 +541,17 @@ jobs:
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
         run: brew install protobuf
+
+      - name: Lindera dictionary version
+        id: lindera
+        shell: bash
+        run: echo "version=$(awk '/^name = "lindera-ipadic"$/ { getline; gsub(/"/, "", $3); print $3 }' core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lindera dictionary
+        uses: actions/cache@v4
+        with:
+          path: .lindera
+          key: lindera-ipadic-${{ runner.os }}-${{ steps.lindera.outputs.version }}
 
       - name: Cache cargo + target
         id: cargo-cache
