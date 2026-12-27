@@ -13,9 +13,9 @@ use kwaai_rag::{
     embedder::EmbedClient,
     family,
     graph::GraphStore,
-    ingestion::{ingest_text, ChunkDropStats, GraphIngestConfig, IngestConfig},
+    ingestion::{ChunkDropStats, GraphIngestConfig},
     iterative::retrieve_iterative,
-    meta_store::{MetaStore, SyncMeta},
+    meta_store::MetaStore,
     prompt::{build_chat_messages, ChatMessage},
     retriever::{retrieve_graph_anchored, retrieve_graph_only, retrieve_hybrid, RetrieveConfig},
     seed_json,
@@ -26,8 +26,11 @@ use crate::cli::{
 };
 use crate::config::{KwaaiNetConfig, RagConfig};
 use crate::display::*;
+use crate::rpc_client::{RpcClient, RpcError};
+use kwaai_rpc::v1::rag_note::Level as NoteLevel;
+use kwaai_rpc::v1::{client_frame::Body as Request, server_frame::Body as Reply};
 
-fn chunk_drop_stats_report(stats: &ChunkDropStats) -> (String, Option<String>) {
+pub(crate) fn chunk_drop_stats_report(stats: &ChunkDropStats) -> (String, Option<String>) {
     let warning = (stats.lost() > 0).then(|| {
         format!(
             "{} chunks lost their extraction and have no entities; see the warnings above",
@@ -62,10 +65,7 @@ fn parse_classify_method(s: &str) -> kwaai_rag::query_understand::ClassifyMethod
 }
 
 #[cfg(feature = "storage")]
-use crate::storage_rpc::{
-    http_delete_vectors, http_search_vectors, http_upload_vectors, rpc_delete_vectors,
-    rpc_search_vectors, rpc_upload_vectors,
-};
+use crate::storage_rpc::{http_search_vectors, rpc_search_vectors};
 
 pub async fn run(args: RagArgs) -> Result<()> {
     match args.action {
@@ -521,33 +521,41 @@ async fn cmd_init(
 
     #[cfg(feature = "storage")]
     {
+        // The daemon creates the KB (`rag_init`) and streams the status lines
+        // this command printed when it did the work itself; the result lines
+        // are printed here from its reply, in the same order.
+        let mut client = rag_writer().await?;
         print_box_header(&format!("RAG Init ({})", name));
 
-        // `init_kb` emits the two status lines the CLI used to print
-        // mid-function (the Ollama probe, and the recreate warning) via
-        // this callback. The remaining lines are printed from the
-        // outcome below; the only ordering change from the pre-refactor
-        // version is that "Embedding model OK" now lands just after
-        // init_kb returns rather than immediately after the probe, which
-        // puts it next to the other result lines it belongs with.
-        let outcome = init_kb(&name, embed_model, rag_dir, |msg| {
-            if msg.starts_with("Probing") {
-                print_info(msg);
-            } else {
-                print_warning(msg);
-            }
-        })
-        .await?;
+        let rag_dir = rag_dir
+            .map(|d| std::path::absolute(&d).with_context(|| format!("resolving {}", d.display())))
+            .transpose()?;
+        let mut reply = None;
+        client
+            .call_streaming(
+                Request::RagInit(kwaai_rpc::v1::RagInitRequest {
+                    kb: name.clone(),
+                    embed_model,
+                    rag_dir: rag_dir
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    notes: true,
+                }),
+                |b| match b {
+                    Reply::RagNote(n) => print_note(&n),
+                    Reply::RagInit(r) => reply = Some(r),
+                    _ => {}
+                },
+            )
+            .await
+            .map_err(rag_rpc_error)?;
+        let outcome = reply.context("the node sent no RagInitReply")?;
 
         print_success(&format!(
             "Embedding model OK ({} dimensions)",
             outcome.embed_dim
         ));
-        print_info(&format!(
-            "Knowledge base '{}':  {}",
-            name,
-            outcome.data_dir.display()
-        ));
+        print_info(&format!("Knowledge base '{}':  {}", name, outcome.data_dir));
 
         if outcome.already_initialised {
             print_success(&format!(
@@ -572,6 +580,163 @@ async fn cmd_init(
         }
         println!("  Later: kwaainet rag connect-eve <peer-id> --kb {name}  # outsource to Eve");
         Ok(())
+    }
+}
+
+// ── writes go through the daemon ──────────────────────────────────────────────
+//
+// While a node runs, its daemon is the only process that writes a knowledge
+// base: it keeps each local KB's vector index in memory, and a write made from
+// this process would leave that index stale until a restart. So every rag
+// command that changes a KB (init, ingest, delete-doc, destroy, sync,
+// reembed-vectors, graph chunk-tag, and rebuild's first three steps) is a
+// gRPC request to it; commands that only read open the KB here as before.
+// With no node running these commands fail with "node not running".
+
+/// Connect to the daemon that writes KBs, refusing one that predates it.
+pub(crate) async fn rag_writer() -> Result<RpcClient> {
+    let mut client = RpcClient::connect()
+        .await
+        .map_err(crate::rpc_client::fail)?;
+    let version = client.rag_api_version().await.map_err(rag_rpc_error)?;
+    if version < 1 {
+        return Err(crate::rpc_client::fail(RpcError::TooOld));
+    }
+    Ok(client)
+}
+
+/// A RAG op's failure as this command reports it. The daemon's own message
+/// for an op error is the text the command printed when it wrote the KB
+/// itself ("KB 'x' not initialised. Run: …"), so it is shown as it stands.
+pub(crate) fn rag_rpc_error(e: RpcError) -> anyhow::Error {
+    match e {
+        RpcError::Op { message, .. } => anyhow::anyhow!(message),
+        other => crate::rpc_client::fail(other),
+    }
+}
+
+/// Print one of the daemon's status lines the way this command printed it.
+pub(crate) fn print_note(n: &kwaai_rpc::v1::RagNote) {
+    match NoteLevel::try_from(n.level).unwrap_or(NoteLevel::Info) {
+        NoteLevel::Info => print_info(&n.text),
+        NoteLevel::Warning => print_warning(&n.text),
+        NoteLevel::Success => print_success(&n.text),
+        NoteLevel::Plain => println!("{}", n.text),
+    }
+}
+
+/// Resolves when the user interrupts the command (SIGINT, Ctrl-C). Never,
+/// if the handler cannot be installed: then SIGINT ends the process as it
+/// always did, and the daemon cancels the write when the session drops.
+pub(crate) async fn interrupted() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// End the process as SIGINT would have, once the daemon has cancelled the
+/// interrupted write: same exit status, no message, as when this command
+/// wrote the KB itself and SIGINT killed it.
+pub(crate) fn die_of_sigint() -> ! {
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{raise, signal, SigHandler, Signal};
+        // SAFETY: restoring the default disposition installs no handler code.
+        unsafe {
+            let _ = signal(Signal::SIGINT, SigHandler::SigDfl);
+        }
+        let _ = raise(Signal::SIGINT);
+    }
+    std::process::exit(130)
+}
+
+/// A KB's data directory and tenant id from config, read-only.
+pub(crate) fn kb_location(kb: &str) -> Result<(std::path::PathBuf, Option<String>)> {
+    let cfg = KwaaiNetConfig::load_or_create()?;
+    let rag = cfg
+        .get_rag_kb(kb)
+        .with_context(|| format!("KB '{kb}' not initialised (nothing to destroy)."))?;
+    Ok((rag.data_dir(), rag.tenant_id.clone()))
+}
+
+/// Remove a KB from config.yaml — the last step of a destroy, which the
+/// daemon takes once the KB's files are gone.
+pub(crate) fn forget_kb(kb: &str) -> Result<()> {
+    let mut cfg = KwaaiNetConfig::load_or_create()?;
+    cfg.remove_rag_kb(kb);
+    cfg.save()
+}
+
+/// The entity-extraction settings `rag ingest --extract-entities` and `rag
+/// sync --extract-entities` use: one worker, the defaults for the rest.
+#[cfg(feature = "storage")]
+pub(crate) fn entity_graph_config(
+    store: GraphStore,
+    inference_url: String,
+    model: String,
+) -> GraphIngestConfig {
+    GraphIngestConfig {
+        store: Arc::new(Mutex::new(store)),
+        inference_url,
+        inference_urls: vec![],
+        model,
+        workers: 1,
+        entity_types: vec![],
+        relation_types: vec![],
+        no_relations: false,
+        context_window: 1,
+        only_chunk_ids: None,
+        gliner_client: None,
+        entity_centric: false,
+        chunk_batch: 1,
+        ec_refine_threshold: 0.0,
+        ec_refine_budget: 50,
+        ec_refine_only: false,
+        validation_model: None,
+        validation_confidence_floor: 0.7,
+        validation_budget: 200,
+        extract_timeline: false,
+        axiomatic_threshold: 0.0,
+        relation_threshold_high: 0.0,
+        relation_threshold_low: 0.0,
+        drop_stats: Default::default(),
+    }
+}
+
+/// Run a reembed on the daemon, printing its notes and the per-batch
+/// `[ done/total]  uploaded=n` line on stderr as this command always did.
+/// `None` when the daemon found nothing to re-embed (a note said so).
+#[cfg(feature = "storage")]
+async fn reembed_through_daemon(
+    client: &mut RpcClient,
+    req: kwaai_rpc::v1::RagReembedRequest,
+) -> Result<Option<kwaai_rpc::v1::RagReembedReply>> {
+    let mut started = false;
+    let result = client
+        .rag_reembed(req, interrupted(), |b| match b {
+            Reply::RagNote(n) => print_note(&n),
+            Reply::RagProgress(p) => {
+                started = true;
+                if p.done > 0 {
+                    eprint!(
+                        "\r  [{:>4}/{}]  uploaded={}    ",
+                        p.done, p.total, p.vectors_uploaded
+                    );
+                }
+            }
+            _ => {}
+        })
+        .await;
+    match result {
+        Ok(reply) if started => {
+            eprintln!();
+            Ok(Some(reply))
+        }
+        Ok(_) => Ok(None),
+        Err(RpcError::Interrupted) => die_of_sigint(),
+        Err(e) => Err(rag_rpc_error(e)),
     }
 }
 
@@ -799,7 +964,7 @@ async fn cmd_ingest(
 
     #[cfg(feature = "storage")]
     {
-        let (rag_cfg, tenant_id) = load_rag_config_for(&kb)?;
+        let mut client = rag_writer().await?;
 
         let doc_name = doc_name.unwrap_or_else(|| {
             file.file_name()
@@ -807,9 +972,14 @@ async fn cmd_ingest(
                 .to_string_lossy()
                 .into_owned()
         });
+        let data = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
 
-        let text = document::extract_text(&file)?;
+        // The ontology library is a directory on this machine, so the
+        // choice is made here, before the upload; it lands in the KB's graph
+        // store, which the daemon neither caches nor serves queries from.
         if let Some((library, own_corpus)) = &ontology_select {
+            let (rag_cfg, tenant_id) = load_rag_config_for(&kb)?;
+            let text = document::extract_text(&file)?;
             select_document_ontology(
                 &rag_cfg,
                 tenant_id,
@@ -820,162 +990,72 @@ async fn cmd_ingest(
                 own_corpus.clone(),
             )?;
         }
-        print_info(&format!(
-            "Ingesting '{}' ({} chars, {} byte file)",
+        let doc_meta = doc_meta_path
+            .map(|p| load_doc_meta(&p))
+            .transpose()?
+            .unwrap_or_default();
+        let doc_schema_yaml = match doc_schema_path {
+            Some(path) => {
+                // Parsed here too, so a bad schema fails before the upload.
+                kwaai_rag::doc_schema::load_doc_schema(&path)?;
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?
+            }
+            None => String::new(),
+        };
+
+        let req = kwaai_rpc::v1::RagIngestRequest {
+            kb,
             doc_name,
-            text.chars().count(),
-            text.len()
-        ));
+            size: data.len() as u64,
+            options: Some(kwaai_rpc::v1::RagIngestOptions {
+                chunk_size: Some(chunk_size as u32),
+                chunk_overlap: Some(chunk_overlap as u32),
+                min_chunk_len: Some(min_chunk_len as u32),
+                chunk_strategy,
+                surr_mode,
+                doc_meta: doc_meta.into_iter().collect(),
+                doc_schema_yaml,
+                extract_entities,
+                inference_url: inference_url.unwrap_or_default(),
+                extraction_model,
+                sync: None,
+            }),
+            notes: true,
+        };
 
-        let embed = EmbedClient::new(rag_cfg.embed_url.clone(), Some(rag_cfg.embed_model.clone()));
-        let meta = MetaStore::open(&rag_cfg.data_dir(), tenant_id)?;
-
-        let mut cfg = IngestConfig::new(embed);
-        cfg.chunk_cfg.chunk_size = chunk_size;
-        cfg.chunk_cfg.chunk_overlap = chunk_overlap;
-        cfg.chunk_cfg.min_chunk_len = min_chunk_len;
-        cfg.chunk_cfg.strategy = parse_chunk_strategy(&chunk_strategy);
-        cfg.chunk_cfg.surr_mode = parse_surr_mode(&surr_mode);
-        cfg.bm25 = open_bm25(&rag_cfg, &meta, &kb);
-
-        if let Some(path) = doc_meta_path {
-            cfg.doc_meta = load_doc_meta(&path)?;
-            print_info(&format!("Doc-meta loaded: {} entries", cfg.doc_meta.len()));
-        }
-
-        let loaded_schema = prepare_document(
-            &rag_cfg,
-            tenant_id,
-            &doc_name,
-            &text,
-            doc_schema_path.as_deref(),
-            &mut |line| print_info(line),
-        )?;
-        cfg.doc_schema = loaded_schema.clone();
-
-        if extract_entities {
-            let infer_url = inference_url
-                .clone()
-                .unwrap_or_else(|| rag_cfg.inference_url.clone());
-            let store =
-                GraphStore::open(&rag_cfg.data_dir(), tenant_id).context("opening graph store")?;
-            cfg.graph = Some(GraphIngestConfig {
-                store: Arc::new(Mutex::new(store)),
-                inference_url: infer_url,
-                inference_urls: vec![],
-                model: extraction_model.clone(),
-                workers: 1,
-                entity_types: vec![],
-                relation_types: vec![],
-                no_relations: false,
-                context_window: 1,
-                only_chunk_ids: None,
-                gliner_client: None,
-                entity_centric: false,
-                chunk_batch: 1,
-                ec_refine_threshold: 0.0,
-                ec_refine_budget: 50,
-                ec_refine_only: false,
-                validation_model: None,
-                validation_confidence_floor: 0.7,
-                validation_budget: 200,
-                extract_timeline: false,
-                axiomatic_threshold: 0.0,
-                relation_threshold_high: 0.0,
-                relation_threshold_low: 0.0,
-                drop_stats: Default::default(),
-            });
-            print_info("Entity extraction enabled — knowledge graph will be updated");
-        }
-
-        let spinner = crate::progress::Spinner::start("Ingesting…");
-
-        let result = match rag_cfg.storage_url.as_deref() {
-            Some("local") => {
-                let vs = Arc::new(open_local_vs(&rag_cfg.data_dir())?);
-                ingest_text(
-                    &cfg,
-                    &meta,
-                    &doc_name,
-                    &text,
-                    move |vectors| {
-                        let vs = vs.clone();
-                        Box::pin(async move { vs.upload(tenant_id, &vectors).await })
-                            as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>
-                    },
-                    Some(|done: usize, total: usize| {
-                        let _ = (done, total);
-                    }),
-                )
-                .await?
-            }
-            Some(url) => {
-                let http = reqwest::Client::new();
-                let url = url.to_string();
-                ingest_text(
-                    &cfg,
-                    &meta,
-                    &doc_name,
-                    &text,
-                    move |vectors| {
-                        let http = http.clone();
-                        let url = url.clone();
-                        Box::pin(async move {
-                            http_upload_vectors(&http, &url, tenant_id, vectors).await
-                        })
-                            as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>
-                    },
-                    Some(|done: usize, total: usize| {
-                        let _ = (done, total);
-                    }),
-                )
-                .await?
-            }
-            None => {
-                let eve_peer_id = eve_peer_id(&rag_cfg)?;
-                let (client, _) = crate::vpk::p2p_connect().await?;
-                let client = Arc::new(tokio::sync::Mutex::new(client));
-                ingest_text(
-                    &cfg,
-                    &meta,
-                    &doc_name,
-                    &text,
-                    move |vectors| {
-                        let client = client.clone();
-                        Box::pin(async move {
-                            let guard = client.lock().await;
-                            rpc_upload_vectors(&*guard, &eve_peer_id, tenant_id, vectors).await
-                        })
-                            as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>
-                    },
-                    Some(|done: usize, total: usize| {
-                        let _ = (done, total);
-                    }),
-                )
-                .await?
-            }
+        // The daemon's notes are the lines this command printed while it
+        // extracted and prepared the document; the spinner starts when the
+        // daemon starts embedding, as it did here.
+        let mut spinner: Option<crate::progress::Spinner> = None;
+        let result = client
+            .rag_ingest(req, &data, interrupted(), |b| match b {
+                Reply::RagNote(n) => print_note(&n),
+                Reply::RagProgress(p)
+                    if p.phase == kwaai_rpc::v1::rag_progress::RagPhase::Embedding as i32
+                        && spinner.is_none() =>
+                {
+                    spinner = Some(crate::progress::Spinner::start("Ingesting…"));
+                }
+                _ => {}
+            })
+            .await;
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(RpcError::Interrupted) => die_of_sigint(),
+            Err(e) => return Err(rag_rpc_error(e)),
         };
 
         spinner
+            .unwrap_or_else(|| crate::progress::Spinner::start("Ingesting…"))
             .finish(&format!(
                 "✓ Ingested {} chunks  •  {} vectors uploaded",
-                result.chunks_ingested, result.vectors_uploaded
+                reply.chunks_ingested, reply.vectors_uploaded
             ))
             .await;
-
-        if let Some(graph_cfg) = cfg.graph.as_ref() {
-            print_chunk_drop_stats(&graph_cfg.drop_stats);
+        for n in &reply.notes {
+            print_note(n);
         }
-
-        // After ingest: inject entity seeds from index sections.
-        if let Some(ref schema) = loaded_schema {
-            if schema.has_index_seeds() {
-                let embed =
-                    EmbedClient::new(rag_cfg.embed_url.clone(), Some(rag_cfg.embed_model.clone()));
-                inject_index_seeds(&text, schema, &rag_cfg, tenant_id, &embed).await;
-            }
-        }
-
         Ok(())
     }
 }
@@ -1015,12 +1095,19 @@ fn extract_section_text<'a>(full_text: &'a str, pattern: &str) -> Option<&'a str
     start_byte.map(|s| &full_text[s..end_byte.min(full_text.len())])
 }
 
-async fn inject_index_seeds(
+/// Add the entries of the schema's index-seed sections to the graph as
+/// entity seeds.
+///
+/// `note` receives the status lines `rag ingest` prints after its result:
+/// the daemon, which runs this now, returns them to the client.
+#[cfg(feature = "storage")]
+pub(crate) async fn inject_index_seeds(
     full_text: &str,
     schema: &kwaai_rag::doc_schema::DocSchema,
     rag_cfg: &crate::config::RagConfig,
     tenant_id: Uuid,
     embed: &EmbedClient,
+    note: &mut (dyn FnMut(NoteLevel, String) + Send),
 ) {
     use kwaai_rag::graph::{entity_id, EntityNode, GraphStore};
 
@@ -1031,10 +1118,13 @@ async fn inject_index_seeds(
         let section_text = match extract_section_text(full_text, &sec.pattern) {
             Some(t) => t,
             None => {
-                print_warning(&format!(
-                    "Index seeds: section '{}' not found in document text",
-                    sec.pattern
-                ));
+                note(
+                    NoteLevel::Warning,
+                    format!(
+                        "Index seeds: section '{}' not found in document text",
+                        sec.pattern
+                    ),
+                );
                 continue;
             }
         };
@@ -1044,18 +1134,24 @@ async fn inject_index_seeds(
             continue;
         }
 
-        print_info(&format!(
-            "Index seeds: found {} entries in '{}' section",
-            seeds.len(),
-            sec.pattern
-        ));
+        note(
+            NoteLevel::Info,
+            format!(
+                "Index seeds: found {} entries in '{}' section",
+                seeds.len(),
+                sec.pattern
+            ),
+        );
 
         // Embed all seed names in one batch
         let names: Vec<&str> = seeds.iter().map(|(n, _)| n.as_str()).collect();
         let embeddings = match embed.embed_batch(&names).await {
             Ok(e) => e,
             Err(e) => {
-                print_warning(&format!("Index seed embedding failed: {e}"));
+                note(
+                    NoteLevel::Warning,
+                    format!("Index seed embedding failed: {e}"),
+                );
                 continue;
             }
         };
@@ -1063,7 +1159,10 @@ async fn inject_index_seeds(
         let store = match GraphStore::open(&rag_cfg.data_dir(), tenant_id) {
             Ok(s) => s,
             Err(e) => {
-                print_warning(&format!("Could not open graph store for index seeds: {e}"));
+                note(
+                    NoteLevel::Warning,
+                    format!("Could not open graph store for index seeds: {e}"),
+                );
                 continue;
             }
         };
@@ -1099,9 +1198,12 @@ async fn inject_index_seeds(
     }
 
     if total_added > 0 {
-        print_success(&format!(
-            "Index seeds: injected {total_added} entity seeds into graph ({total_skipped} skipped)"
-        ));
+        note(
+            NoteLevel::Success,
+            format!(
+                "Index seeds: injected {total_added} entity seeds into graph ({total_skipped} skipped)"
+            ),
+        );
     }
 }
 
@@ -2654,6 +2756,7 @@ async fn cmd_delete_doc(name: String, yes: bool, kb: String) -> Result<()> {
 
     #[cfg(feature = "storage")]
     {
+        let mut client = rag_writer().await?;
         if !yes {
             print!("  Delete '{name}' from the knowledge base? [y/N] ");
             io::stdout().flush().ok();
@@ -2665,44 +2768,34 @@ async fn cmd_delete_doc(name: String, yes: bool, kb: String) -> Result<()> {
             }
         }
 
-        let (rag_cfg, tenant_id) = load_rag_config_for(&kb)?;
-        let meta = MetaStore::open(&rag_cfg.data_dir(), tenant_id)?;
-
-        let ids = meta.delete_doc(&name)?;
-        if ids.is_empty() {
-            print_warning(&format!("Document '{name}' not found."));
-            return Ok(());
-        }
-
-        // Best-effort: on failure the count drift makes the next
-        // open_backfilled rebuild the index without the deleted doc.
-        if let Ok(idx) = BM25Index::open(&rag_cfg.data_dir(), tenant_id) {
-            let _ = idx.delete_doc(&name);
-        }
-
-        match rag_cfg.storage_url.as_deref() {
-            Some("local") => {
-                let vs = open_local_vs(&rag_cfg.data_dir())?;
-                vs.delete(tenant_id, &ids)
-                    .await
-                    .context("deleting vectors from local store")?;
+        // `rag_delete` removes the chunks, the keyword-index entries and the
+        // vectors (local or on the KB's Eve) in one op.
+        let replies = client
+            .call(Request::RagDelete(kwaai_rpc::v1::RagDeleteRequest {
+                kb,
+                doc_name: name.clone(),
+            }))
+            .await;
+        let replies = match replies {
+            Ok(r) => r,
+            Err(RpcError::Op { code, message })
+                if code == kwaai_rpc::v1::error::Code::NotFound
+                    && message.contains("is not in KB") =>
+            {
+                print_warning(&format!("Document '{name}' not found."));
+                return Ok(());
             }
-            Some(url) => {
-                let http = reqwest::Client::new();
-                http_delete_vectors(&http, url, tenant_id, ids.clone())
-                    .await
-                    .context("deleting vectors from Eve (HTTP)")?;
-            }
-            None => {
-                let ep = eve_peer_id(&rag_cfg)?;
-                let (client, _) = crate::vpk::p2p_connect().await?;
-                rpc_delete_vectors(&client, &ep, tenant_id, ids.clone())
-                    .await
-                    .context("deleting vectors from Eve (P2P)")?;
-            }
-        }
+            Err(e) => return Err(rag_rpc_error(e)),
+        };
+        let removed = replies
+            .into_iter()
+            .find_map(|b| match b {
+                Reply::RagDelete(r) => Some(r.chunks_deleted),
+                _ => None,
+            })
+            .context("the node sent no RagDeleteReply")?;
 
-        print_success(&format!("Deleted '{name}' ({} chunks removed)", ids.len()));
+        print_success(&format!("Deleted '{name}' ({removed} chunks removed)"));
         Ok(())
     }
 }
@@ -2743,7 +2836,7 @@ pub(crate) fn load_rag_config_for(kb: &str) -> Result<(RagConfig, Uuid)> {
     Ok((rag, tenant_id))
 }
 
-fn eve_peer_id(rag: &RagConfig) -> Result<PeerId> {
+pub(crate) fn eve_peer_id(rag: &RagConfig) -> Result<PeerId> {
     rag.eve_peer_id
         .as_deref()
         .context("no Eve configured — run: kwaainet rag connect-eve <peer-id>")?
@@ -2757,38 +2850,14 @@ pub(crate) fn open_local_vs(data_dir: &std::path::Path) -> Result<kwaai_storage:
     Ok(kwaai_storage::VectorStore::new(db))
 }
 
-/// Fire-and-forget vector delete used by sync — errors are logged, not fatal.
-#[cfg(feature = "storage")]
-async fn sync_delete_vectors(rag_cfg: &RagConfig, tenant_id: uuid::Uuid, ids: Vec<i64>) {
-    match rag_cfg.storage_url.as_deref() {
-        Some("local") => {
-            if let Ok(vs) = open_local_vs(&rag_cfg.data_dir()) {
-                let _ = vs.delete(tenant_id, &ids).await;
-            }
-        }
-        Some(url) => {
-            let http = reqwest::Client::new();
-            let _ = crate::storage_rpc::http_delete_vectors(&http, url, tenant_id, ids).await;
-        }
-        None => {
-            if let Ok(ep) = eve_peer_id(rag_cfg) {
-                if let Ok((client, _)) = crate::vpk::p2p_connect().await {
-                    let _ =
-                        crate::storage_rpc::rpc_delete_vectors(&client, &ep, tenant_id, ids).await;
-                }
-            }
-        }
-    };
-}
-
-fn parse_surr_mode(s: &str) -> kwaai_rag::chunker::SurrMode {
+pub(crate) fn parse_surr_mode(s: &str) -> kwaai_rag::chunker::SurrMode {
     match s.to_lowercase().as_str() {
         "full" => kwaai_rag::chunker::SurrMode::Full,
         _ => kwaai_rag::chunker::SurrMode::Truncated,
     }
 }
 
-fn parse_chunk_strategy(s: &str) -> kwaai_rag::chunker::ChunkStrategy {
+pub(crate) fn parse_chunk_strategy(s: &str) -> kwaai_rag::chunker::ChunkStrategy {
     match s.to_lowercase().as_str() {
         "paragraph" => kwaai_rag::chunker::ChunkStrategy::Paragraph,
         _ => kwaai_rag::chunker::ChunkStrategy::Character,
@@ -3105,13 +3174,9 @@ async fn cmd_rebuild(
 }
 
 async fn cmd_destroy(yes: bool, kb: String) -> Result<()> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
-    let rag = cfg
-        .get_rag_kb(&kb)
-        .with_context(|| format!("KB '{kb}' not initialised (nothing to destroy)."))?;
-
-    let data_dir = rag.data_dir();
-    let tenant_id = rag.tenant_id.as_deref().unwrap_or("<unknown>");
+    let mut client = rag_writer().await?;
+    let (data_dir, tenant_id) = kb_location(&kb)?;
+    let tenant_id = tenant_id.unwrap_or_else(|| "<unknown>".to_string());
 
     print_box_header(&format!("RAG Destroy ({})", kb));
     println!("  Knowledge base: {}", data_dir.display());
@@ -3131,14 +3196,15 @@ async fn cmd_destroy(yes: bool, kb: String) -> Result<()> {
         }
     }
 
-    if data_dir.exists() {
-        std::fs::remove_dir_all(&data_dir)
-            .with_context(|| format!("deleting {}", data_dir.display()))?;
-    }
-
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.remove_rag_kb(&kb);
-    cfg.save()?;
+    // The daemon closes the KB's cached index, removes its directory and
+    // drops it from config (`rag_destroy`); it refuses while a write into
+    // the KB is in flight.
+    client
+        .call(Request::RagDestroy(kwaai_rpc::v1::RagDestroyRequest {
+            kb: kb.clone(),
+        }))
+        .await
+        .map_err(rag_rpc_error)?;
 
     print_success(&format!("Knowledge base '{}' destroyed.", kb));
     println!("  Run  kwaainet rag init --kb {kb}  to start fresh.");
@@ -3153,12 +3219,12 @@ async fn cmd_reembed_vectors(embed_url: Option<String>, kb: String) -> Result<()
 
     #[cfg(feature = "storage")]
     {
+        let mut client = rag_writer().await?;
         print_box_header(&format!("RAG Reembed Vectors ({})", kb));
 
-        let (rag_cfg, tenant_id) = load_rag_config_for(&kb)?;
-
         // Resolve p2p:// / mux:// → local HTTP proxy via ollama_proxy, so embedding
-        // can run on a remote GPU node instead of local CPU Ollama.
+        // can run on a remote GPU node instead of local CPU Ollama. The proxy
+        // lives in this process, on loopback, for as long as the reembed runs.
         let mut _proxy_handles: Vec<tokio::task::JoinHandle<()>> = vec![];
         let embed_url = match embed_url {
             Some(url) if url.starts_with("p2p://") || url.starts_with("mux://") => {
@@ -3176,105 +3242,21 @@ async fn cmd_reembed_vectors(embed_url: Option<String>, kb: String) -> Result<()
             other => other,
         };
 
-        let embed = EmbedClient::new(embed_url, Some(rag_cfg.embed_model.clone()));
-        let meta = MetaStore::open(&rag_cfg.data_dir(), tenant_id).context("opening meta store")?;
-
-        let chunks = meta.all_chunks().context("loading chunks")?;
-        let total = chunks.len();
-        println!("  Chunks to re-embed: {total}");
-        if total == 0 {
-            println!("  Nothing to re-embed — run `rag ingest` first.\n");
+        let req = kwaai_rpc::v1::RagReembedRequest {
+            kb,
+            embed_url: embed_url.unwrap_or_default(),
+            target: kwaai_rpc::v1::rag_reembed_request::Target::RagReembedAll as i32,
+            max_tags: 0,
+            notes: true,
+        };
+        let Some(reply) = reembed_through_daemon(&mut client, req).await? else {
             return Ok(());
-        }
-
-        // Open the store once, outside the batch loop — re-opening it per batch
-        // would re-run its full index rebuild every time (O(n^2) over a whole-KB
-        // re-embed). TenantManager and VectorStore must share this exact same
-        // StorageDb handle (StorageDb::clone is a cheap Arc clone that shares the
-        // in-memory index map) — restoring the tenant on a separately-opened
-        // handle would leave the VectorStore's own copy of the index none the
-        // wiser, and every upload would still fail with "tenant not found".
-        let local_vs = if rag_cfg.storage_url.as_deref() == Some("local") {
-            let db = kwaai_storage::StorageDb::open(&rag_cfg.data_dir())
-                .context("opening local vector store")?;
-            let tm = kwaai_storage::TenantManager::new(db.clone());
-
-            // If the vector store was (re)created fresh (e.g. after a backend
-            // change), its tenant record won't exist yet even though chunk/graph
-            // data survived — restore it under the same tenant_id so uploads
-            // below don't fail with "tenant not found".
-            if tm.get(tenant_id).await?.is_none() {
-                print_info("Tenant record missing from vector store — restoring it.");
-                let local_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
-                tm.create_with_id(
-                    tenant_id,
-                    &local_peer_id.to_base58(),
-                    0,
-                    Some(&format!("kwaai-rag/{kb}")),
-                    rag_cfg.embed_dim,
-                )
-                .await
-                .context("restoring tenant record")?;
-            }
-            Some(kwaai_storage::VectorStore::new(db))
-        } else {
-            None
-        };
-        let http_client = matches!(rag_cfg.storage_url.as_deref(), Some(url) if url != "local")
-            .then(reqwest::Client::new);
-        let p2p_client = if rag_cfg.storage_url.is_none() {
-            Some(crate::vpk::p2p_connect().await?.0)
-        } else {
-            None
         };
 
-        const BATCH: usize = 32;
-        let mut uploaded_total = 0usize;
-        let batches: Vec<&[(i64, kwaai_rag::meta_store::ChunkMeta)]> =
-            chunks.chunks(BATCH).collect();
-        let n_batches = batches.len();
-
-        for (bi, batch) in batches.into_iter().enumerate() {
-            let texts: Vec<&str> = batch.iter().map(|(_, m)| m.text.as_str()).collect();
-            let embeddings = embed
-                .embed_batch(&texts)
-                .await
-                .with_context(|| format!("embedding batch {}/{n_batches}", bi + 1))?;
-            let vectors: Vec<(i64, Vec<f32>)> = batch
-                .iter()
-                .zip(embeddings)
-                .map(|((cid, _), emb)| (*cid, emb))
-                .collect();
-
-            let n = match rag_cfg.storage_url.as_deref() {
-                Some("local") => {
-                    local_vs
-                        .as_ref()
-                        .unwrap()
-                        .upload(tenant_id, &vectors)
-                        .await?
-                }
-                Some(url) => {
-                    http_upload_vectors(http_client.as_ref().unwrap(), url, tenant_id, vectors)
-                        .await?
-                }
-                None => {
-                    let ep = eve_peer_id(&rag_cfg)?;
-                    rpc_upload_vectors(p2p_client.as_ref().unwrap(), &ep, tenant_id, vectors)
-                        .await?
-                }
-            };
-            uploaded_total += n;
-
-            let done = (bi + 1) * BATCH;
-            eprint!(
-                "\r  [{:>4}/{total}]  uploaded={uploaded_total}    ",
-                done.min(total)
-            );
-        }
-        eprintln!();
-
-        print_success(&format!("Re-embedded {uploaded_total} chunk vectors."));
+        print_success(&format!(
+            "Re-embedded {} chunk vectors.",
+            reply.vectors_uploaded
+        ));
         println!(
             "  Graph and chunk metadata were left untouched — only the vector index was rebuilt.\n"
         );
@@ -3316,6 +3298,7 @@ async fn cmd_sync(
         if !folder.is_dir() {
             bail!("'{}' is not a directory", folder.display());
         }
+        let mut client = rag_writer().await?;
 
         print_box_header(&format!("RAG Sync: {}", folder.display()));
         if watch {
@@ -3334,27 +3317,22 @@ async fn cmd_sync(
             std::collections::HashMap::new()
         };
 
-        let chunk_cfg = kwaai_rag::chunker::ChunkConfig {
-            chunk_size,
-            chunk_overlap,
-            min_chunk_len,
-            strategy: parse_chunk_strategy(&chunk_strategy),
-            surr_mode: parse_surr_mode(&surr_mode),
+        let options = kwaai_rpc::v1::RagIngestOptions {
+            chunk_size: Some(chunk_size as u32),
+            chunk_overlap: Some(chunk_overlap as u32),
+            min_chunk_len: Some(min_chunk_len as u32),
+            chunk_strategy,
+            surr_mode,
+            doc_meta: doc_meta.into_iter().collect(),
+            doc_schema_yaml: String::new(),
+            extract_entities,
+            inference_url: inference_url.unwrap_or_default(),
+            extraction_model,
+            sync: None,
         };
 
         loop {
-            let result = run_sync_pass(
-                &folder,
-                &exts,
-                delete,
-                &kb,
-                &chunk_cfg,
-                extract_entities,
-                inference_url.clone(),
-                extraction_model.clone(),
-                doc_meta.clone(),
-            )
-            .await?;
+            let result = run_sync_pass(&mut client, &folder, &exts, delete, &kb, &options).await?;
 
             let SyncResult {
                 ingested,
@@ -3387,39 +3365,26 @@ struct SyncResult {
     skipped: usize,
 }
 
+/// One sync pass, through the daemon: `rag_sync` plans it from the files on
+/// this machine's disk, each new or changed file is uploaded as an ingest
+/// that replaces its earlier copy, and a second `rag_sync` removes the
+/// documents whose files have gone (with `--delete`).
 #[cfg(feature = "storage")]
-#[allow(clippy::too_many_arguments)]
 async fn run_sync_pass(
+    client: &mut RpcClient,
     folder: &std::path::Path,
     exts: &[String],
     delete: bool,
     kb: &str,
-    chunk_cfg: &kwaai_rag::chunker::ChunkConfig,
-    extract_entities: bool,
-    inference_url: Option<String>,
-    extraction_model: String,
-    doc_meta: std::collections::HashMap<String, String>,
+    options: &kwaai_rpc::v1::RagIngestOptions,
 ) -> Result<SyncResult> {
+    use kwaai_rpc::v1::{rag_sync_reply::Action, RagSyncFile, RagSyncReply, RagSyncRequest};
     use std::time::UNIX_EPOCH;
-
-    let (rag_cfg, tenant_id) = load_rag_config_for(kb)?;
-    let meta = MetaStore::open(&rag_cfg.data_dir(), tenant_id)?;
-    let bm25 = open_bm25(&rag_cfg, &meta, kb);
 
     // Discover all matching files under the folder.
     let mut disk_files: Vec<(String, std::path::PathBuf)> = Vec::new();
     collect_files(folder, folder, exts, &mut disk_files)?;
-    let disk_set: std::collections::HashSet<String> =
-        disk_files.iter().map(|(n, _)| n.clone()).collect();
-
-    let mut result = SyncResult {
-        ingested: 0,
-        updated: 0,
-        deleted: 0,
-        skipped: 0,
-    };
-
-    // Determine which docs to ingest/update.
+    let mut files = Vec::with_capacity(disk_files.len());
     for (doc_name, path) in &disk_files {
         let file_meta = std::fs::metadata(path)?;
         let mtime_secs = file_meta
@@ -3428,168 +3393,103 @@ async fn run_sync_pass(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let file_size = file_meta.len();
+        files.push(RagSyncFile {
+            doc_name: doc_name.clone(),
+            file_path: path.to_string_lossy().into_owned(),
+            mtime_secs,
+            file_size: file_meta.len(),
+        });
+    }
 
-        let needs_ingest = match meta.get_sync_meta(doc_name)? {
-            None => true,
-            Some(prev) => prev.mtime_secs != mtime_secs || prev.file_size != file_size,
-        };
+    let sync_reply = |replies: Vec<Reply>| {
+        replies
+            .into_iter()
+            .find_map(|b| match b {
+                Reply::RagSync(r) => Some(r),
+                _ => None,
+            })
+            .context("the node sent no RagSyncReply")
+    };
+    let plan: RagSyncReply = sync_reply(
+        client
+            .call(Request::RagSync(RagSyncRequest {
+                kb: kb.to_string(),
+                files: files.clone(),
+                apply_deletes: false,
+            }))
+            .await
+            .map_err(rag_rpc_error)?,
+    )?;
 
-        if !needs_ingest {
+    let mut result = SyncResult {
+        ingested: 0,
+        updated: 0,
+        deleted: 0,
+        skipped: 0,
+    };
+
+    for (file, planned) in files.iter().zip(plan.planned) {
+        let action = Action::try_from(planned.action).unwrap_or(Action::RagSyncIngest);
+        if action == Action::RagSyncSkip {
             result.skipped += 1;
             continue;
         }
-
-        let is_update = meta.get_sync_meta(doc_name)?.is_some();
-
-        // Re-ingest: delete old vectors first if updating.
-        if is_update {
-            let old_ids = meta.delete_doc(doc_name)?;
-            if !old_ids.is_empty() {
-                sync_delete_vectors(&rag_cfg, tenant_id, old_ids).await;
+        let data = match std::fs::read(&file.file_path) {
+            Ok(d) if !d.is_empty() => d,
+            Ok(_) => {
+                print_warning(&format!("Skipping '{}': empty file", file.file_path));
+                result.skipped += 1;
+                continue;
             }
-            meta.delete_sync_meta(doc_name)?;
-            if let Some(ref idx) = bm25 {
-                let _ = idx.delete_doc(doc_name);
-            }
-        }
-
-        // Ingest the file.
-        let text = match document::extract_text(path) {
-            Ok(t) => t,
             Err(e) => {
-                print_warning(&format!("Skipping '{}': {e}", path.display()));
+                print_warning(&format!("Skipping '{}': {e}", file.file_path));
                 result.skipped += 1;
                 continue;
             }
         };
-
-        let embed = EmbedClient::new(rag_cfg.embed_url.clone(), Some(rag_cfg.embed_model.clone()));
-        let mut ingest_cfg = IngestConfig::new(embed);
-        ingest_cfg.chunk_cfg = chunk_cfg.clone();
-        ingest_cfg.doc_meta = doc_meta.clone();
-        ingest_cfg.bm25 = bm25.clone();
-
-        if extract_entities {
-            let infer_url = inference_url
-                .clone()
-                .unwrap_or_else(|| rag_cfg.inference_url.clone());
-            if let Ok(store) = GraphStore::open(&rag_cfg.data_dir(), tenant_id) {
-                ingest_cfg.graph = Some(GraphIngestConfig {
-                    store: Arc::new(Mutex::new(store)),
-                    inference_url: infer_url,
-                    inference_urls: vec![],
-                    model: extraction_model.clone(),
-                    workers: 1,
-                    entity_types: vec![],
-                    relation_types: vec![],
-                    no_relations: false,
-                    context_window: 1,
-                    only_chunk_ids: None,
-                    gliner_client: None,
-                    entity_centric: false,
-                    chunk_batch: 1,
-                    ec_refine_threshold: 0.0,
-                    ec_refine_budget: 50,
-                    ec_refine_only: false,
-                    validation_model: None,
-                    validation_confidence_floor: 0.7,
-                    validation_budget: 200,
-                    extract_timeline: false,
-                    axiomatic_threshold: 0.0,
-                    relation_threshold_high: 0.0,
-                    relation_threshold_low: 0.0,
-                    drop_stats: Default::default(),
-                });
-            }
-        }
-
-        let ingest_result = match rag_cfg.storage_url.as_deref() {
-            Some("local") => {
-                let vs = Arc::new(open_local_vs(&rag_cfg.data_dir())?);
-                ingest_text(
-                    &ingest_cfg,
-                    &meta,
-                    doc_name,
-                    &text,
-                    move |vectors| {
-                        let vs = vs.clone();
-                        Box::pin(async move { vs.upload(tenant_id, &vectors).await })
-                            as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>
-                    },
-                    None::<fn(usize, usize)>,
-                )
-                .await?
-            }
-            Some(url) => {
-                let http = reqwest::Client::new();
-                let url = url.to_string();
-                ingest_text(
-                    &ingest_cfg,
-                    &meta,
-                    doc_name,
-                    &text,
-                    move |vectors| {
-                        let h = http.clone();
-                        let u = url.clone();
-                        Box::pin(async move {
-                            crate::storage_rpc::http_upload_vectors(&h, &u, tenant_id, vectors)
-                                .await
-                        })
-                            as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>
-                    },
-                    None::<fn(usize, usize)>,
-                )
-                .await?
-            }
-            None => {
-                let ep = eve_peer_id(&rag_cfg)?;
-                let (client, _) = crate::vpk::p2p_connect().await?;
-                let client = Arc::new(tokio::sync::Mutex::new(client));
-                ingest_text(
-                    &ingest_cfg,
-                    &meta,
-                    doc_name,
-                    &text,
-                    move |vectors| {
-                        let c = client.clone();
-                        Box::pin(async move {
-                            let guard = c.lock().await;
-                            crate::storage_rpc::rpc_upload_vectors(&*guard, &ep, tenant_id, vectors)
-                                .await
-                        })
-                            as Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>
-                    },
-                    None::<fn(usize, usize)>,
-                )
-                .await?
-            }
+        let mut file_options = options.clone();
+        file_options.sync = Some(file.clone());
+        let req = kwaai_rpc::v1::RagIngestRequest {
+            kb: kb.to_string(),
+            doc_name: file.doc_name.clone(),
+            size: data.len() as u64,
+            options: Some(file_options),
+            notes: true,
         };
-
-        if let Some(graph_cfg) = ingest_cfg.graph.as_ref() {
-            print_chunk_drop_stats(&graph_cfg.drop_stats);
+        let reply = match client
+            .rag_ingest(req, &data, interrupted(), |b| {
+                if let Reply::RagNote(n) = b {
+                    print_note(&n)
+                }
+            })
+            .await
+        {
+            Ok(reply) => reply,
+            Err(RpcError::Op { message, .. })
+                if message.starts_with(crate::grpc_server::RAG_EXTRACT_FAILED) =>
+            {
+                let why = &message[crate::grpc_server::RAG_EXTRACT_FAILED.len()..];
+                print_warning(&format!("Skipping '{}': {why}", file.file_path));
+                result.skipped += 1;
+                continue;
+            }
+            Err(RpcError::Interrupted) => die_of_sigint(),
+            Err(e) => return Err(rag_rpc_error(e)),
+        };
+        for n in &reply.notes {
+            print_note(n);
         }
 
-        // Record sync state.
-        meta.put_sync_meta(
-            doc_name,
-            &SyncMeta {
-                file_path: path.to_string_lossy().into_owned(),
-                mtime_secs,
-                file_size,
-            },
-        )?;
-
-        if is_update {
+        if action == Action::RagSyncUpdate {
             println!(
                 "  ↺ updated  '{}' ({} chunks)",
-                doc_name, ingest_result.chunks_ingested
+                file.doc_name, reply.chunks_ingested
             );
             result.updated += 1;
         } else {
             println!(
                 "  + ingested '{}' ({} chunks)",
-                doc_name, ingest_result.chunks_ingested
+                file.doc_name, reply.chunks_ingested
             );
             result.ingested += 1;
         }
@@ -3597,20 +3497,18 @@ async fn run_sync_pass(
 
     // Delete KB entries whose source files are gone.
     if delete {
-        for (doc_name, sync) in meta.all_sync_metas()? {
-            if disk_set.contains(&doc_name) {
-                continue;
-            }
-            // File no longer on disk — remove from KB.
-            let old_ids = meta.delete_doc(&doc_name)?;
-            meta.delete_sync_meta(&doc_name)?;
-            if !old_ids.is_empty() {
-                sync_delete_vectors(&rag_cfg, tenant_id, old_ids).await;
-            }
-            if let Some(ref idx) = bm25 {
-                let _ = idx.delete_doc(&doc_name);
-            }
-            println!("  - deleted  '{}' (source: {})", doc_name, sync.file_path);
+        let gone: RagSyncReply = sync_reply(
+            client
+                .call(Request::RagSync(RagSyncRequest {
+                    kb: kb.to_string(),
+                    files,
+                    apply_deletes: true,
+                }))
+                .await
+                .map_err(rag_rpc_error)?,
+        )?;
+        for d in gone.deleted {
+            println!("  - deleted  '{}' (source: {})", d.doc_name, d.file_path);
             result.deleted += 1;
         }
     }
@@ -4925,106 +4823,27 @@ async fn cmd_graph(action: GraphAction, kb: String) -> Result<()> {
                 max_tags,
                 restore,
             } => {
+                // Chunk vectors change, so the daemon does the work
+                // (`rag_reembed`): its cached index must see them.
+                let mut client = rag_writer().await?;
                 let mode_label = if restore { "Restore" } else { "Chunk-Tag" };
                 print_box_header(&format!("Graph {} ({})", mode_label, kb));
-                let embed_url_str = embed_url.as_deref().unwrap_or("");
-                let embed = EmbedClient::new(
-                    if embed_url_str.is_empty() {
-                        None
-                    } else {
-                        Some(embed_url_str.to_string())
-                    },
-                    Some(rag_cfg.embed_model.clone()),
-                );
-                let graph = GraphStore::open(&rag_cfg.data_dir(), tenant_id)
-                    .context("opening graph store")?;
-                let meta = MetaStore::open(&rag_cfg.data_dir(), tenant_id)
-                    .context("opening meta store")?;
-
-                // Build (chunk_id, tag_prefix) pairs: up to max_tags entities per chunk.
-                let mut pairs = graph.chunk_entity_tag_prefixes(max_tags);
-                pairs.sort_by_key(|(cid, _)| *cid);
-                let total = pairs.len();
-                println!("  Chunks linked to entities: {total}");
-
-                if total == 0 {
-                    println!("  Nothing to tag — run `rag graph build` first.\n");
-                    return Ok(());
-                }
-
-                // Collect all chunk IDs and resolve texts from MetaStore.
-                let ids: Vec<i64> = pairs.iter().map(|(cid, _)| *cid).collect();
-                let metas = meta.get_chunks(&ids).context("reading chunk metadata")?;
-
-                // Build embed texts: tagged or raw depending on --restore.
-                let tagged: Vec<(i64, String)> = pairs
-                    .iter()
-                    .zip(metas.iter())
-                    .filter_map(|((cid, entity_name), opt_meta)| {
-                        let m = opt_meta.as_ref()?;
-                        let text = if restore {
-                            m.text.clone()
-                        } else {
-                            format!("[{entity_name}] {}", m.text)
-                        };
-                        Some((*cid, text))
-                    })
-                    .collect();
-
-                let found = tagged.len();
-                let missing = total - found;
-                if missing > 0 {
-                    println!("  Chunks missing from meta store (skipped): {missing}");
-                }
-                let action_verb = if restore { "Restoring" } else { "Tagging" };
-                if restore {
-                    println!("  {action_verb} and re-embedding {found} chunks…\n");
+                let target = if restore {
+                    kwaai_rpc::v1::rag_reembed_request::Target::RagReembedEntityRestore
                 } else {
-                    println!("  {action_verb} and re-embedding {found} chunks (up to {max_tags} entity tags each)…\n");
-                }
-
-                // Embed and upload in batches of 32.
-                const BATCH: usize = 32;
-                let mut uploaded_total = 0usize;
-                let batches: Vec<&[(i64, String)]> = tagged.chunks(BATCH).collect();
-                let n_batches = batches.len();
-
-                for (bi, batch) in batches.into_iter().enumerate() {
-                    let texts: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
-                    let embeddings = embed
-                        .embed_batch(&texts)
-                        .await
-                        .with_context(|| format!("embedding batch {}/{n_batches}", bi + 1))?;
-                    let vectors: Vec<(i64, Vec<f32>)> = batch
-                        .iter()
-                        .zip(embeddings)
-                        .map(|((cid, _), emb)| (*cid, emb))
-                        .collect();
-
-                    let n = match rag_cfg.storage_url.as_deref() {
-                        Some("local") => {
-                            let vs = open_local_vs(&rag_cfg.data_dir())?;
-                            vs.upload(tenant_id, &vectors).await?
-                        }
-                        Some(url) => {
-                            let http = reqwest::Client::new();
-                            http_upload_vectors(&http, url, tenant_id, vectors).await?
-                        }
-                        None => {
-                            let ep = eve_peer_id(&rag_cfg)?;
-                            let (client, _) = crate::vpk::p2p_connect().await?;
-                            rpc_upload_vectors(&client, &ep, tenant_id, vectors).await?
-                        }
-                    };
-                    uploaded_total += n;
-
-                    let done = (bi + 1) * BATCH;
-                    eprint!(
-                        "\r  [{:>4}/{found}]  uploaded={uploaded_total}    ",
-                        done.min(found)
-                    );
-                }
-                eprintln!();
+                    kwaai_rpc::v1::rag_reembed_request::Target::RagReembedEntityTagged
+                };
+                let req = kwaai_rpc::v1::RagReembedRequest {
+                    kb: kb.clone(),
+                    embed_url: embed_url.unwrap_or_default(),
+                    target: target as i32,
+                    max_tags: max_tags as u32,
+                    notes: true,
+                };
+                let Some(reply) = reembed_through_daemon(&mut client, req).await? else {
+                    return Ok(());
+                };
+                let uploaded_total = reply.vectors_uploaded;
 
                 if restore {
                     print_success(&format!(
