@@ -161,6 +161,8 @@ struct Stub {
     dht_error: Option<(Code, String)>,
     /// The daemon's reputation store; a reset removes from it.
     reputation: std::sync::Arc<std::sync::Mutex<Vec<ReputationPeer>>>,
+    /// What a Status answers.
+    status: StatusReply,
 }
 
 impl Default for Stub {
@@ -181,6 +183,7 @@ impl Default for Stub {
                 format!("/ip4/198.51.100.2/tcp/4001/p2p/{}/p2p-circuit", peer(9)),
             ]),
             reputation: std::sync::Arc::new(std::sync::Mutex::new(reputation_peers())),
+            status: status_reply(),
         }
     }
 }
@@ -557,7 +560,7 @@ impl KwaaiNet for Stub {
                         })]
                     }
                     Some(client_frame::Body::Status(_)) => {
-                        vec![server_frame::Body::Status(status_reply())]
+                        vec![server_frame::Body::Status(stub.status.clone())]
                     }
                     Some(client_frame::Body::Network(_)) => {
                         vec![server_frame::Body::Network(network_update())]
@@ -832,6 +835,7 @@ const DAEMON_COMMANDS: &[&[&str]] = &[
     ],
     &["vpk", "discover"],
     &["vpk", "discover", "--json"],
+    &["health-status"],
 ];
 
 // ---------------------------------------------------------------------------
@@ -862,6 +866,148 @@ async fn on_a_fresh_home_status_reports_not_running() {
     let json_golden = golden("status_json");
     let stopped = json_golden.lines().nth(1).expect("second golden line");
     assert_stdout(&o, &format!("{stopped}\n"));
+}
+
+// ---------------------------------------------------------------------------
+// health-status (#316 T7): the daemon's gRPC Status, never a status file
+// ---------------------------------------------------------------------------
+
+/// What an old status file would have said, in both places one ever lived.
+/// Nothing writes them any more; if `health-status` printed this, it read one.
+const STALE_STATUS: &str =
+    r#"{"running":true,"health_monitoring":{"stale_status_file_sentinel":true}}"#;
+
+fn plant_stale_status_files(home: &Path) {
+    let run = home.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    for name in ["status.json", "kwaainet.status"] {
+        std::fs::write(run.join(name), STALE_STATUS).unwrap();
+    }
+}
+
+#[track_caller]
+fn assert_no_stale_status(o: &Output) {
+    let all = format!("{}{}", stdout(o), stderr(o));
+    assert!(
+        !all.contains("stale_status_file_sentinel"),
+        "health-status read a status file:\n{all}"
+    );
+}
+
+/// A Status with every health field set, distinct from its defaults.
+fn health_reply() -> StatusReply {
+    StatusReply {
+        shard_ready: true,
+        peer_count: 7,
+        bootstrap_total: 3,
+        bootstrap_reachable: 2,
+        ..status_reply()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_status_prints_the_daemons_health_from_grpc_status() {
+    let stub = Stub {
+        status: health_reply(),
+        ..Stub::default()
+    };
+    let d = Daemon::start(stub, Listen::Tcp, Some(TOKEN)).await;
+    let port = d.port.unwrap().to_string();
+    let env = [("KWAAINET_GRPC_PORT", port.as_str())];
+    plant_stale_status_files(d.path());
+    std::fs::write(
+        d.path().join("config.yaml"),
+        "health_monitoring:\n  enabled: false\n",
+    )
+    .unwrap();
+
+    let o = kwaainet(d.path(), &env, &["health-status"]).await;
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let out = stdout(&o);
+    // status_reply(): uptime 90061 s, CPU 12.345 %, 512.4 MB.
+    for line in [
+        "Health Status",
+        "  Uptime:      1d 1h 1m 1s\n",
+        "  Shard:       ✅ ready\n",
+        "  Peers:       7\n",
+        "  Bootstrap:   ✅ 2/3 reachable\n",
+        "  CPU:         12.3%\n",
+        "  Memory:      512 MB\n",
+        "  Health monitoring: disabled\n",
+    ] {
+        assert!(out.contains(line), "missing {line:?} in:\n{out}");
+    }
+    assert_no_stale_status(&o);
+
+    // The other config value: enabled is also the default.
+    std::fs::write(
+        d.path().join("config.yaml"),
+        "health_monitoring:\n  enabled: true\n",
+    )
+    .unwrap();
+    let o = kwaainet(d.path(), &env, &["health-status"]).await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("  Health monitoring: enabled\n"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+/// A daemon that predates `resources` and the bootstrap fields: unknown,
+/// not zero, and not "healthy".
+#[tokio::test(flavor = "multi_thread")]
+async fn health_status_from_an_older_daemon_says_unknown() {
+    let stub = Stub {
+        status: StatusReply {
+            uptime_secs: 61,
+            ..Default::default()
+        },
+        ..Stub::default()
+    };
+    let d = Daemon::start(stub, Listen::Tcp, Some(TOKEN)).await;
+    let port = d.port.unwrap().to_string();
+    let o = kwaainet(
+        d.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &["health-status"],
+    )
+    .await;
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    for line in [
+        "  Uptime:      1m 1s\n",
+        "  Shard:       ⚫ not ready\n",
+        "  Peers:       0\n",
+        "  Bootstrap:   unknown (no bootstrap peer ids)\n",
+        "  CPU:         n/a\n",
+        "  Memory:      n/a\n",
+    ] {
+        assert!(out.contains(line), "missing {line:?} in:\n{out}");
+    }
+}
+
+/// No daemon: the clean not-running failure and a non-zero exit, even with
+/// a status file on disk that says the node is running.
+#[tokio::test(flavor = "multi_thread")]
+async fn health_status_with_no_daemon_fails_and_ignores_status_files() {
+    let home = tempfile::tempdir().unwrap();
+    plant_stale_status_files(home.path());
+    let o = kwaainet(home.path(), &[], &["health-status"]).await;
+    assert_not_running(&o);
+    assert_ne!(o.status.code(), Some(0));
+    assert_no_stale_status(&o);
+
+    // And on a port nobody listens on.
+    let port = refused_port();
+    let o = kwaainet(
+        home.path(),
+        &[("KWAAINET_GRPC_PORT", &port)],
+        &["health-status"],
+    )
+    .await;
+    assert_not_running(&o);
+    assert_no_stale_status(&o);
 }
 
 #[tokio::test(flavor = "multi_thread")]
