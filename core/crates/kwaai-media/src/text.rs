@@ -7,7 +7,7 @@
 const MAX_SENTENCE_CHARS: usize = 300;
 
 const ABBREVIATIONS: &[&str] = &[
-    "e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "prof", "st", "approx", "fig", "no",
+    "e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "prof", "st", "approx", "fig",
 ];
 
 #[derive(Debug, Default)]
@@ -137,59 +137,78 @@ struct SentenceSplitter {
 }
 
 impl SentenceSplitter {
+    /// Linear in the text pushed: each boundary search looks at no more than
+    /// one sentence's worth of the buffer, and the buffer is shifted once.
     fn push(&mut self, text: &str) -> Vec<String> {
         self.buf.push_str(text);
         let mut out = Vec::new();
-        while let Some(end) = self.boundary() {
-            let rest = self.buf.split_off(end);
-            let sentence = std::mem::replace(&mut self.buf, rest);
-            out.extend(clean_inline(&sentence));
+        let mut start = 0;
+        while let Some(len) = boundary(&self.buf[start..]) {
+            out.extend(clean_inline(&self.buf[start..start + len]));
+            start += len;
         }
+        self.buf.drain(..start);
         out
     }
 
     fn finish(&mut self) -> Option<String> {
         clean_inline(&std::mem::take(&mut self.buf))
     }
-
-    /// Byte offset just past the first complete sentence, if there is one.
-    fn boundary(&self) -> Option<usize> {
-        let b = &self.buf;
-        let mut it = b.char_indices().peekable();
-        while let Some((i, c)) = it.next() {
-            let next = it.peek().map(|&(_, n)| n);
-            let end = i + c.len_utf8();
-            if c == '\n' {
-                return Some(end);
-            }
-            if matches!(c, '.' | '!' | '?')
-                && next.is_some_and(char::is_whitespace)
-                && !(c == '.' && is_abbreviation(&b[..i]))
-            {
-                return Some(end);
-            }
-        }
-        (b.len() > MAX_SENTENCE_CHARS).then(|| {
-            let cut = floor_char_boundary(b, MAX_SENTENCE_CHARS);
-            b[..cut]
-                .rfind(", ")
-                .map(|i| i + 2)
-                .or_else(|| b[..cut].rfind(' ').map(|i| i + 1))
-                .unwrap_or(cut)
-        })
-    }
 }
 
-/// Whether the word ending at `before` (the text up to a '.') is an abbreviation or list number.
-fn is_abbreviation(before: &str) -> bool {
+/// Byte offset just past the first complete sentence in `b`, if there is one.
+/// A sentence never runs past [`MAX_SENTENCE_CHARS`]: no terminator by then
+/// means a cut, so nothing beyond it is scanned.
+fn boundary(b: &str) -> Option<usize> {
+    let mut it = b.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if i > MAX_SENTENCE_CHARS {
+            break;
+        }
+        let next = it.peek().map(|&(_, n)| n);
+        let end = i + c.len_utf8();
+        if c == '\n' {
+            return Some(end);
+        }
+        if matches!(c, '.' | '!' | '?')
+            && next.is_some_and(char::is_whitespace)
+            && !(c == '.' && is_abbreviation(&b[..i], &b[end..]))
+        {
+            return Some(end);
+        }
+    }
+    (b.len() > MAX_SENTENCE_CHARS).then(|| {
+        let cut = floor_char_boundary(b, MAX_SENTENCE_CHARS);
+        b[..cut]
+            .rfind(", ")
+            .map(|i| i + 2)
+            .or_else(|| b[..cut].rfind(' ').map(|i| i + 1))
+            .unwrap_or(cut)
+    })
+}
+
+/// Whether the '.' between `before` and `after` ends an abbreviation, an
+/// initial or a list number rather than a sentence.
+fn is_abbreviation(before: &str, after: &str) -> bool {
     let word = before
         .rsplit(|c: char| c.is_whitespace() || c == '(')
         .next()
         .unwrap_or("");
     let lower = word.to_lowercase();
+    // An initial, as in "J. R. R. Tolkien"; not "I", which ends sentences.
+    let initial = word.len() == 1 && word != "I" && word.chars().all(|c| c.is_ascii_uppercase());
+    // "No." only before a number, as in "No. 5". Undecided until the next word
+    // arrives, which holds the boundary back rather than guessing.
+    let number_sign = lower == "no"
+        && after
+            .trim_start()
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_ascii_digit());
     (!word.is_empty() && word.chars().all(|c| c.is_ascii_digit()))
         || ABBREVIATIONS.contains(&lower.as_str())
-        || (word.len() == 1 && word.chars().all(char::is_alphabetic))
+        || initial
+        || number_sign
 }
 
 fn floor_char_boundary(s: &str, mut i: usize) -> usize {
@@ -320,6 +339,45 @@ mod tests {
         let out = all(&[&long]);
         assert!(out.len() > 1);
         assert!(out.iter().all(|s| s.len() <= MAX_SENTENCE_CHARS));
+    }
+
+    #[test]
+    fn single_letters_and_no_end_sentences() {
+        assert_eq!(
+            all(&["So do I. Then we left. I said no. Then J. R. R. Tolkien wrote No. 5 of them."]),
+            vec![
+                "So do I.",
+                "Then we left.",
+                "I said no.",
+                "Then J. R. R. Tolkien wrote No. 5 of them."
+            ]
+        );
+        let mut s = Speakable::new();
+        assert!(
+            s.push("Item No. ").is_empty(),
+            "undecided until the next word"
+        );
+        assert_eq!(s.push("5 is gone. Next"), vec!["Item No. 5 is gone."]);
+    }
+
+    /// One large push must cost time in proportion to its length. Before,
+    /// each 300-byte cut rescanned and copied the whole rest of the buffer.
+    #[test]
+    fn a_large_push_is_linear() {
+        let time = |n: usize| {
+            let text = "word ".repeat(n / 5);
+            let t = std::time::Instant::now();
+            let out = all(&[&text]);
+            assert!(out.iter().all(|s| s.len() <= MAX_SENTENCE_CHARS));
+            t.elapsed()
+        };
+        let small = time(200_000);
+        let large = time(1_600_000);
+        // 8x the input: linear is ~8x, the old quadratic splitter ~64x.
+        assert!(
+            large < small * 24,
+            "{small:?} for 200 KB, {large:?} for 1.6 MB"
+        );
     }
 
     #[test]
