@@ -20,7 +20,7 @@ pub async fn run(args: StorageArgs) -> Result<()> {
         StorageAction::Serve => serve().await,
         StorageAction::Start => start(),
         StorageAction::Stop => stop(),
-        StorageAction::Destroy { yes } => destroy(yes),
+        StorageAction::Destroy { yes } => destroy(yes).await,
     }
 }
 
@@ -54,18 +54,21 @@ async fn init(
 
     // 2. Save config -----------------------------------------------------------
     println!("  [2/2] Saving configuration…");
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.vpk_enabled = true;
-    cfg.vpk_mode = Some("eve".to_string());
-    cfg.vpk_local_port = Some(vpk_port);
-    cfg.storage = Some(StorageConfig {
-        data_dir: data_dir.to_string_lossy().into_owned(),
-        capacity_gb,
-        _legacy_pg_url: None,
-        _legacy_data_path: None,
-        _legacy_pg_port: None,
-    });
-    cfg.save()?;
+    let written = crate::config_write::mutate(|cfg| {
+        cfg.vpk_enabled = true;
+        cfg.vpk_mode = Some("eve".to_string());
+        cfg.vpk_local_port = Some(vpk_port);
+        cfg.storage = Some(StorageConfig {
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            capacity_gb,
+            _legacy_pg_url: None,
+            _legacy_data_path: None,
+            _legacy_pg_port: None,
+        });
+        Ok(())
+    })
+    .await?;
+    written.report();
 
     // Summary -----------------------------------------------------------------
     println!();
@@ -322,7 +325,7 @@ fn stop() -> Result<()> {
 // destroy
 // ---------------------------------------------------------------------------
 
-fn destroy(skip_confirm: bool) -> Result<()> {
+async fn destroy(skip_confirm: bool) -> Result<()> {
     print_box_header("Storage Fabric — Destroy");
 
     let cfg = KwaaiNetConfig::load_or_create()?;
@@ -356,6 +359,18 @@ fn destroy(skip_confirm: bool) -> Result<()> {
         }
     }
 
+    // Config first: if it cannot be changed (a node that cannot take live
+    // config changes), nothing has been deleted yet.
+    let written = crate::config_write::mutate(|cfg| {
+        cfg.storage = None;
+        cfg.vpk_enabled = false;
+        cfg.vpk_mode = None;
+        Ok(())
+    })
+    .await?;
+    print_success("Storage configuration cleared");
+    written.report();
+
     // Delete the embedded store directory
     if !data_dir.is_empty() {
         let path = PathBuf::from(&data_dir);
@@ -365,13 +380,6 @@ fn destroy(skip_confirm: bool) -> Result<()> {
             print_success(&format!("Store removed: {}", path.display()));
         }
     }
-
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.storage = None;
-    cfg.vpk_enabled = false;
-    cfg.vpk_mode = None;
-    cfg.save()?;
-    print_success("Storage configuration cleared");
 
     print_separator();
     Ok(())

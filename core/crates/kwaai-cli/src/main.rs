@@ -10,6 +10,8 @@ mod chat_ui;
 mod circuit_breaker;
 mod cli;
 mod config;
+mod config_edit;
+mod config_write;
 mod daemon;
 mod dht_records;
 mod display;
@@ -232,6 +234,9 @@ async fn main() -> Result<()> {
             // In memory only; the flags reach the daemon child as argv.
             args.overrides.apply_to(&mut cfg);
 
+            // The map's choice, to persist if this start goes ahead.
+            let mut map_model: Option<(String, Option<String>, Option<String>)> = None;
+
             // ── Read the network map and select the best locally-available model ──
             if !explicit_model {
                 print_box_header("🗺  Reading Network Map");
@@ -315,14 +320,13 @@ async fn main() -> Result<()> {
                                         cfg.model_dht_prefix = None;
                                         cfg.model_repository = None;
                                     }
-                                    // Persist so the daemon child picks it up —
-                                    // only these fields; `cfg` also carries the
-                                    // ephemeral flags, which must not be saved.
-                                    let mut persisted = cfg.reloaded();
-                                    persisted.model = cfg.model.clone();
-                                    persisted.model_dht_prefix = cfg.model_dht_prefix.clone();
-                                    persisted.model_repository = cfg.model_repository.clone();
-                                    let _ = persisted.save();
+                                    // Persisted only once this start is known to
+                                    // go ahead — see below.
+                                    map_model = Some((
+                                        cfg.model.clone(),
+                                        cfg.model_dht_prefix.clone(),
+                                        cfg.model_repository.clone(),
+                                    ));
                                 }
                                 None => {
                                     print_info(&format!(
@@ -343,13 +347,23 @@ async fn main() -> Result<()> {
                 print_separator();
             }
 
-            let mgr = DaemonManager::new();
-
             // The early, friendly refusal; `run_node`'s instance lock is the guarantee.
-            if mgr.is_running() {
+            // Before any config write: a refused start must not change the
+            // running node's config.yaml.
+            if config_write::node_running() {
                 print_warning("A KwaaiNet node is already running on this KWAAINET_HOME.");
                 print_info("Stop the existing node with: kwaainet stop");
                 std::process::exit(1);
+            }
+
+            // Persist the map's model so the daemon child (and the next start)
+            // pick it up — only these three keys, and only what changed; `cfg`
+            // also carries the ephemeral flags, which must not be saved. No node
+            // is running, so this edits the file directly.
+            if let Some((model, dht_prefix, repository)) = map_model {
+                if let Err(e) = config_write::save_map_model(model, dht_prefix, repository) {
+                    print_warning(&format!("Could not save the selected model: {e:#}"));
+                }
             }
 
             print_box_header("🚀 Starting KwaaiNet Node");
@@ -469,10 +483,10 @@ async fn main() -> Result<()> {
         // -------------------------------------------------------------------
         Command::Config(args) => {
             use cli::ConfigAction;
-            let mut cfg = KwaaiNetConfig::load_or_create()?;
 
             match args.action {
                 None | Some(ConfigAction::Show) => {
+                    let cfg = KwaaiNetConfig::load_or_create()?;
                     if args.json {
                         println!(
                             "{}",
@@ -509,20 +523,25 @@ async fn main() -> Result<()> {
                     }
                 }
                 Some(ConfigAction::Set { key, value }) => {
-                    // A live shard child can overwrite config.yaml on its own
-                    // (auto-rebalance re-persists start_block/blocks), racing a
-                    // plain load-mutate-save here with no lock between them —
-                    // this edit can appear to succeed and then be clobbered
-                    // minutes later, or clobber a concurrent write itself.
-                    // Refuse outright rather than risk either silently.
-                    if DaemonManager::new().is_running() || ShardManager::new().is_running() {
-                        anyhow::bail!("kwaainet is running — stop it first: kwaainet stop");
-                    }
-                    // set_key mutates; persisting is the caller's job.
-                    cfg.set_key(&key, &value)?;
-                    cfg.save()?;
+                    let edit = config_edit::Edit::set(&key, &value);
+                    let written = if config_write::node_running() {
+                        // The daemon validates, writes and swaps its snapshot.
+                        config_write::write(edit).await?
+                    } else {
+                        // An orphaned shard child (no daemon) can still
+                        // re-persist start_block/blocks on its own, racing a
+                        // direct write with no lock between them. Refuse
+                        // rather than risk a silent clobber either way.
+                        if ShardManager::new().is_running() {
+                            anyhow::bail!(
+                                "a shard server is running without a node — stop it first: kwaainet stop"
+                            );
+                        }
+                        config_write::via_file(&edit)?
+                    };
                     print_box_header("⚙️  Configuration Updated");
                     print_success(&format!("Set {} = {}", key, value));
+                    written.report();
                     print_separator();
                 }
             }
@@ -545,19 +564,23 @@ async fn main() -> Result<()> {
         }
 
         Command::HealthEnable => {
-            let mut cfg = KwaaiNetConfig::load_or_create()?;
-            cfg.health_monitoring.enabled = true;
-            cfg.save()?;
-            print_success("Health monitoring enabled. Restart the node to apply: kwaainet restart");
+            let written = config_write::mutate(|cfg| {
+                cfg.health_monitoring.enabled = true;
+                Ok(())
+            })
+            .await?;
+            print_success("Health monitoring enabled.");
+            written.report();
         }
 
         Command::HealthDisable => {
-            let mut cfg = KwaaiNetConfig::load_or_create()?;
-            cfg.health_monitoring.enabled = false;
-            cfg.save()?;
-            print_success(
-                "Health monitoring disabled. Restart the node to apply: kwaainet restart",
-            );
+            let written = config_write::mutate(|cfg| {
+                cfg.health_monitoring.enabled = false;
+                Ok(())
+            })
+            .await?;
+            print_success("Health monitoring disabled.");
+            written.report();
         }
 
         Command::NodeHealth => {
@@ -931,14 +954,18 @@ async fn main() -> Result<()> {
 
             if let Some(ref apply) = args.apply {
                 if let Some(new_blocks) = profile.get_blocks(apply) {
-                    let mut cfg = KwaaiNetConfig::load_or_create()?;
-                    cfg.blocks = new_blocks;
-                    cfg.save()?;
+                    // Through `config set`'s key, so the value is validated
+                    // and written even when it equals the default.
+                    let written = config_write::write(config_edit::Edit::set(
+                        "blocks",
+                        &new_blocks.to_string(),
+                    ))
+                    .await?;
                     print_success(&format!(
                         "Applied {} profile: blocks = {}",
                         apply, new_blocks
                     ));
-                    print_info("Restart the node to use the new setting: kwaainet restart");
+                    written.report();
                 } else {
                     print_error(&format!(
                         "Unknown profile '{}'. Use: min, recommended, or max",
