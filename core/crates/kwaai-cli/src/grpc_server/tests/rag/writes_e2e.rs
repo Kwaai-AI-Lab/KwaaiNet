@@ -56,6 +56,32 @@ fn kwaainet_bin() -> PathBuf {
         "{} is missing: run these tests with `cargo test -p kwaainet`, which builds the binary",
         bin.display()
     );
+    // `cargo test --bin kwaainet` rebuilds this test executable but not the
+    // binary: a binary older than the crate's sources would test old code.
+    fn newest(dir: &Path) -> std::time::SystemTime {
+        std::fs::read_dir(dir)
+            .expect("read src")
+            .flatten()
+            .map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    newest(&p)
+                } else {
+                    e.metadata().and_then(|m| m.modified()).expect("mtime")
+                }
+            })
+            .max()
+            .unwrap_or(std::time::UNIX_EPOCH)
+    }
+    let built = std::fs::metadata(&bin)
+        .and_then(|m| m.modified())
+        .expect("mtime");
+    assert!(
+        built >= newest(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")),
+        "{} is older than the kwaai-cli sources: run `cargo build -p kwaainet` (or \
+         `cargo test -p kwaainet`, which builds it) first",
+        bin.display()
+    );
     bin
 }
 
@@ -742,7 +768,12 @@ async fn destroy_refuses_while_an_ingest_into_the_kb_is_in_flight() {
         }
     })
     .await;
-    bed.writes_drain().await;
+    // No waiting: once the client is told the ingest is over, the KB is free.
+    assert_eq!(
+        bed.writes_in_flight(),
+        0,
+        "the KB is still claimed after the reply"
+    );
 
     within(
         "destroy after the ingest",
@@ -802,6 +833,7 @@ async fn sigint_to_the_cli_process_group_cancels_the_ingest_as_the_base_did() {
     .await;
     assert!(held, "the daemon never reached the embedder");
     nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGINT).expect("SIGINT the group");
+    let signalled = Instant::now();
 
     let mut rest = Vec::new();
     let mut err = Vec::new();
@@ -812,6 +844,13 @@ async fn sigint_to_the_cli_process_group_cancels_the_ingest_as_the_base_did() {
     })
     .await;
     let status = within("the CLI to exit", child.wait()).await.unwrap();
+    // Well inside the CLI's 5 s grace: the daemon answered its Cancel. A CLI
+    // that sent none would wait the grace out (and still die of SIGINT).
+    assert!(
+        signalled.elapsed() < Duration::from_secs(3),
+        "the CLI took {:?} to exit: its Cancel was not answered",
+        signalled.elapsed()
+    );
     seen.extend(rest);
     let o = Output {
         status,
@@ -1629,6 +1668,67 @@ async fn sync_goes_through_the_daemon_and_the_query_sees_each_pass() {
     assert_eq!(docs[0].0, "a.txt");
     let hits = bed.query_docs(KB, "zebra stripes black and white").await;
     assert!(hits.iter().all(|d| d == "a.txt"), "{hits:?}");
+
+    // Emptied, the file's old copy goes, and the next pass has nothing to do.
+    std::fs::write(folder.path().join("a.txt"), "").unwrap();
+    let o = bed.cli(&["rag", "sync", &dir, "--kb", KB]).await;
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(out.contains("updated=1"), "{out}");
+    assert_eq!(bed.status().await, vec![(KB.to_string(), vec![])]);
+    assert!(bed.query_docs(KB, "zebra stripes").await.is_empty());
+    let o = bed.cli(&["rag", "sync", &dir, "--kb", KB]).await;
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("💡 No changes (skipped=1)"),
+        "{}",
+        text(&o)
+    );
+}
+
+/// Ctrl-C while `rag sync --watch` waits between passes — no daemon write in
+/// flight — ends the CLI at once, dying of SIGINT as it always did. (Before
+/// the process-wide watcher, tokio kept the signal after the first ingest
+/// and the CLI ignored it.)
+#[tokio::test(flavor = "multi_thread")]
+async fn sigint_between_sync_watch_passes_ends_the_cli() {
+    let bed = Bed::new().await;
+    let o = bed.cli(&["rag", "init", "--kb", KB]).await;
+    assert!(o.status.success(), "{}", text(&o));
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::copy(FIXTURE, folder.path().join("a.txt")).unwrap();
+    let dir = folder.path().to_string_lossy().into_owned();
+
+    let mut cmd = bed.command(&[
+        "rag",
+        "sync",
+        &dir,
+        "--watch",
+        "--interval",
+        "600",
+        "--kb",
+        KB,
+    ]);
+    cmd.process_group(0);
+    let mut child = cmd.spawn().expect("spawn kwaainet");
+    let pgid = nix::unistd::Pid::from_raw(child.id().expect("child pid") as i32);
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut seen = String::new();
+    within("the first pass", async {
+        while !seen.contains("ingested=1") {
+            let n = stdout.read_line(&mut seen).await.expect("read stdout");
+            assert!(n > 0, "the CLI ended early: {seen}");
+        }
+    })
+    .await;
+    // Past the pass: the ingest has been answered and the CLI is asleep.
+    bed.writes_drain().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGINT).expect("SIGINT the group");
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("the CLI ignored SIGINT between passes")
+        .unwrap();
+    assert_eq!(exit_of(status), "signal 2", "{seen}");
 }
 
 /// `rag reembed-vectors` through the daemon prints the base's lines (and its
@@ -1789,6 +1889,78 @@ async fn an_eve_kbs_ingest_query_and_delete_go_through_the_daemon() {
         .await;
     assert!(o.status.success(), "{}", text(&o));
     assert_eq!(eve_vectors().await, 0, "the Eve still holds the vectors");
+}
+
+/// The "default" KB's directory is `rag/`, the parent of every KB placed by
+/// name: destroying it would take their files too, under their cached
+/// stores. It is refused, and nothing is touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn destroy_of_a_kb_whose_directory_holds_other_kbs_is_refused() {
+    let bed = Bed::new().await;
+    for args in [&["rag", "init"][..], &["rag", "init", "--kb", KB][..]] {
+        let o = bed.cli(args).await;
+        assert!(o.status.success(), "{}", text(&o));
+    }
+    let o = bed.cli(&["rag", "destroy", "--yes"]).await;
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("holds KB(s) chartest"), "{}", text(&o));
+    assert!(bed.home().join("rag").join(KB).is_dir());
+    let mut names: Vec<String> = bed.status().await.into_iter().map(|(n, _)| n).collect();
+    names.sort();
+    assert_eq!(names, vec![KB.to_string(), "default".to_string()]);
+    assert!(
+        bed.grpc.rag.events.lock().unwrap().is_empty(),
+        "something was evicted"
+    );
+}
+
+/// A client that sends its whole document and then half-closes its request
+/// stream — still reading replies — gets its ingest finished, as base did.
+/// Only a client that stops reading has its writes cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_half_closed_session_still_gets_its_uploaded_ingest() {
+    let bed = Bed::new().await;
+    let o = bed.cli(&["rag", "init", "--kb", KB]).await;
+    assert!(o.status.success(), "{}", text(&o));
+    let doc = std::fs::read(FIXTURE).unwrap();
+    let frames = vec![
+        ClientFrame {
+            id: 1,
+            body: Some(client_frame::Body::RagIngest(RagIngestRequest {
+                kb: KB.into(),
+                doc_name: "handbook.txt".into(),
+                size: doc.len() as u64,
+                ..Default::default()
+            })),
+        },
+        ClientFrame {
+            id: 1,
+            body: Some(piece(&doc)),
+        },
+    ];
+    let mut client = authed_client(bed.port).await;
+    // The request stream ends after these two frames: a half-close.
+    let mut stream = client
+        .session(tokio_stream::iter(frames))
+        .await
+        .expect("open Session")
+        .into_inner();
+    let reply = within("the ingest reply", async {
+        loop {
+            match stream.next().await.expect("open").expect("frame").body {
+                Some(server_frame::Body::RagIngest(r)) => break r,
+                Some(server_frame::Body::Error(e)) => panic!("ingest ended: {e:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(reply.chunks_ingested, 9);
+    assert_eq!(
+        bed.status().await,
+        vec![(KB.to_string(), vec![("handbook.txt".to_string(), 9)])]
+    );
 }
 
 // ---------------------------------------------------------------------------

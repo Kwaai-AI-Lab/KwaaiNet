@@ -609,10 +609,11 @@ impl KwaaiNet for KwaaiNetService {
                 }
             }
 
-            // Nobody is left to read these writes' outcome: cancel every
-            // one still running, at whatever stage it has reached.
+            // The client sends no more: an ingest still waiting for pieces
+            // ends now, and the rest end as soon as nobody reads their
+            // outcome (a client gone, not one that only half-closed).
             #[cfg(feature = "rag")]
-            end_session_rag_writes(&rag_writes, &cancels).await;
+            end_session_rag_writes(&rag_writes, &rag_uploads, &cancels, out_tx.clone()).await;
         });
 
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
@@ -915,6 +916,10 @@ struct RagUpload {
     tx: mpsc::Sender<Vec<u8>>,
     /// Set when a piece found the buffer full. Also identifies the upload.
     overrun: Arc<std::sync::atomic::AtomicBool>,
+    /// Bytes routed so far, against the declared size: an upload with all
+    /// its bytes routed needs nothing more from the client.
+    routed: u64,
+    size: u64,
 }
 
 /// In-flight uploads by ingest op id; `rag_ingest_data` frames are routed here.
@@ -1291,6 +1296,10 @@ fn classify_rag_error(msg: &str) -> ErrorCode {
     {
         return ErrorCode::InvalidArgument;
     }
+    // A destroy that would remove other KBs' files with its own.
+    if msg.contains("cannot be destroyed: its directory") {
+        return ErrorCode::FailedPrecondition;
+    }
     // Phase-1 transport limit — the KB exists but we can't serve it here.
     if msg.contains("not yet supported over gRPC") {
         return ErrorCode::Unimplemented;
@@ -1603,7 +1612,7 @@ fn rag_init_args(
         let dir = PathBuf::from(requested_dir);
         if !dir.is_absolute() {
             anyhow::bail!(
-                "rag_init cannot move KB '{kb}' to '{requested_dir}': the data directory must                  be an absolute path"
+                "rag_init cannot move KB '{kb}' to '{requested_dir}': the data directory must be an absolute path"
             );
         }
         Some(dir)
@@ -1622,7 +1631,7 @@ fn rag_init_args(
     let data_dir = existing.data_dir();
     if let Some(dir) = requested_dir.filter(|d| *d != data_dir) {
         anyhow::bail!(
-            "rag_init cannot move KB '{kb}' from {} to {}: init never moves a KB. Destroy it              first, or init a new KB there",
+            "rag_init cannot move KB '{kb}' from {} to {}: init never moves a KB. Destroy it first, or init a new KB there",
             data_dir.display(),
             dir.display()
         );
@@ -1663,9 +1672,10 @@ fn single_rag_kb(kb: &str) -> Result<RagKb> {
 #[cfg(feature = "rag")]
 async fn route_rag_piece(uploads: &RagUploads, id: u64, data: Vec<u8>) {
     let mut uploads = uploads.lock().await;
-    let Some(up) = uploads.get(&id) else {
+    let Some(up) = uploads.get_mut(&id) else {
         return;
     };
+    up.routed = up.routed.saturating_add(data.len() as u64);
     if let Err(mpsc::error::TrySendError::Full(_)) = up.tx.try_send(data) {
         up.overrun.store(true, Ordering::SeqCst);
         // Closing the channel wakes an ingest waiting on a piece that was dropped.
@@ -1673,21 +1683,68 @@ async fn route_rag_piece(uploads: &RagUploads, id: u64, data: Vec<u8>) {
     }
 }
 
-/// Cancel every RAG write a closed session still has running — an ingest
-/// still uploading, extracting or embedding, or a reembed. Each ends as a
-/// client cancel does: nothing it stored without committing is kept.
+/// The session's request stream has ended. An ingest still waiting for
+/// pieces can never get them, so it is cancelled now. Every other RAG write
+/// the session runs — an ingest extracting or embedding, a reembed — goes on
+/// while the client still reads replies (a half-close, as base allowed),
+/// and is cancelled the moment it stops reading (the client went away).
+/// Each ends as a client cancel does: nothing it stored without committing
+/// is kept.
 #[cfg(feature = "rag")]
 async fn end_session_rag_writes(
     writes: &RagSessionWrites,
+    uploads: &RagUploads,
     cancels: &Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
 ) {
-    let running: Vec<u64> = writes.lock().await.drain().collect();
-    let mut cancels = cancels.lock().await;
-    for id in running {
-        if let Some(tx) = cancels.remove(&id) {
-            let _ = tx.send(());
+    async fn cancel(
+        ids: impl IntoIterator<Item = u64>,
+        cancels: &Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    ) {
+        let mut cancels = cancels.lock().await;
+        for id in ids {
+            if let Some(tx) = cancels.remove(&id) {
+                let _ = tx.send(());
+            }
         }
     }
+
+    // No more pieces will come: an ingest still short of its declared size
+    // is cancelled now, as a session closing mid-upload always was.
+    let waiting: Vec<u64> = {
+        let uploads = uploads.lock().await;
+        let mut writes = writes.lock().await;
+        let ids: Vec<u64> = writes
+            .iter()
+            .copied()
+            .filter(|id| uploads.get(id).is_some_and(|up| up.routed < up.size))
+            .collect();
+        for id in &ids {
+            writes.remove(id);
+        }
+        ids
+    };
+    cancel(waiting, cancels).await;
+
+    let (writes, cancels) = (writes.clone(), cancels.clone());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = out_tx.closed() => {
+                    let running: Vec<u64> = writes.lock().await.drain().collect();
+                    cancel(running, &cancels).await;
+                    return;
+                }
+                // Holding a sender keeps the reply stream open: let go once
+                // the session's writes have all ended on their own.
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if writes.lock().await.is_empty() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// `rag_ingest` — receive one document over the session, then chunk, embed
@@ -1744,6 +1801,8 @@ async fn spawn_session_rag_ingest(
         RagUpload {
             tx: data_tx,
             overrun: overrun.clone(),
+            routed: 0,
+            size: req.size,
         },
     );
 
@@ -1787,6 +1846,12 @@ async fn spawn_session_rag_ingest(
             }
         }
 
+        // Clean up and free the KB before the terminal frame: a client told
+        // the ingest is over may destroy the KB at once.
+        discard_unindexed_vectors(&residue, &rag.lock).await;
+        rag_writes.lock().await.remove(&id);
+        drop(write);
+
         match result {
             None => {
                 let _ = out_tx
@@ -1808,11 +1873,6 @@ async fn spawn_session_rag_ingest(
             }
             Some(Err(e)) => send_rag_error(id, &e, &out_tx).await,
         }
-
-        discard_unindexed_vectors(&residue, &rag.lock).await;
-        rag_writes.lock().await.remove(&id);
-        // Last: a destroy waiting for this KB may run once the residue is gone.
-        drop(write);
     });
 }
 
@@ -1885,7 +1945,8 @@ async fn run_rag_ingest(
     if doc_name.is_empty() {
         anyhow::bail!("rag_ingest upload requires a document name: its extension picks the parser");
     }
-    if req.size == 0 {
+    // A synced file that became empty replaces its old copy with nothing.
+    if req.size == 0 && sync.is_none() {
         anyhow::bail!("rag_ingest upload is empty: size must be above 0");
     }
     if req.size > RAG_INGEST_MAX_BYTES {
@@ -2659,6 +2720,21 @@ async fn run_rag_destroy(req: RagDestroyRequest, rag: &RagShared) -> Result<RagD
             .await
             .context("rag destroy task panicked")??;
 
+    // Removing the directory would take those KBs' files with it, under
+    // their cached stores and any write into them.
+    let (dir, kb_for_task) = (data_dir.clone(), kb.clone());
+    let nested =
+        tokio::task::spawn_blocking(move || crate::rag_cmd::kbs_inside(&dir, &kb_for_task))
+            .await
+            .context("rag destroy task panicked")??;
+    if !nested.is_empty() {
+        anyhow::bail!(
+            "KB '{kb}' cannot be destroyed: its directory {} holds KB(s) {}. Destroy those first",
+            data_dir.display(),
+            nested.join(", ")
+        );
+    }
+
     let cached = rag.stores.lock().await.remove(&data_dir);
     if let Some(vs) = cached {
         // Every op that used the store held the RAG lock (released) or is a
@@ -2851,7 +2927,9 @@ async fn spawn_session_rag_reembed(
                 cancels.remove(&id);
             }
         }
+        // Free the KB before the terminal frame, as an ingest does.
         rag_writes.lock().await.remove(&id);
+        drop(write);
         match result {
             None => {
                 let _ = out_tx
@@ -2866,7 +2944,6 @@ async fn spawn_session_rag_reembed(
                 send_rag_reply(id, r.map(server_frame::Body::RagReembed), &out_tx).await;
             }
         }
-        drop(write);
     });
 }
 

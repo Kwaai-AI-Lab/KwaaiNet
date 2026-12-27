@@ -625,11 +625,55 @@ pub(crate) fn print_note(n: &kwaai_rpc::v1::RagNote) {
     }
 }
 
-/// Resolves when the user interrupts the command (SIGINT, Ctrl-C). Never,
-/// if the handler cannot be installed: then SIGINT ends the process as it
-/// always did, and the daemon cancels the write when the session drops.
+/// SIGINT for the whole process. Once tokio has installed its handler it
+/// never removes it, so one watcher owns the signal from then on: while a
+/// daemon write is in flight a SIGINT goes to that write (which cancels it
+/// and then dies of SIGINT); at any other moment — between the files of a
+/// `sync --watch`, during a plan or a graph step — it ends the process at
+/// once, as SIGINT always did.
+struct Sigint {
+    count: tokio::sync::watch::Sender<u64>,
+    armed: std::sync::atomic::AtomicUsize,
+}
+
+fn sigint() -> &'static Sigint {
+    static SIGINT: std::sync::OnceLock<Sigint> = std::sync::OnceLock::new();
+    SIGINT.get_or_init(|| {
+        tokio::spawn(async {
+            // If the handler cannot be installed, SIGINT keeps its default
+            // action, and the daemon cancels the write when the session drops.
+            while tokio::signal::ctrl_c().await.is_ok() {
+                let s = sigint();
+                if s.armed.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    die_of_sigint();
+                }
+                s.count.send_modify(|n| *n += 1);
+            }
+        });
+        Sigint {
+            count: tokio::sync::watch::channel(0).0,
+            armed: std::sync::atomic::AtomicUsize::new(0),
+        }
+    })
+}
+
+/// Resolves when the user interrupts the command (SIGINT, Ctrl-C) while
+/// this future is alive; see [`Sigint`].
 pub(crate) async fn interrupted() {
-    if tokio::signal::ctrl_c().await.is_err() {
+    struct Armed(&'static Sigint);
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            self.0
+                .armed
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let s = sigint();
+    let mut rx = s.count.subscribe();
+    rx.borrow_and_update();
+    s.armed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _armed = Armed(s);
+    if rx.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
 }
@@ -659,6 +703,22 @@ pub(crate) fn kb_location(kb: &str) -> Result<(std::path::PathBuf, Option<String
         .get_rag_kb(kb)
         .with_context(|| format!("KB '{kb}' not initialised (nothing to destroy)."))?;
     Ok((rag.data_dir(), rag.tenant_id.clone()))
+}
+
+/// The other configured KBs whose data lives inside `dir` — what removing
+/// `dir` would take with it. The "default" KB's directory is `rag/` itself,
+/// the parent of every KB placed by name.
+pub(crate) fn kbs_inside(dir: &std::path::Path, except: &str) -> Result<Vec<String>> {
+    let cfg = KwaaiNetConfig::load_or_create()?;
+    Ok(cfg
+        .rag_kb_names()
+        .into_iter()
+        .filter(|name| name != except)
+        .filter(|name| {
+            cfg.get_rag_kb(name)
+                .is_some_and(|r| r.data_dir().starts_with(dir))
+        })
+        .collect())
 }
 
 /// Remove a KB from config.yaml — the last step of a destroy, which the
@@ -3434,13 +3494,10 @@ async fn run_sync_pass(
             result.skipped += 1;
             continue;
         }
+        // An empty file goes too: the daemon replaces the old copy with
+        // nothing and records the file as synced, as this pass always did.
         let data = match std::fs::read(&file.file_path) {
-            Ok(d) if !d.is_empty() => d,
-            Ok(_) => {
-                print_warning(&format!("Skipping '{}': empty file", file.file_path));
-                result.skipped += 1;
-                continue;
-            }
+            Ok(d) => d,
             Err(e) => {
                 print_warning(&format!("Skipping '{}': {e}", file.file_path));
                 result.skipped += 1;

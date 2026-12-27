@@ -56,17 +56,33 @@ holds. `rag_destroy` is its own frame and does not overload `rag_delete`.
   blocking pool. If another holder still has a reference, the store goes back
   into the cache and the destroy fails. Only after that does it remove the
   data dir, and then it drops the config entry.
+- **Destroy refuses when the KB's directory holds other KBs.** The
+  "default" KB lives in `rag/`, the parent of every KB placed by name.
+  Removing that directory would delete their files out from under their
+  cached stores. Base deleted them anyway. The daemon now refuses with
+  `FAILED_PRECONDITION` and names the KBs to destroy first.
+- **The KB is free before the reply goes out.** After an ingest or reembed
+  ends, by success, error or cancel, the daemon discards residue and releases
+  its claim on the KB before it sends the terminal frame. A client told "done"
+  or "cancelled" can destroy the KB at once.
 - **Capability probe.** `RagStatusRequest.capabilities_only` returns
   `RagStatusUpdate.rag_api_version` (1 = the daemon writes the KB). A writer
   checks it first. A daemon that predates this change reports 0, and the CLI
   then fails with "daemon too old … `kwaainet restart`". It never sends that
   daemon a write. A frame such a daemon cannot decode
   ("ClientFrame missing body") maps to the same error.
-- **Cancellation.** On SIGINT the CLI sends `Cancel`, waits up to 5 s, then
-  dies of SIGINT, so the exit status matches the base binary. If the client
-  closes its session, the daemon cancels every write that session started, at
-  any stage. Metadata is committed once, after embedding finishes, so a
-  cancelled ingest leaves no visible document.
+- **Cancellation.** One process-wide watcher owns SIGINT, because tokio
+  never gives the signal back once it has installed a handler. While a daemon
+  write is in flight, SIGINT sends `Cancel`, waits up to 5 s for the reply,
+  then dies of SIGINT, so the exit status matches the base binary. At any
+  other moment (between `sync --watch` passes, during a plan, during a graph
+  step) it ends the process at once, as before.
+- **Session end.** When a client's request stream ends, an ingest still short
+  of its declared bytes is cancelled, as base did. Any other write keeps
+  running while the client still reads replies (a half-close) and is
+  cancelled as soon as it stops reading (the client went away). Metadata is
+  committed once, after embedding finishes, so a cancelled ingest leaves no
+  visible document.
 - **Eve KBs.** The daemon uploads and deletes the vectors of a KB outsourced
   to an Eve through its own swarm: `NetworkHandle` for P2P, HTTP for a
   `storage_url`. The CLI never dials an Eve.
@@ -76,7 +92,9 @@ holds. `rag_destroy` is its own frame and does not overload `rag_delete`.
 - `init` refuses to switch the embedding model of a KB that holds documents,
   to move a KB to another directory, or to turn an Eve KB back into a local one.
 - A `sync` update replaces the old copy of a document only after the new copy
-  has extracted. An empty file in a synced folder is skipped with a warning.
+  has extracted. A synced file that became empty still replaces its old copy
+  with nothing, as before.
+- Destroying a KB whose directory holds other KBs is refused (see above).
 - Embedding uses the daemon's environment (`OLLAMA_BASE_URL`), not the CLI's.
 - `connect-eve` still writes config locally. The daemon reads config on each
   operation, so it picks the change up.
