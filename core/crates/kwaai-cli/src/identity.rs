@@ -135,6 +135,16 @@ fn node_key_file() -> Result<(PathBuf, bool)> {
     })
 }
 
+/// The peer id of the key the node uses ([`node_key_file`]), when that key
+/// exists. Read-only: never creates a key or a config file.
+pub fn node_peer_id() -> Option<PeerId> {
+    let (path, _) = node_key_file().ok()?;
+    if !path.exists() {
+        return None;
+    }
+    NodeIdentity::load_from(&path).ok().map(|id| id.peer_id)
+}
+
 async fn show_identity(json: bool) -> Result<()> {
     // Never creates a key: the node mints one on its first start, and an
     // explicitly configured path that is missing is an error there too.

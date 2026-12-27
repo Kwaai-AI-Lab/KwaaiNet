@@ -216,38 +216,13 @@ async fn serve() -> Result<()> {
     let db = kwaai_storage::StorageDb::open(&data_dir)?;
     print_success("Embedded store opened, indices loaded");
 
-    let peer_id = crate::identity::NodeIdentity::load_or_create()
-        .map(|id| id.peer_id.to_base58())
-        .unwrap_or_else(|_| "unknown".to_string());
-
-    // Register the p2p relay handler so Eve can be reached without port forwarding.
-    // The P2PClient MUST stay alive for the lifetime of this process — p2pd removes
-    // the handler registration when the persistent connection closes.
-    let handler =
-        crate::storage_rpc::make_storage_rpc_handler(db.clone(), capacity_gb, peer_id.clone());
     // Under the supervisor a store nobody can reach is a failure to restart,
     // not a mode to run in: exit, and let the daemon's backoff retry until
     // the socket answers. A manual `storage serve` keeps HTTP-only mode.
     let supervised = crate::supervisor::is_supervised();
     let daemon_addr = kwaai_p2p_daemon::daemon_socket();
-    let _p2p_client = match kwaai_p2p_daemon::P2PClient::connect(&daemon_addr).await {
-        Ok(p2p_client) => {
-            match p2p_client
-                .add_unary_handler(crate::storage_rpc::STORAGE_PROTO, handler, false)
-                .await
-            {
-                Ok(()) => print_success(&format!(
-                    "P2P relay handler registered ({})",
-                    crate::storage_rpc::STORAGE_PROTO
-                )),
-                Err(e) if supervised => {
-                    mgr.remove_pid();
-                    return Err(e).context("registering the storage handler on the node");
-                }
-                Err(e) => print_warning(&format!("P2P handler registration failed: {e}")),
-            }
-            Some(p2p_client)
-        }
+    let mut p2p_client = match kwaai_p2p_daemon::P2PClient::connect(&daemon_addr).await {
+        Ok(c) => Some(c),
         Err(e) if supervised => {
             mgr.remove_pid();
             return Err(e).context("connecting to the node's control socket");
@@ -258,6 +233,46 @@ async fn serve() -> Result<()> {
             None
         }
     };
+
+    // The peer id this store reports is the node's: asked of the node when
+    // it answers, else read from the key it would use. Never a key of our
+    // own — creating one here would mint an identity the node may not use.
+    let node_peer = match p2p_client.as_mut() {
+        Some(c) => c
+            .identify()
+            .await
+            .ok()
+            .and_then(|hex_id| hex::decode(hex_id).ok())
+            .and_then(|bytes| libp2p::PeerId::from_bytes(&bytes).ok()),
+        None => None,
+    };
+    let peer_id = node_peer
+        .or_else(crate::identity::node_peer_id)
+        .map(|p| p.to_base58())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // Register the p2p relay handler so Eve can be reached without port forwarding.
+    // The P2PClient MUST stay alive for the lifetime of this process — the node
+    // removes the handler registration when the persistent connection closes.
+    let handler =
+        crate::storage_rpc::make_storage_rpc_handler(db.clone(), capacity_gb, peer_id.clone());
+    if let Some(c) = p2p_client.as_ref() {
+        match c
+            .add_unary_handler(crate::storage_rpc::STORAGE_PROTO, handler, false)
+            .await
+        {
+            Ok(()) => print_success(&format!(
+                "P2P relay handler registered ({})",
+                crate::storage_rpc::STORAGE_PROTO
+            )),
+            Err(e) if supervised => {
+                mgr.remove_pid();
+                return Err(e).context("registering the storage handler on the node");
+            }
+            Err(e) => print_warning(&format!("P2P handler registration failed: {e}")),
+        }
+    }
+    let _p2p_client = p2p_client;
 
     print_success(&format!(
         "Starting local health API on {} (operator use only)",
