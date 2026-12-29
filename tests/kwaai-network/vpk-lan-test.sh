@@ -73,9 +73,13 @@ run_machine_a() {
 
     # ── Step 1: Show identity ───────────────────────────────────────────────
     step "Step 1 — Node identity"
-    "$KWAAINET" identity show || info "No identity yet — the node creates one on its first start"
-    echo
-    info "Copy the Peer ID above into VPK's config.toml as 'peer_id'"
+    if "$KWAAINET" identity show; then
+        echo
+        info "Copy the Peer ID above into VPK's config.toml as 'peer_id'"
+    else
+        info "No identity yet — the node creates one when step 6 starts it."
+        info "Run 'kwaainet identity show' after step 6 and copy its Peer ID into VPK's config.toml as 'peer_id'"
+    fi
 
     # ── Step 2: Start mock VPK health server ────────────────────────────────
     step "Step 2 — Start mock VPK health server (port 7432)"

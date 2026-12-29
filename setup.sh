@@ -294,6 +294,6 @@ else
     echo "  Installed: kwaainet (CPU only)"
 fi
 echo ""
-echo "  Run 'kwaainet setup' to create config dirs and identity."
+echo "  Run 'kwaainet setup' to create config dirs; the first 'kwaainet start' creates the identity."
 echo "  Run 'kwaainet benchmark' to measure throughput."
 echo ""

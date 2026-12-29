@@ -49,9 +49,11 @@ their releases and have not been edited.
   uptime, shard readiness, peers, bootstrap reachability, CPU and memory — and whether
   health monitoring is enabled. It used to read a status file nothing wrote, so it always
   said the data was not available. With no node running it fails with a non-zero exit.
-- `kwaainet identity show` reports the identity the node uses — `identity_key` from
-  config, or the running node's `--identity-key` — and no longer creates a key, config
-  file or credentials directory when none exists.
+- `kwaainet identity show` and `kwaainet identity list-vcs` report the identity the node
+  uses. While a node is running, that is the PeerId the node itself reports, so a
+  foreground `start --identity-key` counts too. Otherwise it is `identity_key` from config
+  or the default key. Neither command creates a key, config file, `run/` or `logs/`
+  directory, or credentials directory any more.
 - `KWAAINET_SOCKET` is honoured on every platform. On Windows the workers dialled
   `127.0.0.1:5005` whatever it said, so a second node could reach the wrong socket.
 
