@@ -1,0 +1,11 @@
+    2 server(s) — 22/32 blocks covered
+
+  START  END    PEER ID (prefix)   TRUST      NAME
+  ─────────────────────────────────────────────────────────────────
+      0     10  12D3KooWH3uVF6wv…  Verified   alpha
+     20     32  12D3KooWQYhTNQdm…  Known      bravo
+
+  Blocks: [██████████░░░░░░░░░░████████████]
+
+  ⚠️  Gaps detected: 10 block(s) not served
+─────────────────────────────────────────────────────────────────────

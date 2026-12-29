@@ -11,8 +11,12 @@
 //!
 //! ```text
 //! kwaainet shard serve  →  TransformerShard  →  P2PClient::add_unary_handler
-//! kwaainet shard run    →  discover_chain (DHT)  →  call_block_forward (RPC)
+//! kwaainet shard run    →  gRPC ShardRun  →  daemon: run_streaming
+//!                          (discover_chain → pinned path → block RPCs)
 //! ```
+//!
+//! `run`, `chain`, `gap` and `circuit create` are gRPC clients of the daemon;
+//! they live in [`crate::shard_client`].
 
 use crate::peer_rpc::PeerRpc;
 use anyhow::{bail, Context, Result};
@@ -37,8 +41,8 @@ use crate::block_rpc::{
     PayloadType, ShardCell,
 };
 use crate::cli::{
-    CircuitAction, CircuitCloseArgs, CircuitCreateArgs, ShardAction, ShardArgs, ShardChainArgs,
-    ShardDownloadArgs, ShardRunArgs, ShardServeArgs,
+    CircuitAction, CircuitCloseArgs, ShardAction, ShardArgs, ShardDownloadArgs, ShardRunArgs,
+    ShardServeArgs,
 };
 use crate::config::{KwaaiNetConfig, DEFAULT_MAX_TOKENS};
 use crate::display::*;
@@ -47,7 +51,7 @@ use crate::reputation::ReputationStore;
 use crate::routing::conversation_cache::{
     decide, unix_ms, CacheReport, CacheState, ConversationCache, TurnLedger,
 };
-pub use crate::routing::{ChainPositionError, HopTiming};
+pub use crate::routing::ChainPositionError;
 use crate::routing::{KvRefused, RouteMode, Router};
 
 // ── Entrypoint ────────────────────────────────────────────────────────────────
@@ -98,12 +102,12 @@ pub async fn run(args: ShardArgs) -> Result<()> {
         }
         ShardAction::Run(a) => cmd_shard_run(a).await,
         ShardAction::Status => cmd_shard_status().await,
-        ShardAction::Chain(a) => cmd_shard_chain(a).await,
+        ShardAction::Chain(a) => crate::shard_client::chain(a).await,
         ShardAction::Api(a) => crate::shard_api::run(a).await,
         ShardAction::Download(a) => cmd_shard_download(a).await,
-        ShardAction::Gap => cmd_shard_gap().await,
+        ShardAction::Gap => crate::shard_client::gap().await,
         ShardAction::Circuit(action) => match action {
-            CircuitAction::Create(a) => cmd_circuit_create(a).await,
+            CircuitAction::Create(a) => crate::shard_client::circuit_create(a).await,
             CircuitAction::List => cmd_circuit_list().await,
             CircuitAction::Close(a) => cmd_circuit_close(a).await,
         },
@@ -150,97 +154,6 @@ pub async fn cmd_shard_download(args: ShardDownloadArgs) -> Result<()> {
         "Start serving: kwaainet shard serve --model-path \"{}\"",
         snapshot_dir.display()
     ));
-    print_separator();
-    Ok(())
-}
-
-// ── gap (dry-run gap detection) ───────────────────────────────────────────────
-
-/// Dry-run gap detection: show what block range this node would auto-assign
-/// without loading a model or registering an RPC handler.  Exit immediately.
-/// Use this to validate gap detection locally in seconds.
-async fn cmd_shard_gap() -> Result<()> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
-    let daemon_addr = daemon_socket();
-    let mut client = P2PClient::connect(&daemon_addr)
-        .await
-        .context("Cannot connect to node — start it first with `kwaainet start --daemon`")?;
-    let peer_id_hex = client
-        .identify()
-        .await
-        .context("Failed to get local peer ID")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
-
-    let total = cfg.model_total_blocks() as usize;
-    let target_blocks = cfg.blocks as usize;
-    let prefix = cfg.effective_dht_prefix();
-    let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
-        NetworkConfig::with_petals_bootstrap().bootstrap_peers
-    } else {
-        cfg.initial_peers.clone()
-    };
-
-    print_box_header("🔍 Gap Detection Dry-Run");
-    println!("  Peer ID:      {}", our_peer_id.to_base58());
-    println!("  DHT prefix:   {}", prefix);
-    println!("  Total blocks: {}", total);
-    println!("  Target blocks:{}", target_blocks);
-    println!();
-
-    // Run discovery (includes retry on empty chain).
-    print_info("Querying DHT…");
-    let chain = discover_chain(&mut client, &our_peer_id, &prefix, total, &bootstrap_peers).await;
-    let chain = if chain.is_empty() {
-        print_info("DHT returned no peers — waiting 5 s and retrying…");
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        discover_chain(&mut client, &our_peer_id, &prefix, total, &bootstrap_peers).await
-    } else {
-        chain
-    };
-
-    let others: Vec<_> = chain.iter().filter(|e| e.peer_id != our_peer_id).collect();
-    println!("  Other nodes visible: {}", others.len());
-    for e in &others {
-        println!(
-            "    {} → [{}, {})",
-            e.peer_id.to_base58(),
-            e.start_block,
-            e.end_block
-        );
-    }
-    println!();
-
-    let (start, end) =
-        crate::rebalancer::pick_gap_from_chain(&chain, &our_peer_id, total, target_blocks);
-
-    let is_gap = chain
-        .iter()
-        .filter(|e| e.peer_id != our_peer_id)
-        .any(|_| true)
-        && {
-            let mut cov = vec![0usize; total];
-            for e in chain.iter().filter(|e| e.peer_id != our_peer_id) {
-                for c in &mut cov[e.start_block.min(total)..e.end_block.min(total)] {
-                    *c += 1;
-                }
-            }
-            cov.iter().copied().min().unwrap_or(0) == 0
-        };
-
-    if others.is_empty() {
-        print_success(&format!(
-            "Would serve [{start}, {end}) — first node on network"
-        ));
-    } else if is_gap {
-        print_success(&format!(
-            "Would serve [{start}, {end}) — fills a genuine gap"
-        ));
-    } else {
-        print_success(&format!(
-            "Would serve [{start}, {end}) — joins as redundant (network fully covered)"
-        ));
-    }
     print_separator();
     Ok(())
 }
@@ -1455,594 +1368,23 @@ async fn cmd_shard_run_via_ollama(args: &ShardRunArgs, raw_url: &str) -> Result<
 // ── run ───────────────────────────────────────────────────────────────────────
 
 pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
-    // An explicit --max-tokens wins; otherwise the node's shard.max_tokens.
-    if args.max_tokens.is_none() {
-        args.max_tokens = Some(KwaaiNetConfig::load_or_create()?.shard.max_tokens());
-    }
     // --local: bypass all networking, load model in-process and infer directly.
-    if args.local {
-        return cmd_shard_run_local(args).await;
-    }
-
     // --inference-url: bypass block sharding, proxy to a remote Ollama instead.
-    if let Some(ref url) = args.inference_url {
-        return cmd_shard_run_via_ollama(&args, url).await;
-    }
-
-    let cfg = KwaaiNetConfig::load_or_create()?;
-
-    let model_ref = args.model.as_deref().unwrap_or(&cfg.model);
-    #[cfg(feature = "synthetic")]
-    let synthetic = args.synthetic;
-    #[cfg(feature = "synthetic")]
-    if synthetic != crate::synthetic::is_synthetic_model(model_ref) {
-        bail!(
-            "--synthetic and a model starting with {} go together (model: {model_ref})",
-            crate::synthetic::MODEL_PREFIX
-        );
-    }
-    // If a model was passed on the CLI that differs from config, build a temporary
-    // config with that model name so effective_dht_prefix() derives the right key.
-    let dht_prefix = if args.model.is_some() && args.model.as_deref() != Some(&cfg.model) {
-        let base = model_ref.split('/').next_back().unwrap_or(model_ref);
-        base.replace('.', "-")
-    } else {
-        cfg.effective_dht_prefix()
-    };
-    let total_blocks = args
-        .total_blocks
-        .unwrap_or_else(|| cfg.model_total_blocks() as usize);
-
-    print_box_header("🔗 KwaaiNet Distributed Inference");
-    println!("  Model:        {}", model_ref);
-    println!("  DHT prefix:   {}", dht_prefix);
-    println!("  Total blocks: {}", total_blocks);
-    println!("  Prompt:       {:?}", args.prompt);
-    println!();
-
-    // Connect to p2pd
-    let daemon_addr = daemon_socket();
-    let mut client = match P2PClient::connect(&daemon_addr).await {
-        Ok(c) => c,
-        Err(_) => {
-            print_error("Cannot connect to the KwaaiNet node — is it running?");
-            print_info("Start it:     kwaainet start --daemon");
-            print_info("Check status: kwaainet status");
-            print_info("View logs:    kwaainet logs --follow");
-            print_separator();
-            bail!("KwaaiNet node is not running");
+    // Both run here, so take their length from this side's config; the
+    // network path leaves an unset --max-tokens to the daemon.
+    if args.local || args.inference_url.is_some() {
+        if args.max_tokens.is_none() {
+            args.max_tokens = Some(KwaaiNetConfig::load_or_create()?.shard.max_tokens());
         }
-    };
-
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
-
-    let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
-        NetworkConfig::with_petals_bootstrap().bootstrap_peers
-    } else {
-        cfg.initial_peers.clone()
-    };
-
-    // ── Resolve chain: from circuit or fresh DHT discovery ─────────────────
-    let (chain, using_circuit) = if let Some(ref circuit_id) = args.circuit {
-        // Load pre-formed circuit — skip DHT discovery
-        let mut circuit = load_circuit_by_id(circuit_id)?;
-        circuit.last_used_epoch = now_epoch();
-
-        // Persist updated last_used timestamp
-        let mut all = load_circuits();
-        if let Some(c) = all.iter_mut().find(|c| c.id == circuit.id) {
-            c.last_used_epoch = circuit.last_used_epoch;
+        if args.local {
+            return cmd_shard_run_local(args).await;
         }
-        let _ = save_circuits(&all);
-
-        let mut entries: Vec<BlockServerEntry> =
-            circuit.chain.iter().filter_map(|e| e.to_entry()).collect();
-        refresh_circuit_addrs(
-            &mut entries,
-            &mut client,
-            &our_peer_id,
-            &dht_prefix,
-            total_blocks,
-            &bootstrap_peers,
-        )
-        .await;
-        println!("  Circuit:      {}", circuit.id);
-        println!("  Nodes:        {} (from circuit)", entries.len());
-        (entries, true)
-    } else {
-        // Fresh DHT discovery
-        print!("  Discovering block circuit from DHT…");
-
-        let chain = discover_chain(
-            &mut client,
-            &our_peer_id,
-            &dht_prefix,
-            total_blocks,
-            &bootstrap_peers,
-        )
-        .await;
-
-        // Apply optional name filter (e.g. --name-filter v0.2.3)
-        let chain = if let Some(ref f) = args.name_filter {
-            let filtered: Vec<_> = chain
-                .into_iter()
-                .filter(|e| e.public_name.contains(f.as_str()))
-                .collect();
-            if filtered.is_empty() {
-                println!("no nodes matched filter {:?}", f);
-                print_warning(&format!(
-                    "No block servers with name containing {:?} found.",
-                    f
-                ));
-                print_separator();
-                return Ok(());
-            }
-            filtered
-        } else {
-            chain
-        };
-
-        if chain.is_empty() {
-            println!("no nodes found");
-            println!();
-            print_warning("No block servers found in DHT for this model.");
-            print_info("Start serving with: kwaainet shard serve --model <path>");
-            print_separator();
-            return Ok(());
-        }
-        (chain, false)
-    };
-    let _ = using_circuit; // used for display above
-    println!("{} node(s)", chain.len());
-
-    // Load reputation store and enrich chain entries with local trust scores.
-    let rep_store = if cfg.reputation.enabled {
-        let store = ReputationStore::load();
-        let mut enriched = chain;
-        for entry in &mut enriched {
-            let peer_b58 = entry.peer_id.to_base58();
-            let score = store.score(&peer_b58);
-            entry.trust_score = Some(score.score);
-        }
-        // Re-assign so borrow checker is happy.
-        let rep = Arc::new(std::sync::Mutex::new(store));
-        (enriched, Some(rep))
-    } else {
-        (chain, None)
-    };
-    let (chain, reputation) = rep_store;
-
-    // Validate coverage
-    let covered = coverage_check(&chain, total_blocks);
-    if !covered {
-        print_warning("Block circuit has gaps — inference may be incomplete.");
-    }
-
-    println!();
-    for (i, entry) in chain.iter().enumerate() {
-        let tier_label = if let Some(ref rep) = reputation {
-            if let Ok(store) = rep.lock() {
-                format!(
-                    "  {}",
-                    store.score(&entry.peer_id.to_base58()).tier.as_str()
-                )
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        println!(
-            "  [{:>2}] blocks {:>3}–{:>3}  {}  ({}){}",
-            i + 1,
-            entry.start_block,
-            entry.end_block - 1,
-            truncate_str(&entry.peer_id.to_base58(), 17),
-            truncate_str(&entry.public_name, 30),
-            tier_label,
-        );
-    }
-    println!();
-
-    use kwaai_inference::tokenizer::Tokenizer as _;
-    // Synthetic runs have no tokenizer: prompt bytes are the token ids, and
-    // nothing ends generation but --max-tokens.
-    #[cfg(feature = "synthetic")]
-    let synthetic_hidden =
-        synthetic.then(|| cfg.shard.synthetic.clone().unwrap_or_default().hidden_dim as usize);
-    #[cfg(not(feature = "synthetic"))]
-    let synthetic_hidden: Option<usize> = None;
-    let (tokenizer, prefill_chunk) = match synthetic_hidden {
-        Some(hidden) => (None, prefill_chunk_tokens(hidden)),
-        None => {
-            let model_dir = match &args.model_path {
-                Some(p) => p.clone(),
-                None => hf::resolve_snapshot(model_ref)?,
-            };
-            (
-                Some(load_run_tokenizer(&model_dir)?),
-                prefill_chunk_tokens_for_model(&model_dir),
-            )
-        }
-    };
-    let (token_ids, eos_id) = match &tokenizer {
-        Some(t) => encode_prompt(t, &args.prompt)?,
-        None => (args.prompt.bytes().map(u32::from).collect(), u32::MAX),
-    };
-    if token_ids.is_empty() {
-        bail!("empty prompt");
-    }
-    let session_id: u64 = args.session_id.unwrap_or_else(rand_session_id);
-    let mut router =
-        Router::open(RouteMode::resolve(args.route, &cfg), &client, &our_peer_id).await;
-    let max_tokens = args.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
-    let sampling = crate::block_rpc::SamplingParams {
-        temperature: args.temperature,
-        top_k: args.top_k as u32,
-        top_p: args.top_p,
-    };
-
-    println!("  Input tokens: {}", token_ids.len());
-    println!("  Session ID:   {}", session_id);
-    println!("  Max tokens:   {}", max_tokens);
-    print_separator();
-
-    // Connect to all block-server peers — best effort, handing the daemon the
-    // addresses each one published so that later dials can reuse them too.
-    for entry in &chain {
-        let _ = client
-            .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
-            .await;
-    }
-    let mut unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
-
-    // ── Inference loop ────────────────────────────────────────────────────────
-    let mut generated_ids: Vec<u32> = Vec::new();
-    let mut cur = PrefillCursor::new(token_ids.clone(), session_id, prefill_chunk);
-    let mut failed_peers: std::collections::HashSet<PeerId> = std::collections::HashSet::new();
-
-    // Pin the peer path for this session — same peers handle the same blocks
-    // on every token so their KV-caches stay coherent.
-    let mut pinned_path = build_pinned_path_ranked(
-        &chain,
-        total_blocks,
-        &failed_peers,
-        &unreached,
-        Some(&our_peer_id),
-    )?;
-
-    println!("  Pinned path:");
-    for (i, entry) in pinned_path.iter().enumerate() {
-        println!(
-            "    [{:>2}] blocks {:>3}–{:>3}  {}",
-            i + 1,
-            entry.start_block,
-            entry.end_block - 1,
-            entry.public_name,
-        );
-    }
-    println!();
-
-    let show_stats = args.stats;
-    #[cfg(feature = "synthetic")]
-    let mut synthetic_kv_resets = 0usize;
-    #[cfg(feature = "synthetic")]
-    let mut synthetic_steps = 0usize;
-    // A session's prompt is whatever its seq_pos 0 step sent.
-    #[cfg(feature = "synthetic")]
-    let mut synthetic_prompt_len = 0u32;
-    let mut token_times_ms: Vec<f64> = Vec::new();
-    // Decode steps that re-prefilled after a failed hop: kept out of decode stats.
-    let mut reprefill_ms: Vec<f64> = Vec::new();
-    let mut session_replaced = false;
-    // Per-token hop breakdowns: outer index = token, inner = hops for that token.
-    let mut all_hop_timings: Vec<Vec<HopTiming>> = Vec::new();
-    let generation_start = std::time::Instant::now();
-
-    let n_input = token_ids.len();
-    let mut prefill_spinner: Option<crate::progress::Spinner> = Some(
-        crate::progress::Spinner::start(format!("Prefilling {n_input} input token(s)")),
-    );
-    let mut gen_bar = crate::progress::GenBar::new(max_tokens);
-
-    // The sink accumulates the same per-hop timings the `--stats` table has
-    // always used; nothing else consumes progress on the CLI path. It is
-    // drained once per token, so a chunked prefill counts as one.
-    let hop_sink = HopTimingSink::new();
-    let sink_ref: Option<&dyn ProgressSink> = show_stats.then_some(&hop_sink as &dyn ProgressSink);
-    let mut token_start = std::time::Instant::now();
-    let mut reprefilled = false;
-
-    loop {
-        // While prefilling, a step is one chunk of the prompt (#301); a token
-        // is sampled only once the whole prompt is in every hop's KV.
-        let step = cur.step();
-        let (shape, data) = token_ids_to_bytes(&step);
-        let request = InferenceRequest {
-            session_id: cur.session_id,
-            seq_pos: cur.seq_pos as u32,
-            payload_type: PayloadType::TokenIds,
-            shape,
-            data,
-            // Sent on every chunk, including prefill chunks whose token is
-            // discarded: a 4-byte reply beats [1, n, vocab] logits.
-            sample: Some(sampling),
-            expect_kv: None,
-        };
-
-        // Forward through the pinned path.
-        let token_ctx = TokenContext::new(
-            generated_ids.len(),
-            cur.prefilling(),
-            generation_start,
-            cur.session_id,
-            cur.seq_pos as u32,
-        );
-        let logits_bytes = match router
-            .forward(
-                &mut client,
-                &pinned_path,
-                total_blocks,
-                cur.session_id,
-                cur.seq_pos as u32,
-                request,
-                Some(&our_peer_id),
-                &mut failed_peers,
-                &unreached,
-                sink_ref,
-                reputation.clone(),
-                token_ctx,
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                // Move to a clean line before printing the warning so it doesn't
-                // appear inline with the last-printed token.
-                if !generated_ids.is_empty() {
-                    println!();
-                }
-                print_warning(&format!(
-                    "{e:#} — rebuilding path and re-prefilling {} token(s) in a new session",
-                    token_ids.len() + generated_ids.len()
-                ));
-                unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
-                pinned_path = build_pinned_path_ranked(
-                    &chain,
-                    total_blocks,
-                    &failed_peers,
-                    &unreached,
-                    Some(&our_peer_id),
-                )?;
-                // Discard the partial hops from the attempt that failed, so the
-                // stats table reports only the path that actually produced the
-                // token — matching the pre-sink `token_hops.clear()`.
-                let _ = hop_sink.take();
-                cur.restart(&generated_ids)
-                    .map_err(|r| anyhow::anyhow!("{e:#}; {r}"))?;
-                reprefilled = !generated_ids.is_empty();
-                if args.session_id.is_some() && !session_replaced {
-                    print_warning(&format!("--session-id replaced by {}", cur.session_id));
-                    session_replaced = true;
-                } else {
-                    print_info(&format!("Session ID:   {}", cur.session_id));
-                }
-                // Re-indent so the resumed token stream starts cleanly.
-                if !generated_ids.is_empty() {
-                    use std::io::Write as _;
-                    print!("  ");
-                    std::io::stdout().flush().ok();
-                }
-                continue;
-            }
-        };
-        // Every step is verified, prefill chunks included.
-        #[cfg(feature = "synthetic")]
-        let verified = if synthetic {
-            let seq_pos = cur.seq_pos as u32;
-            let path: Vec<(Vec<u8>, u32, u32)> = pinned_path
-                .iter()
-                .map(|e| {
-                    (
-                        e.peer_id.to_bytes(),
-                        e.start_block as u32,
-                        e.end_block as u32,
-                    )
-                })
-                .collect();
-            if seq_pos == 0 {
-                synthetic_prompt_len = step.len() as u32;
-            }
-            let v = crate::synthetic::verify_final(
-                &logits_bytes.shape,
-                &logits_bytes.data,
-                &crate::synthetic::Expected {
-                    session_id: cur.session_id,
-                    seq_pos,
-                    token_ids: &step,
-                    prompt_len: synthetic_prompt_len,
-                    total_blocks: total_blocks as u32,
-                    path: &path,
-                },
-            )
-            .with_context(|| format!("synthetic verification failed at seq_pos {seq_pos}"))?;
-            synthetic_steps += 1;
-            synthetic_kv_resets += v.kv_resets;
-            Some(v.next_token)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "synthetic"))]
-        let verified: Option<u32> = None;
-        if !cur.advance(step.len()) {
-            continue; // more of the prompt to prefill
-        }
-
-        if show_stats && !reprefilled {
-            let token_hops = hop_sink.take();
-            if !token_hops.is_empty() {
-                all_hop_timings.push(token_hops);
-            }
-        }
-
-        // Stop prefill spinner and print "Assistant:" header after the first forward pass.
-        if generated_ids.is_empty() {
-            let prefill_ms = token_start.elapsed().as_secs_f64() * 1000.0;
-            if let Some(sp) = prefill_spinner.take() {
-                sp.finish(format!(
-                    "✓ Prefill  {prefill_ms:.0} ms  ({n_input} input token(s))"
-                ))
-                .await;
-            }
-            println!();
-            println!("  Assistant:");
-            print!("  ");
-            use std::io::Write as _;
-            std::io::stdout().flush().ok();
-        }
-
-        let next_id = match verified {
-            Some(t) => t,
-            // The last node sampled it, or (an older node) returned logits we sample here.
-            None => crate::block_rpc::next_token(&logits_bytes, sampling)?,
-        };
-
-        // Decode and print incrementally
-        let piece = match &tokenizer {
-            Some(t) => t.decode(&[next_id]).ok(),
-            None => Some(format!("#{next_id} ")),
-        };
-        if let Some(piece) = piece {
-            print!("{}", piece);
-            use std::io::Write as _;
-            std::io::stdout().flush().ok();
-        }
-
-        let token_ms = token_start.elapsed().as_secs_f64() * 1000.0;
-        if reprefilled {
-            reprefill_ms.push(token_ms);
-        } else {
-            token_times_ms.push(token_ms);
-        }
-
-        generated_ids.push(next_id);
-
-        if generated_ids.len() > 1 {
-            gen_bar.tick(generated_ids.len(), token_ms);
-        }
-
-        // Stopping conditions
-        if next_id == eos_id || generated_ids.len() >= max_tokens {
-            break;
-        }
-
-        // Next decode step: send just the new token
-        cur.push(next_id);
-        token_start = std::time::Instant::now();
-        reprefilled = false;
-    }
-
-    let total_secs = generation_start.elapsed().as_secs_f64();
-    let n = generated_ids.len();
-    let tps = gen_bar.tps();
-
-    println!();
-    println!();
-    print_success(&format!(
-        "Generated {} tok  •  {:.1} tok/s  •  {:.1}s",
-        n, tps, total_secs
-    ));
-
-    if show_stats && !token_times_ms.is_empty() {
-        let prefill_ms = token_times_ms[0];
-        let decode_times: &[f64] = if token_times_ms.len() > 1 {
-            &token_times_ms[1..]
-        } else {
-            &[]
-        };
-        let decode_avg_ms = if decode_times.is_empty() {
-            0.0
-        } else {
-            decode_times.iter().sum::<f64>() / decode_times.len() as f64
-        };
-        let decode_min = decode_times.iter().copied().fold(f64::INFINITY, f64::min);
-        let decode_max = decode_times
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        let tps = if total_secs > 0.0 {
-            n as f64 / total_secs
-        } else {
-            0.0
-        };
-
-        println!();
-        println!("  ── Timing ────────────────────────────────────────────────");
-        println!(
-            "  Prefill:       {:>8.0}ms  ({} input tokens)",
-            prefill_ms,
-            token_ids.len()
-        );
-        if !decode_times.is_empty() {
-            println!(
-                "  Decode avg:    {:>8.0}ms/tok  (min {:.0}, max {:.0})",
-                decode_avg_ms, decode_min, decode_max
-            );
-        }
-        if !reprefill_ms.is_empty() {
-            println!(
-                "  Re-prefills:   {:>8}  ({:.0}ms, not in decode avg)",
-                reprefill_ms.len(),
-                reprefill_ms.iter().sum::<f64>()
-            );
-        }
-        println!("  Total:         {:>8.1}s", total_secs);
-        println!("  Throughput:    {:>8.1} tok/s", tps);
-        println!("  Hops:          {:>8}", pinned_path.len());
-        println!("  Route:         {}", router.summary());
-        #[cfg(feature = "synthetic")]
-        if synthetic {
-            println!(
-                "  Synthetic:     {:>8} steps verified, {} KV reset(s)",
-                synthetic_steps, synthetic_kv_resets
-            );
-        }
-
-        // Per-hop breakdown: average elapsed across all decode tokens (skip prefill at index 0).
-        if !all_hop_timings.is_empty() {
-            let decode_hops: Vec<&Vec<HopTiming>> = all_hop_timings.iter().skip(1).collect();
-            if !decode_hops.is_empty() {
-                println!();
-                println!("  ── Per-hop (decode avg) ──────────────────────────────────");
-                // Use first token's hops as the slot template (path is pinned, so slots are stable).
-                let n_hops = decode_hops[0].len();
-                for slot in 0..n_hops {
-                    let times: Vec<f64> = decode_hops
-                        .iter()
-                        .filter_map(|tok| tok.get(slot).map(|h| h.3))
-                        .collect();
-                    if times.is_empty() {
-                        continue;
-                    }
-                    let avg = times.iter().sum::<f64>() / times.len() as f64;
-                    let min = times.iter().copied().fold(f64::INFINITY, f64::min);
-                    let max = times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let (name, start, end, _) = &decode_hops[0][slot];
-                    let blocks = end - start;
-                    println!(
-                        "  [{slot}] {name:<35} blocks {start:>3}–{end:>3} ({blocks:>2} blks)  \
-                         avg {avg:>6.0}ms  min {min:.0}  max {max:.0}",
-                    );
-                }
-            }
+        if let Some(url) = args.inference_url.clone() {
+            return cmd_shard_run_via_ollama(&args, &url).await;
         }
     }
-
-    print_separator();
-
-    Ok(())
+    // Distributed inference runs in the daemon (#316 T3).
+    crate::shard_client::run(args).await
 }
 
 fn load_run_tokenizer(model_dir: &Path) -> Result<kwaai_inference::tokenizer::BpeTokenizer> {
@@ -2050,43 +1392,16 @@ fn load_run_tokenizer(model_dir: &Path) -> Result<kwaai_inference::tokenizer::Bp
         .context("Failed to load tokenizer")
 }
 
-/// Apply the chat template the vocab implies, tokenize, and prepend BOS.
-/// Returns the ids and the EOS id.
-fn encode_prompt(
-    tokenizer: &kwaai_inference::tokenizer::BpeTokenizer,
-    prompt: &str,
-) -> Result<(Vec<u32>, u32)> {
-    use kwaai_inference::tokenizer::Tokenizer as _;
-
-    let formatted_prompt = format_user_turn(|t| tokenizer.token_to_id(t).is_some(), prompt);
-
-    let mut token_ids: Vec<u32> = tokenizer
-        .encode(&formatted_prompt)
-        .context("Failed to encode prompt")?;
-
-    // Prepend BOS token if available
-    if let Some(bos) = tokenizer.bos_token_id() {
-        token_ids.insert(0, bos);
-    }
-    Ok((token_ids, tokenizer.eos_token_id().unwrap_or(2)))
-}
-
 // ── streaming API ─────────────────────────────────────────────────────────────
 //
-// `run_streaming` is the non-printing twin of [`cmd_shard_run`]. It drives the
-// same end-to-end distributed-inference path (connect p2pd → DHT discovery →
-// chain pinning → tokenize → per-token forward loop) but yields events on a
-// stream instead of writing to stdout. The in-process gRPC server uses this
-// to power the GUI's `Session::ShardRun` operation without re-implementing the
-// dispatch logic.
-//
-// The CLI `cmd_shard_run` deliberately remains a separate path so its existing
-// stdout decoration (box headers, spinners, per-hop stats, etc.) is unchanged
-// and verifiable byte-for-byte. The shared substrate is the existing pub
-// helpers — `discover_chain`, `build_pinned_path_ranked`, `forward_through_chain`,
-// `sample_token`, `f16_bytes_to_tensor`, `token_ids_to_bytes`,
-// `BpeTokenizer::from_file` — so the only duplication is the ~50-line outer
-// loop driver, which differs between the two consumers anyway.
+// `run_streaming` is the one implementation of distributed inference: DHT
+// discovery (or a saved circuit) → chain pinning → tokenize → per-token
+// forward loop with rebuilds and KV sessions, yielding events on a stream
+// instead of writing to stdout. The daemon's gRPC `ShardRun` handler drives
+// it, and every client goes through that handler — the GUI, `kwaainet shard
+// run` and `kwaainet shard api` (#316 T3). The CLI rebuilds its transcript
+// (box headers, spinner, `--stats`) from the run's `InferenceEvent`s; see
+// `shard_client`.
 
 /// Options for [`run_streaming`].
 pub struct ShardRunOptions {
@@ -2095,8 +1410,7 @@ pub struct ShardRunOptions {
     pub turns: Vec<Turn>,
     /// HF model id override. `None` means use `config.model`.
     pub model: Option<String>,
-    /// Generation cap. `None` means the same default as `cmd_shard_run`
-    /// uses today (200).
+    /// Generation cap. `None` means the node's `shard.max_tokens`.
     pub max_tokens: Option<usize>,
     /// Pre-formed circuit id to use instead of fresh DHT discovery.
     pub circuit_id: Option<String>,
@@ -2109,6 +1423,45 @@ pub struct ShardRunOptions {
     /// Resume this conversation's session from `conversations` when it can.
     pub conversation_id: Option<String>,
     pub conversations: Option<Arc<ConversationCache>>,
+    /// Transformer blocks in the model. `None`: the model config's.
+    pub total_blocks: Option<usize>,
+    /// First attempt's session id. `None`: random. A rebuild always moves on.
+    pub session_id: Option<u64>,
+    /// `None`: temperature 1.0, top_k 0, top_p 1.0 — `ShardRunArgs`' defaults.
+    pub sampling: Option<crate::block_rpc::SamplingParams>,
+    /// `None`: `shard.forward_chain.originate`.
+    pub route: Option<RouteMode>,
+    /// Only block servers whose announced name contains this.
+    pub name_filter: Option<String>,
+    /// Only this block server.
+    pub peer_id: Option<PeerId>,
+    /// Tokenize the last turn's content as given, with no chat template.
+    pub raw_prompt: bool,
+    /// Directory holding tokenizer.json. `None`: the model's HF snapshot.
+    pub model_path: Option<PathBuf>,
+}
+
+impl ShardRunOptions {
+    /// A run of `turns` with every other choice left to the node.
+    pub fn new(turns: Vec<Turn>) -> Self {
+        Self {
+            turns,
+            model: None,
+            max_tokens: None,
+            circuit_id: None,
+            events: false,
+            conversation_id: None,
+            conversations: None,
+            total_blocks: None,
+            session_id: None,
+            sampling: None,
+            route: None,
+            name_filter: None,
+            peer_id: None,
+            raw_prompt: false,
+            model_path: None,
+        }
+    }
 }
 
 /// Events emitted by [`run_streaming`]. Every successful generation ends with
@@ -2170,6 +1523,7 @@ pub enum ProgressPhase {
     PathRebuild,
     TokenSampled,
     Complete,
+    Servers,
 }
 
 /// Why a hop failed, which decides whether the peer stays eligible for the
@@ -2199,6 +1553,8 @@ pub struct ProgressHop {
     pub block_end: usize,
     pub is_self: bool,
     pub trust_score: Option<f64>,
+    /// Local trust tier label; `None` with reputation disabled.
+    pub trust_tier: Option<String>,
     pub throughput: f64,
 }
 
@@ -2238,6 +1594,17 @@ pub struct InferenceProgress {
     pub hops: Vec<ProgressHop>,
     /// COMPLETE only: progress events lost to a full channel before it.
     pub dropped_events: Option<u64>,
+    /// RESOLVED: the generation cap in force.
+    pub max_tokens: Option<usize>,
+    /// CHAIN_PINNED: prompt length in tokens.
+    pub input_tokens: Option<usize>,
+    /// COMPLETE: how decode steps travelled ([`Router::summary`]).
+    pub route: Option<String>,
+    /// COMPLETE, synthetic runs: verified steps and reported KV resets.
+    pub synthetic_steps: Option<usize>,
+    pub synthetic_kv_resets: Option<usize>,
+    /// SERVERS: the candidate block servers.
+    pub servers: Vec<ProgressHop>,
 }
 
 impl InferenceProgress {
@@ -2273,6 +1640,12 @@ impl InferenceProgress {
             circuit_id: None,
             hops: Vec::new(),
             dropped_events: None,
+            max_tokens: None,
+            input_tokens: None,
+            route: None,
+            synthetic_steps: None,
+            synthetic_kv_resets: None,
+            servers: Vec::new(),
         }
     }
 
@@ -2443,45 +1816,15 @@ pub fn emit_progress(sink: Option<&dyn ProgressSink>, ev: impl FnOnce() -> Infer
     }
 }
 
-/// CLI sink: keeps successful hops as [`HopTiming`] for the `--stats` table
-/// and drops everything else, so `cmd_shard_run`'s output is unchanged.
-///
-/// Uses a `Mutex` rather than a `RefCell` because [`ProgressSink`] is
-/// `Send + Sync`: a `!Sync` sink would make `forward_through_chain`'s future
-/// `!Send` and fail at the `tokio::spawn` in [`run_streaming`], with an
-/// error pointing nowhere near the cause.
-#[derive(Default)]
-pub struct HopTimingSink {
-    timings: std::sync::Mutex<Vec<HopTiming>>,
-}
-
-impl HopTimingSink {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Drain the accumulated timings, leaving the sink empty and reusable.
-    pub fn take(&self) -> Vec<HopTiming> {
-        match self.timings.lock() {
-            Ok(mut g) => std::mem::take(&mut *g),
-            Err(_) => Vec::new(),
-        }
-    }
-}
-
-impl ProgressSink for HopTimingSink {
-    fn emit(&self, ev: InferenceProgress) {
-        if ev.phase != ProgressPhase::HopOk {
-            return;
-        }
-        // Rebuild exactly the tuple the pre-sink code pushed.
-        if let (Some(name), Some(start), Some(end), Some(ms)) =
-            (ev.peer_name, ev.block_start, ev.block_end, ev.duration_ms)
-        {
-            if let Ok(mut g) = self.timings.lock() {
-                g.push((name, start, end, ms));
-            }
-        }
+/// As [`emit_progress`], but waits for channel room instead of dropping: for
+/// the once-per-path events (RESOLVED, CHAIN_PINNED, PATH_REBUILD) a client
+/// builds its transcript from. Per-hop events stay best-effort.
+pub async fn emit_awaited(
+    sink: Option<&ChannelProgressSink>,
+    ev: impl FnOnce() -> InferenceProgress,
+) {
+    if let Some(s) = sink {
+        s.send_awaited(ev()).await;
     }
 }
 
@@ -2545,15 +1888,15 @@ impl ProgressSink for ChannelProgressSink {
 /// Drive distributed inference end-to-end and yield [`ShardRunEvent`]s as
 /// tokens are produced. The final event is always `Done` or `Error`.
 ///
-/// Behaviour notes vs [`cmd_shard_run`]:
+/// Behaviour notes:
 ///
 /// - No stdout writes from this function. Side effects from helpers
 ///   (notably `print_warning` inside `forward_through_chain` on transient
-///   peer errors) are unchanged — they're acceptable in the daemon context
-///   today and out of scope for this refactor.
+///   peer errors) land in the daemon's log; a client sees the same facts as
+///   `HOP_FAILED` events.
 /// - The local node is honoured as a hop when it appears in the discovered
 ///   chain — `forward_through_chain` calls it through the daemon like any
-///   other peer, just like the CLI path.
+///   other peer.
 /// - On an empty chain (no peers serving the model) we poll every 2 s for up
 ///   to 30 s before yielding
 ///   `Error(anyhow!("no peers serving model …"))`.
@@ -2616,7 +1959,15 @@ async fn run_streaming_inner<P: PeerRpc>(
     } else {
         cfg.effective_dht_prefix()
     };
-    let total_blocks = cfg.model_total_blocks() as usize;
+    let total_blocks = opts
+        .total_blocks
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| cfg.model_total_blocks() as usize);
+    // A synthetic model has no tokenizer and no weights: prompt bytes are the
+    // token ids, every step's payload is verified end to end, and nothing
+    // ends generation but max_tokens.
+    #[cfg(feature = "synthetic")]
+    let synthetic = crate::synthetic::is_synthetic_model(&model_ref);
 
     // Run clock. Every progress event is stamped relative to this, so a
     // client can lay out a timeline without trusting clock skew between us.
@@ -2624,21 +1975,28 @@ async fn run_streaming_inner<P: PeerRpc>(
     let progress = opts.events.then(|| ChannelProgressSink::new(tx.clone()));
     let sink: Option<&dyn ProgressSink> = progress.as_ref().map(|s| s as &dyn ProgressSink);
 
-    emit_progress(sink, || {
-        InferenceProgress::new(run_started, ProgressPhase::Resolved)
+    // An explicit length wins; otherwise shard.max_tokens, read per run.
+    let max_tokens = opts
+        .max_tokens
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| cfg.shard.max_tokens());
+
+    emit_awaited(progress.as_ref(), || {
+        let mut ev = InferenceProgress::new(run_started, ProgressPhase::Resolved)
             .model(&model_ref, &dht_prefix)
             .total_blocks(total_blocks)
-            .msg(format!("{model_ref} · {total_blocks} blocks"))
-    });
+            .msg(format!("{model_ref} · {total_blocks} blocks"));
+        ev.max_tokens = Some(max_tokens);
+        ev
+    })
+    .await;
 
-    // An explicit length wins; otherwise shard.max_tokens, read per run.
-    let max_tokens = opts.max_tokens.unwrap_or_else(|| cfg.shard.max_tokens());
-    // Sampling defaults also mirror ShardRunArgs.
-    let sampling = crate::block_rpc::SamplingParams {
+    // Sampling defaults mirror ShardRunArgs.
+    let sampling = opts.sampling.unwrap_or(crate::block_rpc::SamplingParams {
         temperature: 1.0,
         top_k: 0,
         top_p: 1.0,
-    };
+    });
 
     let mut client = rpc?;
     let our_peer_id = client.identify().await.context("identify peer")?;
@@ -2649,6 +2007,8 @@ async fn run_streaming_inner<P: PeerRpc>(
         total_blocks,
         bootstrap_peers: discovery_bootstrap_peers(&cfg),
         circuit_id: opts.circuit_id.clone(),
+        name_filter: opts.name_filter.clone(),
+        only_peer: opts.peer_id,
         reputation: cfg
             .reputation
             .enabled
@@ -2657,25 +2017,57 @@ async fn run_streaming_inner<P: PeerRpc>(
     };
     let reputation = route.reputation.clone();
 
-    // ── Tokenize / format prompt (matches cmd_shard_run exactly) ──
-    let model_dir = hf::resolve_snapshot(&model_ref)?;
-    let tokenizer_path = model_dir.join("tokenizer.json");
-    let tokenizer = kwaai_inference::tokenizer::BpeTokenizer::from_file(&tokenizer_path)
-        .context("Failed to load tokenizer")?;
+    // ── Tokenize / format prompt ──
     use kwaai_inference::tokenizer::Tokenizer as _;
-
-    let formatted_prompt = format_chat(|t| tokenizer.token_to_id(t).is_some(), &opts.turns);
-
-    let mut token_ids: Vec<u32> = tokenizer
-        .encode(&formatted_prompt)
-        .context("Failed to encode prompt")?;
-    if let Some(bos) = tokenizer.bos_token_id() {
-        token_ids.insert(0, bos);
+    #[cfg(feature = "synthetic")]
+    let synthetic_hidden =
+        synthetic.then(|| cfg.shard.synthetic.clone().unwrap_or_default().hidden_dim as usize);
+    #[cfg(not(feature = "synthetic"))]
+    let synthetic_hidden: Option<usize> = None;
+    // The text a raw or synthetic run sends: the last turn, untemplated.
+    let last_content = opts
+        .turns
+        .last()
+        .map(|t| t.content.as_str())
+        .unwrap_or_default();
+    let (tokenizer, token_ids, eos_id, chunk) = match synthetic_hidden {
+        Some(hidden) => (
+            None,
+            last_content.bytes().map(u32::from).collect::<Vec<u32>>(),
+            u32::MAX,
+            prefill_chunk_tokens(hidden),
+        ),
+        None => {
+            let model_dir = match &opts.model_path {
+                Some(p) => p.clone(),
+                None => hf::resolve_snapshot(&model_ref)?,
+            };
+            let tokenizer = load_run_tokenizer(&model_dir)?;
+            let formatted_prompt = if opts.raw_prompt {
+                last_content.to_string()
+            } else {
+                format_chat(|t| tokenizer.token_to_id(t).is_some(), &opts.turns)
+            };
+            let mut ids: Vec<u32> = tokenizer
+                .encode(&formatted_prompt)
+                .context("Failed to encode prompt")?;
+            if let Some(bos) = tokenizer.bos_token_id() {
+                ids.insert(0, bos);
+            }
+            let eos = tokenizer.eos_token_id().unwrap_or(2);
+            (
+                Some(tokenizer),
+                ids,
+                eos,
+                prefill_chunk_tokens_for_model(&model_dir),
+            )
+        }
+    };
+    if token_ids.is_empty() {
+        bail!("empty prompt");
     }
-    let eos_id = tokenizer.eos_token_id().unwrap_or(2);
-    let mode = RouteMode::resolve(None, &cfg);
+    let mode = RouteMode::resolve(opts.route, &cfg);
     let mut router = Router::open(mode, &client, &our_peer_id).await;
-    let chunk = prefill_chunk_tokens_for_model(&model_dir);
 
     // ── Resume the conversation's cached session, or pin a fresh path ──
     let conversation = opts
@@ -2715,7 +2107,8 @@ async fn run_streaming_inner<P: PeerRpc>(
                 Some(&our_peer_id),
             )?;
             chain = Some(c);
-            let cur = PrefillCursor::new(token_ids.clone(), rand_session_id(), chunk);
+            let session_id = opts.session_id.unwrap_or_else(rand_session_id);
+            let cur = PrefillCursor::new(token_ids.clone(), session_id, chunk);
             let ledger = TurnLedger::fresh(cur.session_id, &path);
             (path, cur, ledger)
         }
@@ -2723,8 +2116,8 @@ async fn run_streaming_inner<P: PeerRpc>(
     // Generation of the pinned path: incremented on every rebuild, so a client
     // can tell the reroute after a failure from the original route.
     let mut path_attempt = 1usize;
-    emit_progress(sink, || {
-        InferenceProgress::new(run_started, ProgressPhase::ChainPinned)
+    emit_awaited(progress.as_ref(), || {
+        let mut ev = InferenceProgress::new(run_started, ProgressPhase::ChainPinned)
             .hops(progress_hops(&pinned_path, &our_peer_id))
             .total_blocks(total_blocks)
             .attempt(path_attempt)
@@ -2732,8 +2125,12 @@ async fn run_streaming_inner<P: PeerRpc>(
                 "{} hop(s){}",
                 pinned_path.len(),
                 if resumed { ", cached session" } else { "" }
-            ))
-    });
+            ));
+        ev.session_id = Some(cur.session_id.to_string());
+        ev.input_tokens = Some(token_ids.len());
+        ev
+    })
+    .await;
     if let Some(r) = turn.report() {
         let _ = tx.send(ShardRunEvent::Cache(r)).await;
     }
@@ -2742,6 +2139,13 @@ async fn run_streaming_inner<P: PeerRpc>(
     let mut token_started = std::time::Instant::now();
     // Whether a step has landed on the current session this turn.
     let mut confirmed = false;
+    #[cfg(feature = "synthetic")]
+    let mut synthetic_steps = 0usize;
+    #[cfg(feature = "synthetic")]
+    let mut synthetic_kv_resets = 0usize;
+    // A session's prompt is whatever its seq_pos 0 step sent.
+    #[cfg(feature = "synthetic")]
+    let mut synthetic_prompt_len = 0u32;
 
     let finish = loop {
         // A cancelled run stores what it confirmed now, not at its next token,
@@ -2818,7 +2222,7 @@ async fn run_streaming_inner<P: PeerRpc>(
                 confirmed = false;
                 // Rebuild the path and re-prefill in a fresh session, matching
                 // cmd_shard_run's recovery behaviour.
-                emit_progress(sink, || {
+                emit_awaited(progress.as_ref(), || {
                     let cause = if uncounted {
                         why.clone()
                     } else {
@@ -2835,7 +2239,8 @@ async fn run_streaming_inner<P: PeerRpc>(
                         .map(|c| c.block)
                         .or_else(|| e.downcast_ref::<KvRefused>().map(|k| k.block));
                     ev
-                });
+                })
+                .await;
                 // A resumed turn skipped discovery; the rebuild needs it.
                 if chain.is_none() {
                     chain = Some(route.chain(&mut client, sink).await?);
@@ -2850,30 +2255,81 @@ async fn run_streaming_inner<P: PeerRpc>(
                     Some(&our_peer_id),
                 )?;
                 path_attempt += 1;
-                emit_progress(sink, || {
-                    InferenceProgress::new(run_started, ProgressPhase::ChainPinned)
-                        .hops(progress_hops(&pinned_path, &our_peer_id))
-                        .total_blocks(total_blocks)
-                        .attempt(path_attempt)
-                        .msg(format!("{} hop(s)", pinned_path.len()))
-                });
                 if uncounted {
                     cur.restart_uncounted(&generated_ids);
                 } else {
                     cur.restart(&generated_ids)
                         .map_err(|r| anyhow::anyhow!("{e:#}; {r}"))?;
                 }
+                // After the restart, so it names the session the new path runs.
+                emit_awaited(progress.as_ref(), || {
+                    let mut ev = InferenceProgress::new(run_started, ProgressPhase::ChainPinned)
+                        .hops(progress_hops(&pinned_path, &our_peer_id))
+                        .total_blocks(total_blocks)
+                        .attempt(path_attempt)
+                        .msg(format!("{} hop(s)", pinned_path.len()));
+                    ev.session_id = Some(cur.session_id.to_string());
+                    ev.input_tokens = Some(token_ids.len());
+                    ev
+                })
+                .await;
                 ledger = TurnLedger::fresh(cur.session_id, &pinned_path);
                 continue;
             }
         };
+        // Every synthetic step is verified, prefill chunks included.
+        #[cfg(feature = "synthetic")]
+        let verified = if synthetic {
+            let seq_pos = step_pos as u32;
+            let path: Vec<(Vec<u8>, u32, u32)> = pinned_path
+                .iter()
+                .map(|e| {
+                    (
+                        e.peer_id.to_bytes(),
+                        e.start_block as u32,
+                        e.end_block as u32,
+                    )
+                })
+                .collect();
+            if seq_pos == 0 {
+                synthetic_prompt_len = step.len() as u32;
+            }
+            let v = crate::synthetic::verify_final(
+                &logits_bytes.shape,
+                &logits_bytes.data,
+                &crate::synthetic::Expected {
+                    session_id: cur.session_id,
+                    seq_pos,
+                    token_ids: &step,
+                    prompt_len: synthetic_prompt_len,
+                    total_blocks: total_blocks as u32,
+                    path: &path,
+                },
+            )
+            .with_context(|| format!("synthetic verification failed at seq_pos {seq_pos}"))?;
+            synthetic_steps += 1;
+            synthetic_kv_resets += v.kv_resets;
+            Some(v.next_token)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "synthetic"))]
+        let verified: Option<u32> = None;
         if !cur.advance(step.len()) {
             continue; // more of the prompt to prefill
         }
 
-        let next_id = crate::block_rpc::next_token(&logits_bytes, sampling)?;
+        let next_id = match verified {
+            Some(t) => t,
+            // The last node sampled it, or (an older node) returned logits we sample here.
+            None => crate::block_rpc::next_token(&logits_bytes, sampling)?,
+        };
 
-        if let Ok(piece) = tokenizer.decode(&[next_id]) {
+        let piece = match &tokenizer {
+            Some(t) => t.decode(&[next_id]).ok(),
+            None => Some(format!("#{next_id} ")),
+        };
+        if let Some(piece) = piece {
             // If the consumer has dropped, stop generating — they're gone.
             if tx.send(ShardRunEvent::Token(piece)).await.is_err() {
                 let _ = turn.finish(ledger);
@@ -2904,6 +2360,12 @@ async fn run_streaming_inner<P: PeerRpc>(
                     .ms(run_started.elapsed().as_secs_f64() * 1000.0)
                     .msg(stop_reason);
                 ev.dropped_events = Some(s.dropped());
+                ev.route = Some(router.summary());
+                #[cfg(feature = "synthetic")]
+                if synthetic {
+                    ev.synthetic_steps = Some(synthetic_steps);
+                    ev.synthetic_kv_resets = Some(synthetic_kv_resets);
+                }
                 s.send_awaited(ev).await;
             }
             break finish;
@@ -2926,6 +2388,10 @@ struct RouteSource {
     total_blocks: usize,
     bootstrap_peers: Vec<String>,
     circuit_id: Option<String>,
+    /// Keep only servers whose announced name contains this.
+    name_filter: Option<String>,
+    /// Keep only this server.
+    only_peer: Option<PeerId>,
     reputation: Option<Arc<std::sync::Mutex<ReputationStore>>>,
     started: std::time::Instant,
 }
@@ -2940,12 +2406,51 @@ impl RouteSource {
             Some(ref cid) => self.circuit(client, cid, sink).await?,
             None => self.discover(client, sink).await?,
         };
-        // Enrich with reputation scores if enabled (mirrors cmd_shard_run).
-        if let Some(store) = self.reputation.as_ref().and_then(|r| r.lock().ok()) {
-            for entry in &mut chain {
-                entry.trust_score = Some(store.score(&entry.peer_id.to_base58()).score);
+        if let Some(f) = &self.name_filter {
+            chain.retain(|e| e.public_name.contains(f.as_str()));
+            if chain.is_empty() {
+                bail!(
+                    "no peers serving model {} with name containing {f:?}",
+                    self.dht_prefix
+                );
             }
         }
+        if let Some(p) = &self.only_peer {
+            chain.retain(|e| &e.peer_id == p);
+            if chain.is_empty() {
+                bail!(
+                    "no peers serving model {}: peer {p} is not among its block servers",
+                    self.dht_prefix
+                );
+            }
+        }
+        // Enrich with reputation scores if enabled.
+        let mut tiers: Vec<Option<String>> = vec![None; chain.len()];
+        if let Some(store) = self.reputation.as_ref().and_then(|r| r.lock().ok()) {
+            for (entry, tier) in chain.iter_mut().zip(tiers.iter_mut()) {
+                let score = store.score(&entry.peer_id.to_base58());
+                entry.trust_score = Some(score.score);
+                *tier = Some(score.tier.as_str().to_string());
+            }
+        }
+        emit_progress(sink, || {
+            let covered = covered_block_count(&chain, self.total_blocks);
+            let mut ev = InferenceProgress::new(self.started, ProgressPhase::Servers)
+                .total_blocks(self.total_blocks)
+                .covered(covered)
+                .peer_count(chain.len())
+                .msg(format!(
+                    "{} block server(s), {covered}/{} blocks covered",
+                    chain.len(),
+                    self.total_blocks
+                ));
+            let mut servers = progress_hops(&chain, &self.our_peer_id);
+            for (hop, tier) in servers.iter_mut().zip(tiers) {
+                hop.trust_tier = tier;
+            }
+            ev.servers = servers;
+            ev
+        });
         // Best-effort: an entry that fails here may still answer its hop.
         dial_entries(client, &chain, self, sink).await;
         Ok(chain)
@@ -2977,7 +2482,7 @@ impl RouteSource {
         .await;
         emit_progress(sink, || {
             InferenceProgress::new(self.started, ProgressPhase::CircuitLoaded)
-                .circuit(cid)
+                .circuit(&circuit.id)
                 .peer_count(entries.len())
                 .msg(format!("circuit {cid} · {} peers", entries.len()))
         });
@@ -3217,6 +2722,7 @@ fn progress_hops(path: &[BlockServerEntry], our_peer_id: &PeerId) -> Vec<Progres
             block_end: e.end_block,
             is_self: &e.peer_id == our_peer_id,
             trust_score: e.trust_score,
+            trust_tier: None,
             throughput: e.throughput,
         })
         .collect()
@@ -3263,126 +2769,6 @@ pub async fn cmd_shard_status() -> Result<()> {
     println!();
     print_info("To serve this shard: kwaainet shard serve");
     print_info("To change range:     kwaainet config --set start_block 4");
-    print_separator();
-
-    Ok(())
-}
-
-// ── chain ─────────────────────────────────────────────────────────────────────
-
-pub async fn cmd_shard_chain(args: ShardChainArgs) -> Result<()> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
-
-    let dht_prefix = args
-        .dht_prefix
-        .clone()
-        .unwrap_or_else(|| cfg.effective_dht_prefix());
-
-    let total_blocks = args.total_blocks;
-
-    print_box_header("🗺  KwaaiNet Block Circuit");
-    println!("  Model prefix: {}", dht_prefix);
-    println!("  Querying {} blocks from DHT…", total_blocks);
-    println!();
-
-    let daemon_addr = daemon_socket();
-    let mut client = match P2PClient::connect(&daemon_addr).await {
-        Ok(c) => c,
-        Err(_) => {
-            print_error("Cannot connect to the KwaaiNet node — is it running?");
-            print_info("Start it:     kwaainet start --daemon");
-            print_info("Check status: kwaainet status");
-            print_info("View logs:    kwaainet logs --follow");
-            print_separator();
-            bail!("KwaaiNet node is not running");
-        }
-    };
-
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
-
-    let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
-        NetworkConfig::with_petals_bootstrap().bootstrap_peers
-    } else {
-        cfg.initial_peers.clone()
-    };
-
-    let chain = discover_chain(
-        &mut client,
-        &our_peer_id,
-        &dht_prefix,
-        total_blocks,
-        &bootstrap_peers,
-    )
-    .await;
-
-    if chain.is_empty() {
-        print_warning("No block servers found in DHT.");
-        print_info("Start serving with: kwaainet shard serve");
-        print_separator();
-        return Ok(());
-    }
-
-    // Load reputation store for trust tier display.
-    let rep_store = if cfg.reputation.enabled {
-        Some(ReputationStore::load())
-    } else {
-        None
-    };
-
-    // Build coverage bitmap
-    let mut covered = vec![false; total_blocks];
-    for entry in &chain {
-        covered[entry.start_block..entry.end_block.min(total_blocks)].fill(true);
-    }
-    let n_covered = covered.iter().filter(|&&c| c).count();
-
-    println!(
-        "  {:>3} server(s) — {}/{} blocks covered\n",
-        chain.len(),
-        n_covered,
-        total_blocks
-    );
-    println!(
-        "  {:<5}  {:<5}  {:<18} {:<10} NAME",
-        "START", "END", "PEER ID (prefix)", "TRUST"
-    );
-    println!("  {}", "─".repeat(65));
-    for entry in &chain {
-        let peer_short = truncate_str(&entry.peer_id.to_base58(), 17);
-        let tier_label = if let Some(ref store) = rep_store {
-            store.score(&entry.peer_id.to_base58()).tier.as_str()
-        } else {
-            "—"
-        };
-        println!(
-            "  {:>5}  {:>5}  {:<18} {:<10} {}",
-            entry.start_block,
-            entry.end_block,
-            peer_short,
-            tier_label,
-            truncate_str(&entry.public_name, 24),
-        );
-    }
-    println!();
-
-    // Coverage bar
-    print!("  Blocks: [");
-    for &c in &covered {
-        print!("{}", if c { "█" } else { "░" });
-    }
-    println!("]");
-    println!();
-
-    if n_covered < total_blocks {
-        print_warning(&format!(
-            "Gaps detected: {} block(s) not served",
-            total_blocks - n_covered
-        ));
-    } else {
-        print_success("Full model coverage — distributed inference ready");
-    }
     print_separator();
 
     Ok(())
@@ -4169,7 +3555,7 @@ pub struct SerializableEntry {
 }
 
 impl SerializableEntry {
-    fn from_entry(e: &BlockServerEntry) -> Self {
+    pub(crate) fn from_entry(e: &BlockServerEntry) -> Self {
         Self {
             peer_id_b58: e.peer_id.to_base58(),
             start_block: e.start_block,
@@ -4239,7 +3625,7 @@ fn circuits_file() -> PathBuf {
     crate::config::run_dir().join("circuits.json")
 }
 
-fn load_circuits() -> Vec<Circuit> {
+pub(crate) fn load_circuits() -> Vec<Circuit> {
     let path = circuits_file();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
@@ -4247,7 +3633,7 @@ fn load_circuits() -> Vec<Circuit> {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-fn save_circuits(circuits: &[Circuit]) -> Result<()> {
+pub(crate) fn save_circuits(circuits: &[Circuit]) -> Result<()> {
     let path = circuits_file();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -4257,7 +3643,7 @@ fn save_circuits(circuits: &[Circuit]) -> Result<()> {
     Ok(())
 }
 
-fn now_epoch() -> u64 {
+pub(crate) fn now_epoch() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -4266,7 +3652,7 @@ fn now_epoch() -> u64 {
 
 /// Truncate to `max` Unicode scalar values, appending "..." if cut.
 /// Uses char boundaries — safe for any UTF-8 input.
-fn truncate_str(s: &str, max: usize) -> String {
+pub(crate) fn truncate_str(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -4275,14 +3661,14 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
-fn circuit_id_from(seed: &str) -> String {
+pub(crate) fn circuit_id_from(seed: &str) -> String {
     use sha1::Digest;
     let hash = sha1::Sha1::digest(seed.as_bytes());
     hex::encode(&hash[..4])
 }
 
 /// Prune expired circuits and return the live ones.
-fn prune_circuits(mut circuits: Vec<Circuit>) -> Vec<Circuit> {
+pub(crate) fn prune_circuits(mut circuits: Vec<Circuit>) -> Vec<Circuit> {
     let now = now_epoch();
     circuits.retain(|c| now.saturating_sub(c.last_used_epoch) < c.ttl_secs);
     circuits
@@ -4297,120 +3683,6 @@ pub fn load_circuit_by_id(id: &str) -> Result<Circuit> {
 }
 
 // ── Circuit commands ─────────────────────────────────────────────────────────
-
-async fn cmd_circuit_create(args: CircuitCreateArgs) -> Result<()> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
-    let dht_prefix = cfg.effective_dht_prefix();
-    let total_blocks = cfg.model_total_blocks() as usize;
-
-    print_box_header("🔗 Create Inference Circuit");
-    println!("  Model prefix: {}", dht_prefix);
-    println!("  Total blocks: {}", total_blocks);
-    println!();
-
-    // Connect to p2pd
-    let daemon_addr = daemon_socket();
-    let mut client = P2PClient::connect(&daemon_addr)
-        .await
-        .context("Cannot connect to node — is it running? (`kwaainet start --daemon`)")?;
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
-
-    // Discover chain
-    let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
-        NetworkConfig::with_petals_bootstrap().bootstrap_peers
-    } else {
-        cfg.initial_peers.clone()
-    };
-
-    print_info("Discovering block circuit from DHT…");
-    let chain = discover_chain(
-        &mut client,
-        &our_peer_id,
-        &dht_prefix,
-        total_blocks,
-        &bootstrap_peers,
-    )
-    .await;
-
-    // Apply optional name filter
-    let chain = if let Some(ref f) = args.name_filter {
-        let filtered: Vec<_> = chain
-            .into_iter()
-            .filter(|e| e.public_name.contains(f.as_str()))
-            .collect();
-        if filtered.is_empty() {
-            bail!("No block servers matched name filter {:?}", f);
-        }
-        filtered
-    } else {
-        chain
-    };
-
-    println!("  Found {} node(s)", chain.len());
-
-    // Pre-connect and pin by reachability, as `shard run` does — this path
-    // outlives the session, so an undialable peer baked in here costs more.
-    for entry in &chain {
-        let _ = client
-            .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
-            .await;
-    }
-    let unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
-    let failed_peers = std::collections::HashSet::new();
-    let pinned_path = build_pinned_path_ranked(
-        &chain,
-        total_blocks,
-        &failed_peers,
-        &unreached,
-        Some(&our_peer_id),
-    )?;
-
-    // Generate circuit ID
-    let seed = format!("{}{}", now_epoch(), our_peer_id.to_base58());
-    let id = circuit_id_from(&seed);
-
-    let circuit = Circuit {
-        id: id.clone(),
-        pinned_path: pinned_path
-            .iter()
-            .map(SerializableEntry::from_entry)
-            .collect(),
-        chain: chain.iter().map(SerializableEntry::from_entry).collect(),
-        total_blocks,
-        ttl_secs: args.ttl_minutes * 60,
-        created_epoch: now_epoch(),
-        last_used_epoch: now_epoch(),
-    };
-
-    // Persist
-    let mut circuits = prune_circuits(load_circuits());
-    circuits.push(circuit);
-    save_circuits(&circuits)?;
-
-    println!();
-    print_success(&format!("Circuit {} established", id));
-    println!();
-    println!("  Pinned path:");
-    for (i, entry) in pinned_path.iter().enumerate() {
-        println!(
-            "    [{:>2}] blocks {:>3}–{:>3}  {}",
-            i + 1,
-            entry.start_block,
-            entry.end_block - 1,
-            entry.public_name,
-        );
-    }
-    println!();
-    println!("  TTL: {} minutes", args.ttl_minutes);
-    print_info(&format!(
-        "Use: kwaainet shard run \"prompt\" --circuit {}",
-        id
-    ));
-    print_separator();
-    Ok(())
-}
 
 async fn cmd_circuit_list() -> Result<()> {
     let circuits = prune_circuits(load_circuits());
@@ -4855,15 +4127,6 @@ pub fn daemon_socket() -> String {
     #[cfg(not(unix))]
     let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
     addr
-}
-
-/// Check whether chain entries cover every block in `0..total_blocks`.
-fn coverage_check(chain: &[BlockServerEntry], total_blocks: usize) -> bool {
-    let mut covered = vec![false; total_blocks];
-    for entry in chain {
-        covered[entry.start_block..entry.end_block.min(total_blocks)].fill(true);
-    }
-    covered.iter().all(|&c| c)
 }
 
 /// Collect all `*.safetensors` files in a directory (sorted for determinism).
@@ -6101,32 +5364,6 @@ mod tests {
         assert!(cur.advance(1), "the in-flight token is re-sent once");
     }
 
-    /// The `--stats` table is fed by this sink, so a HopOk must still produce
-    /// exactly the tuple the pre-sink code pushed. This is the regression
-    /// guard for the CLI output.
-    #[test]
-    fn hop_timing_sink_rebuilds_the_cli_tuple() {
-        let sink = HopTimingSink::new();
-        sink.emit(
-            progress(ProgressPhase::HopOk)
-                .blocks(4, 8)
-                .ms(184.0)
-                .msg("ignored"),
-        );
-        // peer_name comes from `.peer()` in real use; set it directly here so
-        // the test needs no PeerId fixture.
-        let mut ev = progress(ProgressPhase::HopOk).blocks(8, 12).ms(210.5);
-        ev.peer_name = Some("node-c".to_string());
-        sink.emit(ev);
-
-        let timings = sink.take();
-        // The first event had no peer_name, so it is incomplete and skipped.
-        assert_eq!(timings, vec![("node-c".to_string(), 8, 12, 210.5)]);
-        // `take` drains: a second call sees an empty sink, which is what lets
-        // the CLI reuse one sink per token.
-        assert!(sink.take().is_empty());
-    }
-
     /// Every emit site goes through `emit_progress`, so this is the gate that
     /// keeps `events: false` silent past the point the gRPC test can reach.
     #[test]
@@ -6138,29 +5375,13 @@ mod tests {
         });
         assert!(!built.get());
 
-        let sink = HopTimingSink::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let sink = ChannelProgressSink::new(tx);
         emit_progress(Some(&sink), || {
             built.set(true);
             progress(ProgressPhase::HopStart)
         });
         assert!(built.get(), "a present sink must build the event");
-    }
-
-    #[test]
-    fn hop_timing_sink_ignores_non_hop_ok_phases() {
-        let sink = HopTimingSink::new();
-        for phase in [
-            ProgressPhase::HopStart,
-            ProgressPhase::HopFailed,
-            ProgressPhase::ChainPinned,
-            ProgressPhase::TokenSampled,
-            ProgressPhase::Complete,
-        ] {
-            let mut ev = progress(phase).blocks(0, 4).ms(1.0);
-            ev.peer_name = Some("node-a".to_string());
-            sink.emit(ev);
-        }
-        assert!(sink.take().is_empty());
     }
 
     /// Telemetry must never backpressure the token path: a full channel drops

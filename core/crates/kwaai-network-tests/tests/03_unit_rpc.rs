@@ -74,6 +74,7 @@ fn client_frame_shard_run_roundtrip() {
         events: false,
         messages: vec![],
         continue_final: false,
+        ..Default::default()
     };
     let decoded = encode_decode_client_frame(client_frame::Body::ShardRun(req));
     if let Some(client_frame::Body::ShardRun(s)) = decoded.body {
@@ -103,6 +104,7 @@ fn client_frame_shard_run_events_flag_roundtrip() {
         events: true,
         messages: vec![],
         continue_final: false,
+        ..Default::default()
     };
     let decoded = encode_decode_client_frame(client_frame::Body::ShardRun(req));
     if let Some(client_frame::Body::ShardRun(s)) = decoded.body {
@@ -137,6 +139,7 @@ fn client_frame_shard_run_messages_roundtrip() {
         events: false,
         messages: messages.clone(),
         continue_final: true,
+        ..Default::default()
     };
     let decoded = encode_decode_client_frame(client_frame::Body::ShardRun(req));
     if let Some(client_frame::Body::ShardRun(s)) = decoded.body {
@@ -269,6 +272,7 @@ fn server_frame_inference_event_chain_roundtrip() {
                 is_self: true,
                 trust_score: None,
                 throughput: 0.0,
+                ..Default::default()
             },
             InferenceHop {
                 peer_id: "12D3KooWpeer".to_string(),
@@ -278,6 +282,7 @@ fn server_frame_inference_event_chain_roundtrip() {
                 is_self: false,
                 trust_score: Some(0.75),
                 throughput: 12.5,
+                ..Default::default()
             },
         ],
         ..Default::default()
