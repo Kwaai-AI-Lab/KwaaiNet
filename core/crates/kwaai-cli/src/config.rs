@@ -6,7 +6,7 @@
 use crate::daemon::ShardManager;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
 // ---------------------------------------------------------------------------
@@ -1273,18 +1273,8 @@ impl KwaaiNetConfig {
         std::fs::create_dir_all(cfg_file.parent().unwrap())?;
 
         if cfg_file.exists() {
-            let text = std::fs::read_to_string(&cfg_file)
-                .with_context(|| format!("reading {}", cfg_file.display()))?;
-            let mut cfg: KwaaiNetConfig =
-                from_yaml(&text).with_context(|| format!("parsing {}", cfg_file.display()))?;
-            // Map-derived fields are only valid for the model that was active when
-            // the map was consulted. If the configured model is an explicit HF path,
-            // clear them so node.rs derives the correct values from the model name.
-            if cfg.model.contains('/') {
-                cfg.model_dht_prefix = None;
-                cfg.model_repository = None;
-            }
-            if migrate_default_peers(&mut cfg.initial_peers) {
+            let (cfg, migrated) = Self::read_file(&cfg_file)?;
+            if migrated {
                 info!("initial_peers migrated to the /dnsaddr bootstrap list");
                 let _ = cfg.save();
             }
@@ -1296,6 +1286,37 @@ impl KwaaiNetConfig {
             info!("Created default config at {}", cfg_file.display());
             Ok(cfg)
         }
+    }
+
+    /// config.yaml as [`load_or_create`](Self::load_or_create) sees it, with
+    /// nothing written: `None` when there is no file, and a peer-list
+    /// migration applied in memory only. For commands that inspect a home and
+    /// must leave it as they found it (`identity show`).
+    pub fn load_existing() -> Result<Option<Self>> {
+        let cfg_file = config_file();
+        if !cfg_file.exists() {
+            return Ok(None);
+        }
+        Self::read_file(&cfg_file).map(|(cfg, _)| Some(cfg))
+    }
+
+    /// Parse `cfg_file`, with the in-memory adjustments every load makes.
+    /// The flag says whether the peer-list migration changed anything, which
+    /// is the caller's to persist or not.
+    fn read_file(cfg_file: &Path) -> Result<(Self, bool)> {
+        let text = std::fs::read_to_string(cfg_file)
+            .with_context(|| format!("reading {}", cfg_file.display()))?;
+        let mut cfg: KwaaiNetConfig =
+            from_yaml(&text).with_context(|| format!("parsing {}", cfg_file.display()))?;
+        // Map-derived fields are only valid for the model that was active when
+        // the map was consulted. If the configured model is an explicit HF path,
+        // clear them so node.rs derives the correct values from the model name.
+        if cfg.model.contains('/') {
+            cfg.model_dht_prefix = None;
+            cfg.model_repository = None;
+        }
+        let migrated = migrate_default_peers(&mut cfg.initial_peers);
+        Ok((cfg, migrated))
     }
 
     /// Persist the current config to disk, migrating legacy `rag:` to `rag_kbs` first.

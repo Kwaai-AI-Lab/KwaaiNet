@@ -117,22 +117,47 @@ pub async fn run_identity_command(args: IdentityArgs) -> Result<()> {
 
 /// The key file the node uses: `identity_key` from config.yaml, with the
 /// running node's own `--identity-key` (its `start-args.json`) on top, else
-/// the default `identity.key`. Read-only: a fresh home gets no config file.
+/// the default `identity.key`. Read-only: creates no file or directory.
+///
+/// This is the answer for a node that is *not* answering: once one is up,
+/// what it reports wins (see [`running_node_peer_id`]), because a foreground
+/// `start --identity-key` records no start-args.json, and a daemon that died
+/// without `stop` leaves a stale one.
 fn node_key_file() -> Result<(PathBuf, bool)> {
-    let mut cfg = if crate::config::config_file().exists() {
-        crate::config::KwaaiNetConfig::load_or_create()?
-    } else {
-        crate::config::KwaaiNetConfig::default()
-    };
+    let mut cfg = crate::config::KwaaiNetConfig::load_existing()?.unwrap_or_default();
     // A flag is an override for that run only, so it counts while that node
     // is up; with no PID file or no start-args.json this changes nothing.
-    if crate::daemon::DaemonManager::new().is_running() {
+    if crate::daemon::DaemonManager::peek().is_running() {
         crate::daemon::DaemonManager::read_start_args().apply_to(&mut cfg);
     }
     Ok(match cfg.identity_key {
         Some(path) => (path, true),
         None => (NodeIdentity::key_file_path(), false),
     })
+}
+
+/// Every key file the node could have been started with, most specific
+/// first: a recorded `--identity-key`, config's `identity_key`, the default.
+/// Only a match against the running node's PeerId picks one of them.
+fn candidate_key_files() -> Result<Vec<PathBuf>> {
+    let cfg = crate::config::KwaaiNetConfig::load_existing()?.unwrap_or_default();
+    let mut out = Vec::new();
+    out.extend(crate::daemon::DaemonManager::read_start_args().identity_key);
+    out.extend(cfg.identity_key);
+    out.push(NodeIdentity::key_file_path());
+    Ok(out)
+}
+
+/// The PeerId the node running for this home reports over gRPC, or `None`
+/// when none answers (not running, still starting, or too old to say).
+async fn running_node_peer_id() -> Option<PeerId> {
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut client = crate::rpc_client::RpcClient::connect().await.ok()?;
+        client.status().await.ok()
+    })
+    .await
+    .ok()??;
+    reply.peer_id.parse().ok()
 }
 
 /// The peer id of the key the node uses ([`node_key_file`]), when that key
@@ -145,9 +170,21 @@ pub fn node_peer_id() -> Option<PeerId> {
     NodeIdentity::load_from(&path).ok().map(|id| id.peer_id)
 }
 
-async fn show_identity(json: bool) -> Result<()> {
-    // Never creates a key: the node mints one on its first start, and an
-    // explicitly configured path that is missing is an error there too.
+/// What `identity show` reports: whose PeerId, and the key file behind it
+/// when this command can see it.
+async fn shown_identity() -> Result<(PeerId, Option<PathBuf>)> {
+    if let Some(node) = running_node_peer_id().await {
+        let key = candidate_key_files()?.into_iter().find(|path| {
+            path.exists()
+                && NodeIdentity::load_from(path)
+                    .map(|id| id.peer_id == node)
+                    .unwrap_or(false)
+        });
+        return Ok((node, key));
+    }
+    // No node answering. Never creates a key: the node mints one on its
+    // first start, and an explicitly configured path that is missing is an
+    // error there too.
     let (key_file, configured) = node_key_file()?;
     if !key_file.exists() {
         if configured {
@@ -163,9 +200,15 @@ async fn show_identity(json: bool) -> Result<()> {
         );
     }
     let identity = NodeIdentity::load_from(&key_file)?;
+    Ok((identity.peer_id, Some(key_file)))
+}
+
+async fn show_identity(json: bool) -> Result<()> {
+    let (peer_id, key_file) = shown_identity().await?;
+    let did = kwaai_trust::peer_id_to_did(&peer_id);
     // Opening the store creates its directory, so only read one that exists.
     let vcs = if CredentialStore::default_dir().exists() {
-        CredentialStore::open_default()?.load_valid_for_subject(&identity.did())
+        CredentialStore::open_default()?.load_valid_for_subject(&did)
     } else {
         Vec::new()
     };
@@ -180,10 +223,9 @@ async fn show_identity(json: bool) -> Result<()> {
             score: f64,
             credential_count: usize,
         }
-        let did = identity.did();
         let out = IdentityJson {
             did: did.as_str(),
-            peer_id: identity.peer_id.to_base58(),
+            peer_id: peer_id.to_base58(),
             trust_tier: score.tier_label().to_string(),
             score: score.score,
             credential_count: vcs.len(),
@@ -193,9 +235,13 @@ async fn show_identity(json: bool) -> Result<()> {
     }
 
     print_box_header("KwaaiNet Node Identity");
-    println!("  DID:        {}", identity.did());
-    println!("  Peer ID:    {}", identity.peer_id.to_base58());
-    println!("  Key file:   {}", key_file.display());
+    println!("  DID:        {did}");
+    println!("  Peer ID:    {}", peer_id.to_base58());
+    match &key_file {
+        Some(path) => println!("  Key file:   {}", path.display()),
+        // e.g. a foreground `start --identity-key`, which records no flags.
+        None => println!("  Key file:   unknown — not one this command can see (identity_key, start-args.json, identity.key)"),
+    }
     println!("  Cred store: {}", CredentialStore::default_dir().display());
     println!();
     println!(
@@ -270,16 +316,18 @@ async fn import_vc(path: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 async fn list_vcs() -> Result<()> {
-    let identity = NodeIdentity::load_or_create()?;
+    // The identity the node uses, as `identity show` finds it — never a
+    // freshly minted key nobody runs with.
+    let (peer_id, _) = shown_identity().await?;
+    let did = kwaai_trust::peer_id_to_did(&peer_id);
     let store = CredentialStore::open_default()?;
     let all_vcs = store.load_all();
 
-    let (mine, others): (Vec<_>, Vec<_>) = all_vcs
-        .into_iter()
-        .partition(|vc| vc.subject_did() == identity.did());
+    let (mine, others): (Vec<_>, Vec<_>) =
+        all_vcs.into_iter().partition(|vc| vc.subject_did() == did);
 
     print_box_header("Verifiable Credentials");
-    println!("  Node DID:   {}", identity.did());
+    println!("  Node DID:   {did}");
     println!("  Store:      {}", store.dir().display());
     println!();
 

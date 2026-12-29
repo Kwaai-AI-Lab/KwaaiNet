@@ -31,6 +31,17 @@ impl DaemonManager {
         }
     }
 
+    /// The same paths as [`new`](Self::new) without creating `run/` or
+    /// `logs/`: for commands that only look (`is_running`, `read_pid`) and
+    /// must leave a fresh home empty.
+    pub fn peek() -> Self {
+        let run = run_dir();
+        Self {
+            pid_file: run.join("kwaainet.pid"),
+            lock_file: run.join("kwaainet.lock"),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // PID helpers
     // -----------------------------------------------------------------------
