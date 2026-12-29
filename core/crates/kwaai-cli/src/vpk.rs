@@ -24,8 +24,8 @@ use crate::display::*;
 
 pub async fn run(args: VpkArgs) -> Result<()> {
     match args.action {
-        VpkAction::Enable { mode, port } => enable(mode, port),
-        VpkAction::Disable => disable(),
+        VpkAction::Enable { mode, port } => enable(mode, port).await,
+        VpkAction::Disable => disable().await,
         VpkAction::Status => status().await,
         VpkAction::Discover { json } => discover(json).await,
         VpkAction::Shard { kb_id, eve_count } => shard(kb_id, eve_count).await,
@@ -39,28 +39,30 @@ pub async fn run(args: VpkArgs) -> Result<()> {
 // enable
 // ---------------------------------------------------------------------------
 
-fn enable(mode: String, port: u16) -> Result<()> {
+async fn enable(mode: String, port: u16) -> Result<()> {
     match mode.as_str() {
         "bob" | "eve" | "both" => {}
         _ => anyhow::bail!("Invalid mode '{}'. Must be: bob, eve, or both", mode),
     }
 
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.vpk_enabled = true;
-    cfg.vpk_mode = Some(mode.clone());
-    cfg.vpk_local_port = Some(port);
-    cfg.save()?;
+    let written = crate::config_write::mutate(|cfg| {
+        cfg.vpk_enabled = true;
+        cfg.vpk_mode = Some(mode.clone());
+        cfg.vpk_local_port = Some(port);
+        Ok(())
+    })
+    .await?;
 
     print_box_header("🔐 VPK Integration Enabled");
     println!("  Mode:     {}", mode);
     println!("  Port:     {} (local health check)", port);
     println!();
-    print_success("VPK integration enabled. Restart the node to advertise on DHT.");
+    print_success("VPK integration enabled. The node advertises it on the DHT once restarted.");
+    written.report();
     print_info(
         "Remote peers connect via PeerId over /kwaai/storage/1.0.0 (no port forwarding needed).",
     );
     print_info("Check status: kwaainet vpk status");
-    print_info("Restart node: kwaainet restart");
     print_separator();
     Ok(())
 }
@@ -69,16 +71,18 @@ fn enable(mode: String, port: u16) -> Result<()> {
 // disable
 // ---------------------------------------------------------------------------
 
-fn disable() -> Result<()> {
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.vpk_enabled = false;
-    cfg.vpk_mode = None;
-    cfg.vpk_local_port = None;
-    cfg.save()?;
+async fn disable() -> Result<()> {
+    let written = crate::config_write::mutate(|cfg| {
+        cfg.vpk_enabled = false;
+        cfg.vpk_mode = None;
+        cfg.vpk_local_port = None;
+        Ok(())
+    })
+    .await?;
 
     print_box_header("🔐 VPK Integration Disabled");
     print_success("VPK integration disabled.");
-    print_info("Restart the node to remove the DHT advertisement: kwaainet restart");
+    written.report();
     print_separator();
     Ok(())
 }

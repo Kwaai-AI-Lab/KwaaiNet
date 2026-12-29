@@ -1,0 +1,6 @@
+  Other nodes visible: 2
+    12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3 → [0, 16)
+    12D3KooWQYhTNQdmr3ArTeUHRYzFg94BKyTkoWBDWez9kSCVe2Xo → [16, 32)
+
+  ✅ Would serve [0, 16) — joins as redundant (network fully covered)
+─────────────────────────────────────────────────────────────────────

@@ -837,21 +837,24 @@ async fn cmd_list() -> Result<()> {
 async fn cmd_connect_eve(peer_id: String, url: Option<String>, kb: String) -> Result<()> {
     let eve: PeerId = peer_id.parse().context("invalid peer ID")?;
 
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    let rag = cfg
-        .rag_kbs
-        .get_mut(&kb)
-        .or(if kb == "default" {
-            cfg.rag.as_mut()
-        } else {
-            None
-        })
-        .with_context(|| format!("KB '{kb}' not initialised. Run: kwaainet rag init --kb {kb}"))?;
-
-    rag.eve_peer_id = Some(peer_id);
-    // url = Some("http://...") for HTTP transport, None for P2P RPC.
-    rag.storage_url = url.clone();
-    cfg.save()?;
+    let written = crate::config_write::mutate(|cfg| {
+        let rag = cfg
+            .rag_kbs
+            .get_mut(&kb)
+            .or(if kb == "default" {
+                cfg.rag.as_mut()
+            } else {
+                None
+            })
+            .with_context(|| {
+                format!("KB '{kb}' not initialised. Run: kwaainet rag init --kb {kb}")
+            })?;
+        rag.eve_peer_id = Some(peer_id);
+        // url = Some("http://...") for HTTP transport, None for P2P RPC.
+        rag.storage_url = url.clone();
+        Ok(())
+    })
+    .await?;
 
     print_box_header(&format!("RAG Connect Eve ({})", kb));
     print_success(&format!("Eve: {eve}"));
@@ -860,6 +863,7 @@ async fn cmd_connect_eve(peer_id: String, url: Option<String>, kb: String) -> Re
     } else {
         print_info("Transport: P2P (daemon required for operations)");
     }
+    written.report();
     print_warning(
         "Existing local vectors are NOT migrated automatically. \
          Re-ingest your documents so the Eve node indexes them.",
