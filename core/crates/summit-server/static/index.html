@@ -415,16 +415,35 @@
   <div class="sheet-overlay" id="bind-sheet">
     <div class="sheet">
       <h2>Link your node</h2>
-      <p>Paste your node's DID from the terminal:</p>
-      <code style="color:var(--muted); font-size:13px; background:var(--surface); padding:10px 14px; border-radius:var(--r-sm); display:block">
-        kwaainet identity show
-      </code>
-      <input type="text" id="node-did-input"
-        placeholder="did:peer:Qm…"
-        autocomplete="off" autocorrect="off" spellcheck="false">
-      <div id="error-bind" class="error-banner"></div>
-      <button class="btn btn-primary" id="btn-bind" onclick="bindNode()">Link node</button>
-      <button class="btn btn-secondary" onclick="closeBindSheet()">Cancel</button>
+
+      <div id="bind-step-1">
+        <p>Paste your node's DID from the terminal:</p>
+        <code style="color:var(--muted); font-size:13px; background:var(--surface); padding:10px 14px; border-radius:var(--r-sm); display:block">
+          kwaainet identity show
+        </code>
+        <input type="text" id="node-did-input"
+          placeholder="did:peer:Qm…"
+          autocomplete="off" autocorrect="off" spellcheck="false">
+        <div id="error-bind" class="error-banner"></div>
+        <button class="btn btn-primary" id="btn-bind" onclick="bindNode()">Start binding</button>
+        <button class="btn btn-secondary" onclick="closeBindSheet()">Cancel</button>
+      </div>
+
+      <div id="bind-step-2" style="display:none">
+        <p>Prove you control this node. On the node, run:</p>
+        <code style="color:var(--muted); font-size:13px; background:var(--surface); padding:10px 14px; border-radius:var(--r-sm); display:block; margin-bottom:12px; white-space:pre-wrap; word-break:break-all">
+          kwaainet identity sign-binding <span id="bind-request-b64"></span>
+        </code>
+        <p>It shows the account the node will be bound to. Check it is yours:</p>
+        <code id="bind-account-did" style="color:var(--muted); font-size:13px; background:var(--surface); padding:10px 14px; border-radius:var(--r-sm); display:block; margin-bottom:12px; word-break:break-all"></code>
+        <p>Paste the signature it prints:</p>
+        <input type="text" id="bind-signature-input"
+          placeholder="base64 signature"
+          autocomplete="off" autocorrect="off" spellcheck="false">
+        <div id="error-bind-2" class="error-banner"></div>
+        <button class="btn btn-primary" id="btn-bind-2" onclick="completeBind()">Complete binding</button>
+        <button class="btn btn-secondary" onclick="closeBindSheet()">Cancel</button>
+      </div>
     </div>
   </div>
 
@@ -649,8 +668,15 @@ function openBindSheet() {
 function closeBindSheet() {
   document.getElementById('bind-sheet').classList.remove('open');
   clearError('error-bind');
+  clearError('error-bind-2');
   document.getElementById('node-did-input').value = '';
+  document.getElementById('bind-signature-input').value = '';
+  document.getElementById('bind-step-1').style.display = 'block';
+  document.getElementById('bind-step-2').style.display = 'none';
+  _bindChallengeId = null;
 }
+
+let _bindChallengeId = null;
 
 async function bindNode() {
   clearError('error-bind');
@@ -661,25 +687,71 @@ async function bindNode() {
   }
   const btn = document.getElementById('btn-bind');
   btn.disabled = true;
-  btn.textContent = 'Linking…';
+  btn.textContent = 'Starting…';
 
   try {
-    const res = await fetch('/api/node/bind', {
+    const res = await fetch('/api/node/bind/begin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_token: _sessionToken, node_did: nodeDid })
     });
     if (!res.ok) throw new Error(await res.text());
+    const out = await res.json();
 
-    closeBindSheet();
-    document.getElementById('bound-node-did').textContent = nodeDid;
-    setTier('bound-tier-badge', 'bound-tier-label', 'Known');
-    showScreen('bound');
+    _bindChallengeId = out.challenge_id;
+    document.getElementById('bind-request-b64').textContent = out.request_b64;
+    document.getElementById('bind-account-did').textContent = out.account_did;
+    document.getElementById('bind-step-1').style.display = 'none';
+    document.getElementById('bind-step-2').style.display = 'block';
   } catch (err) {
     showError('error-bind', err.message || String(err));
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Link node';
+    btn.textContent = 'Start binding';
+  }
+}
+
+async function completeBind() {
+  clearError('error-bind-2');
+  const signature = document.getElementById('bind-signature-input').value.trim();
+  if (!signature) {
+    showError('error-bind-2', 'Paste the signature printed by kwaainet identity sign-binding');
+    return;
+  }
+  const btn = document.getElementById('btn-bind-2');
+  btn.disabled = true;
+  btn.textContent = 'Verifying…';
+
+  try {
+    const res = await fetch('/api/node/bind/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_token: _sessionToken,
+        challenge_id: _bindChallengeId,
+        signature_b64: signature
+      })
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const out = await res.json();
+
+    _bindChallengeId = null;
+    closeBindSheet();
+    document.getElementById('bound-node-did').textContent = out.node_did;
+    setTier('bound-tier-badge', 'bound-tier-label', 'Known');
+    showScreen('bound');
+  } catch (err) {
+    // The server spends the challenge on every attempt, so a retry needs a
+    // new one: back to step 1, keeping the node DID.
+    _bindChallengeId = null;
+    document.getElementById('bind-signature-input').value = '';
+    document.getElementById('bind-step-2').style.display = 'none';
+    document.getElementById('bind-step-1').style.display = 'block';
+    showError('error-bind', (err.message || String(err)) +
+      ' — press Start binding for a new request, and sign that one.');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Complete binding';
   }
 }
 
