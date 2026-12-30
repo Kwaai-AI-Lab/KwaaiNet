@@ -24,6 +24,7 @@
 //! fields and frames between old and new code, both ways; (h) an Eve KB's
 //! ingest and query go through the daemon.
 
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -34,6 +35,7 @@ use kwaai_rpc::v1::{
     RagDestroyRequest, RagIngestOptions, RagIngestReply, RagInitRequest, RagReembedRequest,
     RagSyncFile, RagSyncRequest,
 };
+#[cfg(unix)]
 use tokio::io::AsyncBufReadExt as _;
 
 use super::*;
@@ -50,7 +52,7 @@ fn kwaainet_bin() -> PathBuf {
         .parent()
         .and_then(Path::parent)
         .expect("target profile dir")
-        .join("kwaainet");
+        .join(format!("kwaainet{}", std::env::consts::EXE_SUFFIX));
     assert!(
         bin.is_file(),
         "{} is missing: run these tests with `cargo test -p kwaainet`, which builds the binary",
@@ -419,11 +421,14 @@ fn golden(case: &str) -> Golden {
 }
 
 fn exit_of(status: std::process::ExitStatus) -> String {
-    match (status.code(), status.signal()) {
-        (Some(code), _) => code.to_string(),
-        (None, Some(sig)) => format!("signal {sig}"),
-        (None, None) => "unknown".to_string(),
+    if let Some(code) = status.code() {
+        return code.to_string();
     }
+    #[cfg(unix)]
+    if let Some(sig) = status.signal() {
+        return format!("signal {sig}");
+    }
+    "unknown".to_string()
 }
 
 fn observed(stdout: &[u8], stderr: &[u8], status: std::process::ExitStatus, home: &Path) -> Golden {
@@ -810,6 +815,7 @@ async fn destroy_refuses_while_an_ingest_into_the_kb_is_in_flight() {
 /// SIGINT to the CLI's process group mid-ingest: the CLI prints what the base
 /// printed and dies of SIGINT as the base did, the daemon aborts the ingest,
 /// and no part of the document is visible afterwards.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn sigint_to_the_cli_process_group_cancels_the_ingest_as_the_base_did() {
     let gate = spawn_gated_embedder().await;
@@ -1705,6 +1711,7 @@ async fn sync_goes_through_the_daemon_and_the_query_sees_each_pass() {
 /// flight — ends the CLI at once, dying of SIGINT as it always did. (Before
 /// the process-wide watcher, tokio kept the signal after the first ingest
 /// and the CLI ignored it.)
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn sigint_between_sync_watch_passes_ends_the_cli() {
     let bed = Bed::new().await;
