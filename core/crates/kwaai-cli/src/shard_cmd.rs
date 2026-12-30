@@ -51,6 +51,7 @@ use crate::reputation::ReputationStore;
 use crate::routing::conversation_cache::{
     decide, unix_ms, CacheReport, CacheState, ConversationCache, TurnLedger,
 };
+use crate::routing::unreached::UnreachedPeers;
 pub use crate::routing::ChainPositionError;
 use crate::routing::{KvRefused, RouteMode, Router};
 
@@ -1439,6 +1440,8 @@ pub struct ShardRunOptions {
     pub raw_prompt: bool,
     /// Directory holding tokenizer.json. `None`: the model's HF snapshot.
     pub model_path: Option<PathBuf>,
+    /// Peers earlier runs failed to dial; this run avoids them and adds its own.
+    pub unreached: Option<Arc<UnreachedPeers>>,
     /// The config this run uses throughout: the node's snapshot, taken when
     /// the run was asked for. A reload during the run does not reach it.
     pub config: Arc<KwaaiNetConfig>,
@@ -1463,6 +1466,7 @@ impl ShardRunOptions {
             peer_id: None,
             raw_prompt: false,
             model_path: None,
+            unreached: None,
             config,
         }
     }
@@ -2108,7 +2112,10 @@ async fn run_streaming_inner<P: PeerRpc>(
     }
     let resumed = turn.resume.is_some();
     let mut chain: Option<Vec<BlockServerEntry>> = None;
-    let mut unreached = std::collections::HashSet::new();
+    let known_unreached = opts.unreached.as_deref();
+    let mut unreached = known_unreached
+        .map(|k| k.at(std::time::Instant::now()))
+        .unwrap_or_default();
     let mut failed_peers: std::collections::HashSet<PeerId> = std::collections::HashSet::new();
     let (mut pinned_path, mut cur, mut ledger) = match turn.resume.take() {
         Some(r) => (
@@ -2124,6 +2131,7 @@ async fn run_streaming_inner<P: PeerRpc>(
                 total_blocks,
                 &failed_peers,
                 &mut unreached,
+                known_unreached,
                 &our_peer_id,
                 local_route,
                 sink.map(|s| (route.started, s)),
@@ -2275,6 +2283,7 @@ async fn run_streaming_inner<P: PeerRpc>(
                     total_blocks,
                     &failed_peers,
                     &mut unreached,
+                    known_unreached,
                     &our_peer_id,
                     local_route,
                     sink.map(|s| (route.started, s)),
@@ -2610,7 +2619,8 @@ async fn dial_entries<'a, P: PeerRpc>(
 /// Pin a path, then dial only its peers, one at a time. A peer whose dial
 /// fails joins `unreached` and the path is pinned again, so a hop the new
 /// path drops is never dialed. It ends when every remote hop on the path has
-/// been dialed once; a path wholly our own dials nobody.
+/// been dialed once; a path wholly our own dials nobody. What the dials found
+/// is recorded in `known`, for later runs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pin_and_dial<P: PeerRpc>(
     client: &mut P,
@@ -2618,6 +2628,7 @@ pub(crate) async fn pin_and_dial<P: PeerRpc>(
     total_blocks: usize,
     failed_peers: &std::collections::HashSet<PeerId>,
     unreached: &mut std::collections::HashSet<PeerId>,
+    known: Option<&UnreachedPeers>,
     our_peer_id: &PeerId,
     local_route: LocalRoute,
     progress: Option<(std::time::Instant, &dyn ProgressSink)>,
@@ -2633,7 +2644,8 @@ pub(crate) async fn pin_and_dial<P: PeerRpc>(
         sink,
     };
     let local = (our_peer_id, local_route);
-    pin_then_dial(
+    let before = unreached.clone();
+    let path = pin_then_dial(
         chain,
         total_blocks,
         failed_peers,
@@ -2641,7 +2653,11 @@ pub(crate) async fn pin_and_dial<P: PeerRpc>(
         local,
         &mut dialer,
     )
-    .await
+    .await;
+    if let Some(known) = known {
+        known.record(&before, unreached, std::time::Instant::now());
+    }
+    path
 }
 
 /// How [`pin_then_dial`] reaches peers: given entries to dial, the peers it
@@ -5507,6 +5523,45 @@ mod tests {
             ))
             .unwrap();
         assert!(unreached.is_empty(), "{unreached:?}");
+    }
+
+    /// Regression for `shard api`: with each request a run of its own, a dead
+    /// peer was dialed again by every request.
+    #[tokio::test]
+    async fn a_dead_peer_is_dialed_once_across_runs() {
+        let (us, dead, live) = (PeerId::random(), PeerId::random(), PeerId::random());
+        // `dead` alone is the shorter path, so a run that knows nothing tries it.
+        let chain = vec![
+            server(dead, 0, 32),
+            server(live, 0, 16),
+            server(live, 16, 32),
+        ];
+        let known = UnreachedPeers::default();
+        let none = std::collections::HashSet::new();
+        let mut rpc = crate::peer_rpc::fake::FakeRpc {
+            unreachable: vec![dead],
+            ..Default::default()
+        };
+        for run in 0..3 {
+            let mut unreached = known.at(std::time::Instant::now());
+            let path = pin_and_dial(
+                &mut rpc,
+                &chain,
+                32,
+                &none,
+                &mut unreached,
+                Some(&known),
+                &us,
+                LocalRoute::Prefer,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(path.iter().all(|e| e.peer_id == live), "run {run}");
+        }
+        let dials = rpc.dials.lock().unwrap();
+        let to = |p: PeerId| dials.iter().filter(|d| **d == format!("/p2p/{p}")).count();
+        assert_eq!((to(dead), to(live)), (1, 3), "{dials:?}");
     }
 
     #[test]

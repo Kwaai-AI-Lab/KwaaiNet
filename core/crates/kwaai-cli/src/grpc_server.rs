@@ -125,6 +125,8 @@ pub struct KwaaiNetService {
     started_at: Instant,
     /// Each conversation's resumable shard session, shared by every Session.
     conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
+    /// Peers a ShardRun failed to dial, shared by every run.
+    unreached: Arc<crate::routing::unreached::UnreachedPeers>,
     #[cfg(feature = "rag")]
     rag: RagShared,
 }
@@ -179,6 +181,7 @@ impl KwaaiNetService {
             dht: Arc::new(RwLock::new(None)),
             started_at: Instant::now(),
             conversations: Arc::default(),
+            unreached: Arc::default(),
         }
     }
 
@@ -274,6 +277,7 @@ impl KwaaiNet for KwaaiNetService {
         let dht_slot = self.dht.clone();
         let started_at = self.started_at;
         let conversations = self.conversations.clone();
+        let unreached = self.unreached.clone();
         #[cfg(feature = "rag")]
         let rag = self.rag.clone();
         #[cfg(feature = "rag")]
@@ -385,6 +389,7 @@ impl KwaaiNet for KwaaiNetService {
                             req,
                             config.snapshot(),
                             conversations.clone(),
+                            unreached.clone(),
                             net_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
@@ -2125,6 +2130,7 @@ fn shard_run_options(
     turns: Vec<crate::shard_cmd::Turn>,
     cfg: Arc<KwaaiNetConfig>,
     conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
+    unreached: Arc<crate::routing::unreached::UnreachedPeers>,
 ) -> Result<crate::shard_cmd::ShardRunOptions, String> {
     use kwaai_rpc::v1::shard_run_request::Route;
     let non_empty = |s: Option<String>| s.filter(|s| !s.is_empty());
@@ -2173,6 +2179,7 @@ fn shard_run_options(
     opts.events = req.events;
     opts.conversation_id = non_empty(req.conversation_id);
     opts.conversations = Some(conversations);
+    opts.unreached = Some(unreached);
     Ok(opts)
 }
 
@@ -2182,11 +2189,13 @@ fn shard_run_options(
 /// Unlike `spawn_session_generate`, this never touches `InferenceState` —
 /// distributed inference runs across peer block-servers, not the local
 /// engine — so we don't take the inference slot mutex.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_session_shard_run(
     id: u64,
     req: ShardRunRequest,
     cfg: Arc<KwaaiNetConfig>,
     conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
+    unreached: Arc<crate::routing::unreached::UnreachedPeers>,
     net: Arc<RwLock<Option<NetworkHandle>>>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
@@ -2216,7 +2225,7 @@ async fn spawn_session_shard_run(
 
     // Validated before the cancel entry exists, so a rejected request leaves
     // nothing behind for a later Cancel to find.
-    let opts = match shard_run_options(req, turns, cfg, conversations) {
+    let opts = match shard_run_options(req, turns, cfg, conversations, unreached) {
         Ok(opts) => opts,
         Err(msg) => {
             warn!(op_id = id, "Session shard_run rejected its options: {msg}");
