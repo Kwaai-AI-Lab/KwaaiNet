@@ -386,6 +386,7 @@ pub(crate) struct InitOutcome {
 /// loads or creates a key itself.
 #[cfg(feature = "storage")]
 pub(crate) async fn init_kb(
+    config: &crate::config_live::ConfigStore,
     name: &str,
     embed_model: String,
     rag_dir: Option<std::path::PathBuf>,
@@ -393,6 +394,7 @@ pub(crate) async fn init_kb(
     progress: impl Fn(&str),
 ) -> Result<InitOutcome> {
     crate::config::validate_kb_name(name)?;
+    config.ensure_readable()?;
     let data_dir = rag_dir
         .clone()
         .unwrap_or_else(|| RagConfig::default_data_dir_for(name));
@@ -429,7 +431,7 @@ pub(crate) async fn init_kb(
 
     // If already initialised, verify the tenant exists in the DB (idempotent).
     // If the DB was wiped or rebuilt from an old format, fall through to recreate.
-    let existing_cfg = KwaaiNetConfig::load_or_create()?;
+    let existing_cfg = config.snapshot();
     if let Some(existing_rag) = existing_cfg.get_rag_kb(name) {
         if existing_rag.storage_url.as_deref() == Some("local") {
             if let Some(ref tid) = existing_rag.tenant_id {
@@ -441,14 +443,14 @@ pub(crate) async fn init_kb(
                     false
                 };
                 if tenant_in_db {
-                    let mut cfg = existing_cfg;
-                    if let Some(r) = cfg.rag_kbs.get_mut(name).or(cfg.rag.as_mut()) {
-                        r.embed_model = embed_model;
-                        if rag_data_dir_str.is_some() {
-                            r.rag_data_dir = rag_data_dir_str;
+                    config.update_persisted(|cfg| {
+                        if let Some(r) = cfg.rag_kbs.get_mut(name).or(cfg.rag.as_mut()) {
+                            r.embed_model = embed_model.clone();
+                            if rag_data_dir_str.is_some() {
+                                r.rag_data_dir = rag_data_dir_str.clone();
+                            }
                         }
-                    }
-                    cfg.save()?;
+                    })?;
                     return Ok(InitOutcome {
                         tenant_id,
                         data_dir,
@@ -479,22 +481,18 @@ pub(crate) async fn init_kb(
 
     MetaStore::open(&data_dir, tenant_id)?;
 
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.set_rag_kb(
-        name,
-        RagConfig {
-            tenant_id: Some(tenant_id.to_string()),
-            eve_peer_id: None,
-            embed_model,
-            embed_dim,
-            embed_url: None,
-            inference_url: "http://localhost:8080".to_string(),
-            top_k: 5,
-            storage_url: Some("local".to_string()),
-            rag_data_dir: rag_data_dir_str,
-        },
-    );
-    cfg.save()?;
+    let kb = RagConfig {
+        tenant_id: Some(tenant_id.to_string()),
+        eve_peer_id: None,
+        embed_model,
+        embed_dim,
+        embed_url: None,
+        inference_url: "http://localhost:8080".to_string(),
+        top_k: 5,
+        storage_url: Some("local".to_string()),
+        rag_data_dir: rag_data_dir_str,
+    };
+    config.update_persisted(|cfg| cfg.set_rag_kb(name, kb.clone()))?;
 
     Ok(InitOutcome {
         tenant_id,
@@ -700,9 +698,11 @@ pub(crate) fn die_of_sigint() -> ! {
     std::process::exit(130)
 }
 
-/// A KB's data directory and tenant id from config, read-only.
-pub(crate) fn kb_location(kb: &str) -> Result<(std::path::PathBuf, Option<String>)> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
+/// A KB's data directory and tenant id as `cfg` records them.
+pub(crate) fn kb_location(
+    cfg: &KwaaiNetConfig,
+    kb: &str,
+) -> Result<(std::path::PathBuf, Option<String>)> {
     let rag = cfg
         .get_rag_kb(kb)
         .with_context(|| format!("KB '{kb}' not initialised (nothing to destroy)."))?;
@@ -712,25 +712,15 @@ pub(crate) fn kb_location(kb: &str) -> Result<(std::path::PathBuf, Option<String
 /// The other configured KBs whose data lives inside `dir` — what removing
 /// `dir` would take with it. The "default" KB's directory is `rag/` itself,
 /// the parent of every KB placed by name.
-pub(crate) fn kbs_inside(dir: &std::path::Path, except: &str) -> Result<Vec<String>> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
-    Ok(cfg
-        .rag_kb_names()
+pub(crate) fn kbs_inside(cfg: &KwaaiNetConfig, dir: &std::path::Path, except: &str) -> Vec<String> {
+    cfg.rag_kb_names()
         .into_iter()
         .filter(|name| name != except)
         .filter(|name| {
             cfg.get_rag_kb(name)
                 .is_some_and(|r| r.data_dir().starts_with(dir))
         })
-        .collect())
-}
-
-/// Remove a KB from config.yaml — the last step of a destroy, which the
-/// daemon takes once the KB's files are gone.
-pub(crate) fn forget_kb(kb: &str) -> Result<()> {
-    let mut cfg = KwaaiNetConfig::load_or_create()?;
-    cfg.remove_rag_kb(kb);
-    cfg.save()
+        .collect()
 }
 
 /// The entity-extraction settings `rag ingest --extract-entities` and `rag
@@ -2887,8 +2877,14 @@ fn open_bm25(rag_cfg: &RagConfig, meta: &MetaStore, label: &str) -> Option<Arc<B
     }
 }
 
+/// `kb`'s config and tenant, read from the config file. For CLI commands; the
+/// running node uses [`rag_config_from`] with its snapshot.
 pub(crate) fn load_rag_config_for(kb: &str) -> Result<(RagConfig, Uuid)> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
+    rag_config_from(&KwaaiNetConfig::load_or_create()?, kb)
+}
+
+/// `kb`'s config and tenant as `cfg` records them.
+pub(crate) fn rag_config_from(cfg: &KwaaiNetConfig, kb: &str) -> Result<(RagConfig, Uuid)> {
     let rag = cfg
         .get_rag_kb(kb)
         .cloned()
@@ -3243,7 +3239,7 @@ async fn cmd_rebuild(
 
 async fn cmd_destroy(yes: bool, kb: String) -> Result<()> {
     let mut client = rag_writer().await?;
-    let (data_dir, tenant_id) = kb_location(&kb)?;
+    let (data_dir, tenant_id) = kb_location(&KwaaiNetConfig::load_or_create()?, &kb)?;
     let tenant_id = tenant_id.unwrap_or_else(|| "<unknown>".to_string());
 
     print_box_header(&format!("RAG Destroy ({})", kb));
