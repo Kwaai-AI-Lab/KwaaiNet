@@ -102,10 +102,11 @@ let
       '';
 
   # Source filter: keep .rs, .toml, .lock, .proto, and non-code assets
-  # that are embedded at compile time via include_str!() (.html, .sql, .yaml).
+  # that are embedded at compile time via include_str!() (.html, .sql, .yaml),
+  # plus .json test fixtures read at run time (kwaai-cli tests/fixtures/).
   filteredSrc =
     let
-      extraFilter = path: _type: builtins.match ".*\\.(proto|html|sql|yaml)$" path != null;
+      extraFilter = path: _type: builtins.match ".*\\.(proto|html|sql|yaml|json)$" path != null;
       sourceFilter = path: type: (extraFilter path type) || (craneLib.filterCargoSources path type);
     in
     lib.cleanSourceWith {
@@ -249,16 +250,72 @@ let
     '';
   };
 
+  # Repo-relative files and directories outside core/ that tests read, at
+  # compile time (`include_str!`) or at run time (via CARGO_MANIFEST_DIR);
+  # see cargoTest below. Found with:
+  #   grep -rnoE '(\.\./)+tests/[A-Za-z0-9_./{}-]+' core/crates --include=*.rs
+  #   grep -rnoE 'repo_root\(\)[^;]*join\("[^"]+"\)' core/crates --include=*.rs
+  # (tests/kwaai-network/results/ also shows up there; it is an output the
+  # network tests write, not an input, so it is not staged.)
+  testFixtures = [
+    "tests/kwaai-knowledge/eval2/fixtures/hash_vectors.json" # kwaai-cli eval_dump.rs
+    "tests/kwaai-knowledge/ontologies" # kwaai-rag ontology, graph, ner, scorer, ...
+    "docs/bridge/hivv.json" # kwaai-cli hive.rs, tests/bridge_manifest.rs
+  ];
+
+  # Cargo runs each test binary through this (CARGO_TARGET_<triple>_RUNNER,
+  # set on cargoTest below; compilation is unaffected). Every test that
+  # spawns a NetworkService builds libp2p's DNS transport, which reads
+  # /etc/resolv.conf at construction, and the Linux build sandbox has none:
+  # the swarm fails with "configuring DNS resolution" before any test logic
+  # runs. That is two dozen test files, too many to skip by name.
+  #
+  # So run the binary in a private mount namespace whose /etc is the
+  # sandbox's own plus a resolv.conf (KWAAINET_TEST_ETC, prepared in
+  # cargoTest's preBuild). util-linux `mount` insists on uid 0, so the bind
+  # mount happens as root of an outer user namespace, which then execs into
+  # a nested one mapping back to the build user: the test runs as that
+  # user, with no capabilities, exactly as it would without the wrapper.
+  # Where user namespaces are unavailable it says so and runs the binary
+  # directly, so those tests fail loudly rather than being hidden.
+  testRunner =
+    let
+      unshare = "${pkgs.buildPackages.util-linux}/bin/unshare";
+      mount = "${pkgs.buildPackages.util-linux}/bin/mount";
+    in
+    pkgs.buildPackages.writeShellScript "kwaainet-test-runner" ''
+      # Unset: /etc/resolv.conf already exists (unsandboxed build).
+      if [ -z "''${KWAAINET_TEST_ETC:-}" ]; then exec "$@"; fi
+      if ${unshare} --user --map-root-user true 2>/dev/null; then
+        exec ${unshare} --user --map-root-user --mount ${pkgs.buildPackages.runtimeShell} -c '
+          u=$1; g=$2; etc=$3; shift 3
+          ${mount} --bind "$etc" /etc &&
+            exec ${unshare} --user --map-user="$u" --map-group="$g" -- "$@"
+        ' kwaainet-test-runner "$(id -u)" "$(id -g)" "$KWAAINET_TEST_ETC" "$@"
+      fi
+      echo "kwaainet-test-runner: no user namespace;" \
+        "running without /etc/resolv.conf, so swarm tests will fail" >&2
+      exec "$@"
+    '';
+
   # The deps phase sees the workspace's own version only as noise, but it is
   # in the manifests (package versions, and the `path =` requirements in
   # [workspace.dependencies]) and in Cargo.lock's entries for workspace
   # members, and crane's dummy source keeps all of them, so every release
   # bump rebuilt all dependencies. Pin it to 0.0.0 here; the real build still
   # uses `src` and the real version. External requirements are left alone:
-  # only `version = "<ours>"` lines and lines with a `path =` are rewritten.
-  # A table-form external dependency (`[dependencies.foo]` / `version = ...`)
-  # at exactly our version would be rewritten too; the deps build then fails
-  # to resolve it, loudly.
+  # only `version = "<ours>"` lines and the `version` key of in-workspace
+  # path dependencies are rewritten. A table-form external dependency
+  # (`[dependencies.foo]` / `version = ...`) at exactly our version would be
+  # rewritten too; the deps build then fails to resolve it, loudly.
+  #
+  # Path dependencies lose their `version` requirement outright rather than
+  # having it rewritten: [workspace.dependencies] pins members at a version
+  # that lags the release (`version = "0.7.4"` while the workspace is 0.7.7),
+  # and some members carry their own older version, so no single rewrite
+  # target satisfies every requirement. A path dependency does not need the
+  # key to build; it only matters for publishing. The [patch.crates-io]
+  # entries (`path = "patches/..."`) are left untouched.
   #
   # Same name as `src` on purpose: the name becomes the unpack directory, and
   # keeping that identical in both phases keeps path-based fingerprints equal.
@@ -267,7 +324,7 @@ let
     chmod -R u+w $out
     find $out -name Cargo.toml -not -path "$out/patches/*" -exec sed -i \
       -e 's/^version = "${versionBre}"$/version = "0.0.0"/' \
-      -e '/path = /s/version = "${versionBre}"/version = "0.0.0"/' {} +
+      -e '/path = "patches\//!{/path = /s/,[[:space:]]*version = "[^"]*"//}' {} +
     # Lock entries without a `source` line are workspace members (and the
     # path-patched crates, whose versions differ from ours). Matched with
     # index(), not a regex, so the version is compared literally.
@@ -393,7 +450,42 @@ in
     commonArgs
     // {
       inherit cargoArtifacts;
-      cargoTestExtraArgs = "--workspace";
+      # --no-fail-fast: report every failing test binary, not just the first.
+      cargoTestExtraArgs = "--workspace --no-fail-fast";
+      preBuild =
+        (commonArgs.preBuild or "")
+        + ''
+          # Some tests `include_str!` fixtures that live in the repository's
+          # top-level tests/ tree, outside core/ and so outside `src`. They are
+          # reached by climbing out of the crate (`../../../../tests/...`),
+          # which in the sandbox lands in $NIX_BUILD_TOP, beside the unpacked
+          # source. Stage just those files there; each is its own store path,
+          # so editing anything else under tests/ does not invalidate this.
+          ${lib.concatMapStrings (rel: ''
+            mkdir -p "$NIX_BUILD_TOP/$(dirname ${rel})"
+            cp -r --no-preserve=mode ${./../.. + "/${rel}"} "$NIX_BUILD_TOP/${rel}"
+          '') testFixtures}
+        ''
+        + lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+          # The /etc that testRunner mounts: the sandbox's own regular files,
+          # plus a loopback-only resolv.conf (nothing answers there, and the
+          # sandbox has no network anyway, but the resolver can now be
+          # constructed). Only when /etc/resolv.conf is missing: an unsandboxed
+          # build already has the host's, and its /etc holds directories and
+          # unreadable files that must not be copied.
+          if [ ! -e /etc/resolv.conf ]; then
+            export KWAAINET_TEST_ETC="$NIX_BUILD_TOP/test-etc"
+            mkdir -p "$KWAAINET_TEST_ETC"
+            for f in /etc/*; do
+              if [ -f "$f" ] && [ -r "$f" ]; then cp "$f" "$KWAAINET_TEST_ETC/"; fi
+            done
+            chmod -R u+w "$KWAAINET_TEST_ETC"
+            echo "nameserver 127.0.0.1" > "$KWAAINET_TEST_ETC/resolv.conf"
+          fi
+        '';
+    }
+    // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUNNER" = testRunner;
     }
   );
 }

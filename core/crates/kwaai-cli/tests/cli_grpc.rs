@@ -1271,6 +1271,52 @@ async fn shard_circuit_create_pins_a_path_and_saves_it() {
     );
 }
 
+/// Only the path's remote hops are dialled (#354), and a path wholly this
+/// node's own — `shard.local_route: prefer`, the default — dials nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn shard_circuit_create_dials_only_its_path() {
+    let server = |n: u8, start: u32, end: u32| BlockPeer {
+        peer_id: peer(n).to_base58(),
+        start_block: start,
+        end_block: end,
+        public_name: format!("node-{n}"),
+        ..Default::default()
+    };
+    let remotes = [server(2, 0, 16), server(3, 16, 32)];
+    let cases = [
+        (
+            "an unneeded server",
+            server(4, 0, 8),
+            vec![peer(2), peer(3)],
+        ),
+        ("our own full shard", server(1, 0, 32), vec![]),
+    ];
+    for (what, extra, expected) in cases {
+        let stub = Stub {
+            coverage: remotes.iter().cloned().chain([extra]).collect(),
+            ..Stub::default()
+        };
+        let seen = stub.seen.clone();
+        let (d, port) = shard_daemon(stub).await;
+        let o = kwaainet(
+            d.path(),
+            &[("KWAAINET_GRPC_PORT", &port)],
+            &["shard", "circuit", "create"],
+        )
+        .await;
+        assert!(o.status.success(), "{what}: {}", stderr(&o));
+        let dialled: Vec<String> = seen_of(&seen)
+            .iter()
+            .filter_map(|b| match b {
+                client_frame::Body::Connect(c) => Some(c.peer_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<String> = expected.iter().map(|p| p.to_base58()).collect();
+        assert_eq!(dialled, expected, "{what}: {}", stdout(&o));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn shard_circuit_create_with_an_unmatched_filter_fails() {
     let (d, port) = shard_daemon(Stub::default()).await;
