@@ -11,9 +11,10 @@ kwaai-hivemind-dht, kwaai-p2p, and kwaai-p2p-daemon.
 - Invariants asserted here are the *documented* contracts of the parsers,
   not restatements of the code. If an assert fires, that is the finding —
   either a parser bug or a doc drift, and both are real.
-- Gates: `cargo test -p kwaainet-fuzz` (short campaigns) and
-  `cargo clippy -p kwaainet-fuzz --all-targets -- -D warnings` (not covered
-  by the per-domain CI workflows — run it explicitly).
+- Gates: `cargo test -p kwaainet-fuzz` (short campaigns; run in CI by
+  `cargo test --all`) and `cargo clippy -p kwaainet-fuzz --all-targets -- -D
+  warnings` (also a CI step — the workspace-wide clippy step only covers
+  `default-members`, which is `kwaai-cli`, so this crate has its own).
 
 Long campaigns: `cargo run -p kwaainet-fuzz --release --bin <target>`, see
 README.md. Moving under libFuzzer (P4) is a ten-line wrapper per target.

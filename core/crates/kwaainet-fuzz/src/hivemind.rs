@@ -1,19 +1,22 @@
 //! Target 1 — the hivemind unary envelope (B1: any remote peer).
 //!
 //! Every inbound unary call a peer sends starts as uvarint framing
-//! (`read_framed` / `read_framed_futures` / `unframe`) around a
-//! `PersistentConnectionRequest` protobuf, then splits into request
-//! (`decode_unary_request`) or response (`decode_unary_response`) halves.
-//! This target runs arbitrary bytes through all of that, plus the two
-//! round-trips that pin the codecs' contracts, plus the one cross-check the
-//! twin framed readers promise: **the tokio and futures implementations must
+//! (`read_framed` / `read_framed_futures` / `read_framed_deadline` /
+//! `unframe`) around a `PersistentConnectionRequest` protobuf, then splits
+//! into request (`decode_unary_request`) or response (`decode_unary_response`)
+//! halves. This target runs arbitrary bytes through all of that, plus the
+//! two round-trips that pin the codecs' contracts, plus the cross-checks
+//! the framed readers promise: **the tokio and futures implementations must
 //! agree on the same bytes** — they are a deliberate twin pair, and drift
-//! between them is exactly the kind of bug table tests miss.
+//! between them is exactly the kind of bug table tests miss — and the
+//! inbound worker's deadline reader (finding F-006) must agree with both for
+//! any complete frame.
 
 use crate::{campaign, Rng, DEFAULT_ITERS};
 use kwaai_hivemind_dht::wire::{
     decode_unary_request, decode_unary_response, encode_unary_request, encode_unary_response,
-    frame, read_framed, read_framed_futures, unframe, MAX_FRAME_LEN,
+    frame, read_framed, read_framed_deadline, read_framed_futures, unframe, WireError,
+    MAX_FRAME_LEN,
 };
 
 /// A generated frame in either direction, built by the protocol's own
@@ -129,6 +132,39 @@ pub fn check_input(data: &[u8]) {
         if let Ok((inner, _)) = unframe(data) {
             assert_eq!(a, inner, "framed read ≠ unframe for {}", hex(data));
         }
+    }
+
+    // The third reader: the one the inbound unary worker uses (finding
+    // F-006), the same frame through `read_framed_deadline`. A complete
+    // in-memory frame resolves at once, so with a generous budget it must
+    // agree with the twins exactly; a `ReadDeadline` here would be the
+    // deadline manufacturing a rejection the parser never made.
+    let deadline_result = TOKIO_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread runtime for the fuzz harness")
+        })
+        .block_on(async {
+            let mut cursor = data;
+            read_framed_deadline(&mut cursor, std::time::Duration::from_secs(5)).await
+        });
+    match (&tokio_result, &deadline_result) {
+        (Ok(a), Ok(b)) => assert_eq!(
+            a, b,
+            "deadline reader read a different payload for {}",
+            hex(data)
+        ),
+        (Err(e), Err(d)) => assert!(
+            !matches!(d, WireError::ReadDeadline { .. }),
+            "a complete frame hit the read deadline for {} — read_framed refused it as {e}",
+            hex(data)
+        ),
+        _ => panic!(
+            "deadline reader disagrees with read_framed on {} — read_framed: {tokio_result:?}, deadline: {deadline_result:?}",
+            hex(data)
+        ),
     }
 
     // The cap: a length declaration above MAX_FRAME_LEN is refused without

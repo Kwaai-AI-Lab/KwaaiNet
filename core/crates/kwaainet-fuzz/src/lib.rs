@@ -44,9 +44,12 @@ pub mod p2pd;
 pub struct Rng(u64);
 
 impl Rng {
-    /// A new generator. Zero is mapped to 1 (xorshift's fixed point).
+    /// A new generator. Every seed but zero is its own stream; zero is
+    /// xorshift's fixed point and maps to the state 1 (so seeds 0 and 1
+    /// coincide, and no other pair does). An earlier version OR'ed the low
+    /// bit in, which made every even seed the same stream as its successor.
     pub fn new(seed: u64) -> Self {
-        Self(seed | 1)
+        Self(if seed == 0 { 1 } else { seed })
     }
 
     pub fn next_u64(&mut self) -> u64 {
@@ -321,13 +324,65 @@ mod tests {
 
     /// Every mutation of every valid input stays bounded by a sane size —
     /// the harness must not be the thing that allocates unbounded memory.
+    /// A mutation never grows its input by more than the largest splice
+    /// (`mutate` inserts, extends or duplicates at most 16 bytes), and an
+    /// empty input becomes up to 64 bytes of fresh noise. The bound used to
+    /// be written as `input.len() + 32 + 8`, which an empty input's 64
+    /// exceeded — and the test passed anyway, because the one seed it ran
+    /// with never drew an empty input.
     #[test]
     fn mutations_stay_bounded() {
-        let mut rng = Rng::new(7);
-        for _ in 0..200 {
-            let input = rng.next_bytes(64);
-            let mutated = mutate(&mut rng, &input);
-            assert!(mutated.len() <= input.len() + 32 + 8);
+        for seed in 0..8 {
+            let mut rng = Rng::new(seed);
+            for _ in 0..200 {
+                let input = rng.next_bytes(64);
+                let mutated = mutate(&mut rng, &input);
+                if input.is_empty() {
+                    assert!(
+                        mutated.len() <= 64,
+                        "seed {seed}: {} from empty",
+                        mutated.len()
+                    );
+                } else {
+                    assert!(
+                        mutated.len() <= input.len() + 16,
+                        "seed {seed}: {} from {}",
+                        mutated.len(),
+                        input.len()
+                    );
+                }
+            }
         }
+        // And the empty case is really exercised, not just allowed for.
+        let mut rng = Rng::new(1);
+        let mut sizes = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            sizes.insert(mutate(&mut rng, &[]).len());
+        }
+        assert!(
+            sizes.iter().any(|&n| n > 0),
+            "empty inputs must mutate to something"
+        );
+    }
+
+    /// Distinct seeds are distinct streams, bar the documented 0/1 pair.
+    #[test]
+    fn distinct_seeds_distinct_streams() {
+        let stream = |seed: u64| {
+            (0..4)
+                .map(|_| Rng::new(seed).next_u64())
+                .collect::<Vec<_>>()
+        };
+        let streams: Vec<_> = (2..10).map(stream).collect();
+        for (i, a) in streams.iter().enumerate() {
+            for b in &streams[i + 1..] {
+                assert_ne!(a, b, "two seeds share a stream");
+            }
+        }
+        assert_eq!(
+            stream(0),
+            stream(1),
+            "0 and 1 are the one documented coincidence"
+        );
     }
 }

@@ -67,7 +67,15 @@ pub fn run_default() {
 
 /// One input through the identify-record path.
 pub fn check_input(data: &[u8]) {
-    let claimed = deterministic_peer_id(data)
+    // The peer a decodable envelope names is the peer the production caller
+    // would hand `verified_addrs` (the one it dialed or looked up). Taking
+    // it from the envelope lets a valid record — signed by a pool key — get
+    // past the peer-id check, so its addresses reach the reader's filter and
+    // the contract below is asserted on real output. Anything that does not
+    // decode falls back to an id derived from the bytes, which no pool key
+    // matches: that path pins "a signature by someone else is refused",
+    // as does `signed_record_checks` with a valid envelope and the wrong id.
+    let claimed = envelope_peer(data)
         .unwrap_or_else(|| deterministic_peer_id(b"f").expect("non-empty bytes make a peer id"));
     let out = verified_addrs(data, claimed);
     assert_record_contract(&out);
@@ -85,10 +93,28 @@ pub fn check_input(data: &[u8]) {
     }
 }
 
+/// The peer id `data` names, when it decodes as a signed record. The
+/// signature is checked here only against the key the envelope carries;
+/// binding the record to the *expected* peer is `verified_addrs`'s job.
+fn envelope_peer(data: &[u8]) -> Option<PeerId> {
+    let envelope = libp2p::core::SignedEnvelope::from_protobuf_encoding(data).ok()?;
+    let record = libp2p::core::PeerRecord::from_signed_envelope_interop(envelope).ok()?;
+    Some(record.peer_id())
+}
+
 /// The reader's half of the publisher contract, on whatever came back:
 /// at most [`MAX_RECORD_ADDRS`], every address non-empty and already bare
 /// (destination `/p2p` stripped — stripping again changes nothing), and
 /// every address one the reader's own filter provably keeps.
+///
+/// What the last group can and cannot catch: the transport / announceable /
+/// relay-hop assertions are `peer_record.rs → worth_dialing`'s documented
+/// policy written in its own primitives, so they catch the filter being
+/// skipped or rewired (the generator deliberately produces addresses it must
+/// reject — a non-dialable transport, a direct address the lenient tier
+/// refuses, a circuit with an unroutable hop), not a deliberate change to
+/// the policy itself: that is made in the primitives, and should then be
+/// made here too.
 fn assert_record_contract(out: &[Multiaddr]) {
     assert!(
         out.len() <= MAX_RECORD_ADDRS,
@@ -412,5 +438,52 @@ mod tests {
         let claimed = deterministic_peer_id(b"x").expect("a peer id");
         assert!(verified_addrs(b"", claimed).is_empty());
         assert_record_contract(&verified_addrs(b"", claimed));
+    }
+
+    /// `check_input` must reach the reader's filter for valid records. It
+    /// used to claim a peer id derived from the bytes — never a pool key's
+    /// — so every valid envelope was refused at the peer-id check and the
+    /// address contract was only ever asserted on an empty list.
+    #[test]
+    fn valid_envelopes_reach_the_filter_through_check_input() {
+        let mut rng = Rng::new(0xE11A_5EED);
+        let mut non_empty = 0;
+        let mut with_addrs = 0;
+        for _ in 0..64 {
+            let input = gen_valid(&mut rng);
+            let peer = envelope_peer(&input).expect("a generated envelope decodes");
+            let out = verified_addrs(&input, peer);
+            if !out.is_empty() {
+                non_empty += 1;
+            }
+            // The same call `check_input` makes, and its contract on the result.
+            let via_check = verified_addrs(&input, envelope_peer(&input).unwrap());
+            assert_eq!(via_check.len(), out.len());
+            assert_record_contract(&via_check);
+            if let Ok(env) = libp2p::core::SignedEnvelope::from_protobuf_encoding(&input) {
+                if let Ok(rec) = libp2p::core::PeerRecord::from_signed_envelope_interop(env) {
+                    if !rec.addresses().is_empty() {
+                        with_addrs += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            non_empty > 0,
+            "no valid envelope reached the filter ({with_addrs} carried addresses)"
+        );
+    }
+
+    /// The fallback path still refuses what does not decode, and a valid
+    /// envelope is still refused for a peer it does not name.
+    #[test]
+    fn envelope_peer_is_none_for_garbage() {
+        assert!(envelope_peer(b"").is_none());
+        assert!(envelope_peer(b"not an envelope").is_none());
+        let mut rng = Rng::new(1);
+        let input = gen_valid(&mut rng);
+        let stranger = deterministic_peer_id(b"stranger").expect("a peer id");
+        assert_ne!(envelope_peer(&input), Some(stranger));
+        assert!(verified_addrs(&input, stranger).is_empty());
     }
 }

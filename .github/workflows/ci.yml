@@ -154,6 +154,13 @@ jobs:
         working-directory: core
         run: cargo clippy --all-targets -- -D warnings
 
+      # `default-members` is `kwaai-cli`, so the step above never lints the
+      # other workspace members. The fuzz harnesses are linted on their own
+      # (their tests already run under `cargo test --all`).
+      - name: Clippy (kwaainet-fuzz)
+        working-directory: core
+        run: cargo clippy -p kwaainet-fuzz --all-targets -- -D warnings
+
       - name: Save cargo + target (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

@@ -3,9 +3,13 @@ name = "kwaainet-fuzz"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Three development binaries; never an install target. Without this
+# cargo-dist would publish them beside `kwaainet` (as `kwaainet-network-tests`
+# already says).
+publish = false
 
-# P3 of the redteam plan (docs/THREAT_MODEL.md): fuzz harnesses for the wire
-# protocols. Three targets, one per remote-facing parser chain:
+# P3 of the red-team plan: fuzz harnesses for the wire protocols. Three
+# targets, one per remote-facing parser chain:
 #
 #   hivemind_unary      — the inbound unary envelope: uvarint framing + the
 #                         PersistentConnectionRequest protobufs any peer sends

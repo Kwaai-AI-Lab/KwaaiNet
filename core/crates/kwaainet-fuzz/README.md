@@ -1,11 +1,11 @@
 # kwaainet-fuzz — wire-protocol fuzz harnesses (P3)
 
 One harness per remote-facing parser chain, from the threat model
-(`docs/THREAT_MODEL.md`, plan phase P3):
+(plan phase P3):
 
 | Target | Chain | Boundary |
 |---|---|---|
-| `hivemind_unary` | uvarint framing (`read_framed`/`read_framed_futures`/`unframe`) + `PersistentConnectionRequest` envelope codecs (`decode_unary_request`/`_response`) | B1 — any remote peer, pre-auth |
+| `hivemind_unary` | uvarint framing (`read_framed`/`read_framed_futures`/`read_framed_deadline`/`unframe`) + `PersistentConnectionRequest` envelope codecs (`decode_unary_request`/`_response`) | B1 — any remote peer, pre-auth |
 | `p2pd_control` | control-socket `DelimitedReader` frames (`read_frame` + its 10 MiB cap), `unwrap_stream_handler_request`, the `p2pd.pb` wire types | B5 — local (loopback-only since F-011) |
 | `identify_admission` | signed `PeerRecord` envelopes from the DHT (`verified_addrs` + its filter), the address-class predicates, and the `LearnedAddrs` store the records feed | B1 — any remote peer |
 
