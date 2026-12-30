@@ -1307,8 +1307,11 @@ pub enum RagAction {
     },
 
     /// Ingest a document into the knowledge base
+    ///
+    /// PDF text that looks garbled is kept as-is unless KWAAI_PDF_LEGACY_FALLBACK=1
+    /// is set, which re-parses it with the legacy extractor (RUSTSEC-2026-0187).
     Ingest {
-        /// Path to the file to ingest (.txt, .md)
+        /// Path to the file to ingest (.txt, .md, .rst, .csv, .json, .yaml, .toml, .pdf, .docx, .doc, .html)
         file: std::path::PathBuf,
 
         /// Override the document name stored in metadata (default: file name)
