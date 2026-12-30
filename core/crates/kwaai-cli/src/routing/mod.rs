@@ -5,6 +5,7 @@ pub mod conversation_cache;
 pub mod forward_chain;
 mod hop;
 mod star;
+pub mod unreached;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
