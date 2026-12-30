@@ -12,7 +12,7 @@ use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
 use crate::{db, state::SharedState, vc_issuer};
-use kwaai_trust::p256_spki_to_did;
+use kwaai_trust::{node_binding, p256_spki_to_did};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -306,42 +306,131 @@ pub async fn get_credentials(
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-pub struct BindNodeRequest {
+pub struct BindBeginRequest {
     pub session_token: Uuid,
     pub node_did: String,
 }
 
 #[derive(Serialize)]
-pub struct BindNodeResponse {
+pub struct BindBeginResponse {
+    pub challenge_id: Uuid,
+    /// URL-safe base64, no padding: the binding request (the challenge and
+    /// the account's passkey DID), the exact string to hand to
+    /// `kwaainet identity sign-binding` on the node.
+    pub request_b64: String,
+    /// The account the node is being bound to, for the page to show beside
+    /// the command: `sign-binding` prints it too.
+    pub account_did: String,
+}
+
+#[derive(Deserialize)]
+pub struct BindCompleteRequest {
+    pub session_token: Uuid,
+    pub challenge_id: Uuid,
+    /// URL-safe base64, no padding — the signature printed by
+    /// `kwaainet identity sign-binding`.
+    pub signature_b64: String,
+}
+
+#[derive(Serialize)]
+pub struct BindCompleteResponse {
+    pub node_did: String,
     pub binding_vc: serde_json::Value,
 }
 
-pub async fn bind_node(
+/// Phase 1 of node binding (F-015): issue a challenge the node's own
+/// libp2p key must sign. No credential is minted here.
+pub async fn bind_begin(
     State(state): State<SharedState>,
-    Json(req): Json<BindNodeRequest>,
-) -> ApiResult<BindNodeResponse> {
+    Json(req): Json<BindBeginRequest>,
+) -> ApiResult<BindBeginResponse> {
     let (_user_id, passkey_did) = db::get_session(&state.db, req.session_token)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Invalid or expired session"))?;
 
-    if !req.node_did.starts_with("did:peer:") {
+    // Validate the DID up front so the challenge is never issued for a
+    // node nobody could ever prove control of.
+    if kwaai_trust::did_to_peer_id(&req.node_did).is_none() {
         return Err(AppError(anyhow::anyhow!(
-            "node_did must be a did:peer: identifier"
+            "node_did must be a did:peer: identifier for a valid PeerId"
         )));
     }
+
+    let mut challenge = [0u8; node_binding::CHALLENGE_LEN];
+    use rand::RngCore as _;
+    rand::thread_rng().fill_bytes(&mut challenge);
+    // The node signs the account's DID along with the challenge, and shows
+    // it to the operator before signing.
+    let request = node_binding::BindingRequest::new(challenge, &passkey_did)
+        .map_err(|e| AppError(anyhow::anyhow!("{e}")))?;
+
+    let challenge_id = Uuid::new_v4();
+    db::insert_node_binding_challenge(
+        &state.db,
+        challenge_id,
+        &passkey_did,
+        &req.node_did,
+        &challenge,
+    )
+    .await?;
+
+    Ok(Json(BindBeginResponse {
+        challenge_id,
+        request_b64: URL_SAFE_NO_PAD.encode(request.to_bytes()),
+        account_did: request.account_did,
+    }))
+}
+
+/// Phase 2 of node binding (F-015): the signed challenge is checked against
+/// the node's key — recovered from the DID itself, never from the client —
+/// and only then is the BindingVC minted.
+pub async fn bind_complete(
+    State(state): State<SharedState>,
+    Json(req): Json<BindCompleteRequest>,
+) -> ApiResult<BindCompleteResponse> {
+    let (_user_id, passkey_did) = db::get_session(&state.db, req.session_token)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Invalid or expired session"))?;
+
+    // Single use: the take deletes the row, so a replay hits "not found".
+    let (challenge_passkey_did, node_did, challenge) =
+        db::take_node_binding_challenge(&state.db, req.challenge_id)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("Binding challenge not found, expired, or already used")
+            })?;
+
+    // The challenge belongs to the session that started it.
+    if challenge_passkey_did != passkey_did {
+        return Err(AppError(anyhow::anyhow!(
+            "Binding challenge belongs to a different session"
+        )));
+    }
+
+    let challenge: [u8; node_binding::CHALLENGE_LEN] = challenge
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Stored binding challenge has the wrong length"))?;
+    let request = node_binding::BindingRequest::new(challenge, &challenge_passkey_did)
+        .map_err(|e| AppError(anyhow::anyhow!("{e}")))?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(req.signature_b64.trim())
+        .map_err(|e| anyhow::anyhow!("Invalid signature_b64: {e}"))?;
+    node_binding::verify(&node_did, &request, &signature)
+        .map_err(|e| AppError(anyhow::anyhow!("{e}")))?;
 
     let binding_vc = vc_issuer::issue_binding_vc(
         &state.signing_key,
         &state.issuer_did,
-        &req.node_did,
+        &node_did,
         &passkey_did,
     )?;
     let vc_json_str = serde_json::to_string(&binding_vc)?;
 
-    db::insert_node_binding(&state.db, &passkey_did, &req.node_did, &vc_json_str).await?;
-    db::insert_vc(&state.db, &req.node_did, "BindingVC", &vc_json_str).await?;
+    db::insert_node_binding(&state.db, &passkey_did, &node_did, &vc_json_str).await?;
+    db::insert_vc(&state.db, &node_did, "BindingVC", &vc_json_str).await?;
 
-    Ok(Json(BindNodeResponse {
+    Ok(Json(BindCompleteResponse {
+        node_did,
         binding_vc: serde_json::to_value(&binding_vc)?,
     }))
 }

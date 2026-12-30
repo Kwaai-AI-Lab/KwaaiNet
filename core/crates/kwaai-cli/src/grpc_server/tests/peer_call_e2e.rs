@@ -1110,6 +1110,22 @@ async fn vpk_bench_between_two_natted_nodes_through_a_relay_has_full_recall() {
         conns.iter().map(|p| (&p.addr, p.dcutr)).collect::<Vec<_>>()
     );
 
+    // Let the path settle before the bulk traffic. A DCUtR success retires
+    // the circuit it replaced (kwaai-p2p's `Dcutr` event arm), and a request
+    // still in flight on that circuit is abandoned — UNAVAILABLE, "request
+    // abandoned before a reply". On loopback the punch usually lands within
+    // the first upload, which made this test flaky. Wait for the upgrade to
+    // finish; if it has not come within the window, the punch is not
+    // happening and the circuit carries the bench, which is also a pass.
+    let settle = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < settle {
+        let conns = f_to_g().await;
+        if !conns.is_empty() && conns.iter().all(|p| !kwaai_p2p::is_circuit(&p.addr)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     let shards = vec![EveShard {
         peer_id: g.id,
         tenant_id: info.tenant_id,
