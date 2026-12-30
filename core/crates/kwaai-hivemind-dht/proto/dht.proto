@@ -32,6 +32,13 @@ message StoreRequest {
   repeated double expiration_time = 5; // expirations for i-th key (type = DHTExpiration)
   repeated bool in_cache = 6;          // if in_cache[i], store i-th key in cache, else store normally
   NodeInfo peer = 7;                   // (optional) sender's own node info, same behavior as in DHT.rpc_ping
+  // F-009 record validators: one signature per element, parallel to values.
+  // signatures[i] is the announcing node's Ed25519 signature over the whole
+  // element (key, subkey, value, expiration, in_cache; see
+  // validator::signed_record_payload), verified against the key recoverable
+  // from subkeys[i] when the subkey names a PeerId. Absent/empty = unsigned.
+  // Unknown to hivemind's Python side (protobuf readers skip unknown fields).
+  repeated bytes signatures = 8;
 }
 
 message StoreResponse {

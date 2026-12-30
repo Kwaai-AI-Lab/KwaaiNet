@@ -36,7 +36,54 @@ was not, and should be read that way.
 
 ### 2.1 No record validators — any peer can write any key, on every native node
 
-**Status: open. Highest-priority item in this document.**
+**Status: partly addressed (#379). Writes are signed and checked; refusing
+them, and checking on read, are still open.**
+
+What #379 does:
+
+- `StoreRequest` carries a parallel `signatures` array (protobuf field 8,
+  unknown to hivemind's Python reader, which skips it).
+  `announce.rs → sign_records` signs every element with the node's identity
+  key, tombstones included. Each signature covers the whole element: key,
+  subkey, value, expiration and storage tier.
+- `server.rs → handle_store` validates every element whose subkey
+  msgpack-decodes to a base58 PeerId. The key is decoded from the subkey's
+  identity multihash, never taken from the client.
+
+What is still open:
+
+- **Enforcement (rollout).** By default a node only **counts** an unsigned or
+  wrongly-signed element and stores it as before, reporting the counts on its
+  announce tick. Refusing in the release that starts signing would drop every
+  not-yet-upgraded node for the day the fleet takes to update, and nodes with
+  auto-update off for good. The next release enforces once the counts show the
+  fleet is signing; `KWAAI_DHT_REQUIRE_SIGNED_RECORDS=1` enforces on one node
+  now. Enforced, it refuses a third party's forged peer-keyed records in an
+  honest node's primary tier. Before enforcing fleet-wide:
+  - **Python peers.** Hivemind/Petals servers store under
+    `peer_id.to_base58()` subkeys and cannot sign; they count as unsigned
+    for good, and enforcing drops them. Hivemind's cache replication sends
+    whole dictionaries with peer entries, which count as overwrites. Whether
+    any still write into this DHT decides what "the fleet is signing" means.
+  - **The cache tier.** FIND returns whichever tier's value expires later,
+    and only the tier being written is checked. A cache-tier store (a plain
+    value, or a dictionary of catalog subkeys or the writer's own signed
+    peer entry) with a far expiration hides the primary tier's signed
+    entries: the redirect again.
+  - **First write wins.** A plain value stored under a key that holds
+    nothing yet, with a far expiration, makes every later signed subkey
+    store lose on expiration. Nothing caps the expiration.
+- **Read side.** The signature is checked on STORE and dropped: it is not
+  stored or returned on FIND, so a reader cannot check what it is given. A
+  node among the nearest to a key (reachable by grinding keypairs) can still
+  answer FINDs with forged peer-keyed entries, which keeps the redirect below
+  possible. Closing it means storing the signature per subkey entry,
+  returning it on FIND, and verifying in our client: a separate PR.
+- **Catalog subkeys** (`_petals.models` names a model prefix, not a peer)
+  carry no identity to bind to and pass unvalidated: their value format is a
+  published wire format that cannot change unilaterally.
+
+Before #379 this was the highest-priority item in this document.
 
 Hivemind gates DHT writes behind a `RecordValidator`. This port does not
 implement one, and says so honestly (`kwaai-hivemind-dht/src/server.rs:8`):

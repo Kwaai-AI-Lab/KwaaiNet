@@ -68,17 +68,19 @@ pub fn verification_method(peer_id: &PeerId) -> String {
 /// Returns `None` for PeerIds that do not encode an Ed25519 public key
 /// (e.g., SHA256-hashed RSA keys that predate the identity-multihash scheme).
 pub fn extract_ed25519_bytes(peer_id: &PeerId) -> Option<[u8; 32]> {
-    let bytes = peer_id.to_bytes();
-    // Scan for the protobuf field header:
-    //   field 1 (key_type), wire type 0, value 1 (Ed25519) → 0x08 0x01
-    //   field 2 (data),     wire type 2, length 32         → 0x12 0x20
-    for i in 0..bytes.len().saturating_sub(35) {
-        if bytes[i] == 0x08 && bytes[i + 1] == 0x01 && bytes[i + 2] == 0x12 && bytes[i + 3] == 0x20
-        {
-            return bytes[i + 4..i + 36].try_into().ok();
-        }
+    // Decoded, not searched for: a byte scan for `08 01 12 20` also matches
+    // inside a key of another type. Twin of
+    // `kwaai_hivemind_dht::validator::extract_ed25519_bytes`.
+    const IDENTITY_MULTIHASH: u64 = 0x00;
+    let mh: &libp2p::multihash::Multihash<64> = peer_id.as_ref();
+    if mh.code() != IDENTITY_MULTIHASH {
+        return None;
     }
-    None
+    let key = libp2p::identity::PublicKey::try_decode_protobuf(mh.digest())
+        .ok()?
+        .try_into_ed25519()
+        .ok()?;
+    Some(key.to_bytes())
 }
 
 /// Derive a `did:key:` DID from a P-256 public key in DER/SPKI format.
@@ -155,6 +157,52 @@ mod tests {
         let peer_id = keypair.public().to_peer_id();
         let did = peer_id_to_did(&peer_id);
         assert!(did_matches_peer(&did, &peer_id));
+    }
+
+    /// Only an Ed25519 PeerId yields a key; the same table as the DHT
+    /// crate's twin.
+    #[test]
+    fn extract_ed25519_bytes_table() {
+        let node = libp2p::identity::Keypair::generate_ed25519();
+        let node_key = node.public().try_into_ed25519().unwrap().to_bytes();
+        // secp256k1 (key type 2) whose data starts with the Ed25519 header.
+        let mut lookalike_pb = vec![0x08, 0x02, 0x12, 38, 0x08, 0x01, 0x12, 0x20];
+        lookalike_pb.extend_from_slice(&[0x44; 34]);
+        let mut lookalike = vec![0x00, lookalike_pb.len() as u8];
+        lookalike.extend_from_slice(&lookalike_pb);
+        let mut sha256 = vec![0x12u8, 0x20];
+        sha256.extend_from_slice(&[0x33u8; 32]);
+
+        struct Case {
+            description: &'static str,
+            peer: PeerId,
+            expected: Option<[u8; 32]>,
+        }
+        let cases = [
+            Case {
+                description: "Ed25519 PeerId: its own key",
+                peer: node.public().to_peer_id(),
+                expected: Some(node_key),
+            },
+            Case {
+                description: "SHA-256 multihash: no key in it",
+                peer: PeerId::from_bytes(&sha256).unwrap(),
+                expected: None,
+            },
+            Case {
+                description: "another key type containing the Ed25519 header",
+                peer: PeerId::from_bytes(&lookalike).unwrap(),
+                expected: None,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                extract_ed25519_bytes(&case.peer),
+                case.expected,
+                "{}",
+                case.description
+            );
+        }
     }
 
     #[test]

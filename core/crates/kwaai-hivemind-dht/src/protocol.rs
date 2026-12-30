@@ -144,6 +144,15 @@ pub struct StoreRequest {
     pub in_cache: Vec<bool>,
     #[prost(message, optional, tag = "7")]
     pub peer: Option<NodeInfo>,
+    /// F-009 record validators: one signature per element, parallel to
+    /// [`Self::values`]. `signatures[i]` is the announcing node's Ed25519
+    /// signature over the domain-separated key, subkey, value, expiration,
+    /// and cache tier, verified against the key recoverable from `subkeys[i]`
+    /// when the subkey names a PeerId. Absent/empty = unsigned.
+    /// Hivemind's Python reader skips unknown fields, so this is wire-
+    /// compatible with it.
+    #[prost(bytes = "vec", repeated, tag = "8")]
+    pub signatures: Vec<Vec<u8>>,
 }
 
 /// Store response
@@ -314,6 +323,7 @@ impl StoreRequest {
             expiration_time,
             in_cache,
             peer: Some(peer),
+            signatures: Vec::new(),
         }
     }
 }

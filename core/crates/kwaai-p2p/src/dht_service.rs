@@ -276,6 +276,7 @@ mod tests {
             expiration_time: vec![future()],
             in_cache: vec![false],
             peer: None,
+            signatures: vec![],
         };
         let bytes = handle_store(&storage, &store.encode_to_vec()).expect("store should succeed");
         assert_eq!(

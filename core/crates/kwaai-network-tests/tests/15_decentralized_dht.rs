@@ -64,6 +64,7 @@ const K: usize = 3;
 struct Node {
     handle: NetworkHandle,
     peer_id: PeerId,
+    keypair: libp2p::identity::Keypair,
     addr: Multiaddr,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -73,10 +74,13 @@ impl Node {
         let keypair = libp2p::identity::Keypair::generate_ed25519();
         let peer_id = keypair.public().to_peer_id();
         let (handle, service_task) =
-            NetworkService::spawn(NetworkConfig::for_tests(), keypair).expect("service starts");
+            NetworkService::spawn(NetworkConfig::for_tests(), keypair.clone())
+                .expect("service starts");
         let mut tasks = vec![service_task];
 
         let storage = DHTStorage::new(peer_id);
+        // Enforce, whatever the default: these records must pass as signed.
+        storage.set_validation_mode(kwaai_hivemind_dht::validator::ValidationMode::Enforce);
         tasks.push(
             dht_service::spawn_dht_service(handle.clone(), storage)
                 .await
@@ -87,6 +91,7 @@ impl Node {
         Self {
             handle,
             peer_id,
+            keypair,
             addr: format!("{addr}/p2p/{peer_id}")
                 .parse()
                 .expect("a dialable listen address"),
@@ -186,8 +191,9 @@ fn rank(peers: &[PeerId], record_id: &[u8]) -> Vec<PeerId> {
 // ============================================================================
 
 /// A subkeyed record under an arbitrary key, in announce's shape.
-fn record(peer_id: PeerId, key: &str, value: &[u8]) -> StoreRequest {
-    StoreRequest {
+fn record(keypair: &libp2p::identity::Keypair, key: &str, value: &[u8]) -> StoreRequest {
+    let peer_id = keypair.public().to_peer_id();
+    let mut record = StoreRequest {
         auth: Some(RequestAuthInfo::new()),
         keys: vec![dht_id(key)],
         subkeys: vec![rmp_serde::to_vec(&peer_id.to_base58()).expect("msgpack subkey")],
@@ -195,7 +201,19 @@ fn record(peer_id: PeerId, key: &str, value: &[u8]) -> StoreRequest {
         expiration_time: vec![get_dht_time() + ANNOUNCE_TTL_SECS],
         in_cache: vec![false],
         peer: Some(NodeInfo::from_peer_id(peer_id)),
-    }
+        signatures: Vec::new(),
+    };
+    let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+        &record.keys[0],
+        &record.subkeys[0],
+        &record.values[0],
+        record.expiration_time[0],
+        false,
+    );
+    record
+        .signatures
+        .push(keypair.sign(&payload).expect("sign record"));
+    record
 }
 
 async fn store_on(handle: &NetworkHandle, peer: PeerId, req: &StoreRequest) -> bool {
@@ -320,7 +338,7 @@ async fn a_record_placed_on_the_nearest_peers_is_found_by_a_node_that_never_met_
     let stored_on = place(
         &c.handle,
         &candidates,
-        &record(c.peer_id, key, &value),
+        &record(&c.keypair, key, &value),
         key,
         K,
     )
@@ -378,7 +396,7 @@ async fn a_record_survives_the_peer_that_introduced_it_leaving() {
     let stored_on = place(
         &c.handle,
         &candidates,
-        &record(c.peer_id, key, &value),
+        &record(&c.keypair, key, &value),
         key,
         K,
     )

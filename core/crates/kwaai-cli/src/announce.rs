@@ -19,7 +19,7 @@
 //! | `_kwaai.inference.nodes` | msgpack(peer b58) | `Ext(64)` ServerInfo |
 //! | `_kwaai.vpk.nodes` (VPK nodes only) | msgpack(peer b58) | msgpack VPK map |
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use kwaai_hivemind_dht::protocol::{NodeInfo, RequestAuthInfo, StoreRequest, StoreResponse};
 use kwaai_hivemind_dht::value::get_dht_time;
 use kwaai_p2p::{NetworkHandle, PeerId};
@@ -697,6 +697,7 @@ pub fn build_announce_records(
             expiration_time: expirations,
             in_cache,
             peer: Some(node_info.clone()),
+            signatures: Vec::new(),
         });
     }
 
@@ -714,6 +715,7 @@ pub fn build_announce_records(
         expiration_time: vec![expiration],
         in_cache: vec![false],
         peer: Some(node_info.clone()),
+        signatures: Vec::new(),
     });
 
     // 3. Inference-node registry — the same ServerInfo value under a
@@ -727,6 +729,7 @@ pub fn build_announce_records(
         expiration_time: vec![expiration],
         in_cache: vec![false],
         peer: Some(node_info.clone()),
+        signatures: Vec::new(),
     });
 
     // 4. VPK registry — only for nodes that actually serve VPK.
@@ -739,6 +742,7 @@ pub fn build_announce_records(
             expiration_time: vec![expiration],
             in_cache: vec![false],
             peer: Some(node_info),
+            signatures: Vec::new(),
         });
     }
 
@@ -789,6 +793,7 @@ pub fn build_unannounce_records(
             expiration_time: vec![expiration],
             in_cache: vec![false],
             peer: Some(node_info),
+            signatures: Vec::new(),
         });
     }
 
@@ -870,7 +875,52 @@ fn tombstone_blocks(
         expiration_time: expirations,
         in_cache,
         peer: Some(NodeInfo::from_peer_id(ctx.peer_id)),
+        signatures: Vec::new(),
     }))
+}
+
+/// Sign every element of every record with the node's identity key (finding
+/// F-009): `signatures[i]` covers the complete store element, including its
+/// key, subkey, value, expiration, and tier. The validator checks the signature
+/// against the key recoverable from `subkeys[i]`.
+///
+/// Every element is signed, catalog subkeys included — uniform on the wire,
+/// and a future policy can tighten the catalog without a format change.
+pub fn sign_records(
+    records: &mut [StoreRequest],
+    keypair: &libp2p::identity::Keypair,
+) -> Result<()> {
+    let signer = keypair
+        .clone()
+        .try_into_ed25519()
+        .map_err(|_| anyhow::anyhow!("node identity key is not Ed25519"))?;
+    for record in records {
+        let mut signatures = Vec::with_capacity(record.values.len());
+        for (i, value) in record.values.iter().enumerate() {
+            let key = record
+                .keys
+                .get(i)
+                .context("record missing key for signature")?;
+            let subkey = record
+                .subkeys
+                .get(i)
+                .context("record missing subkey for signature")?;
+            let expiration = *record
+                .expiration_time
+                .get(i)
+                .context("record missing expiration for signature")?;
+            let in_cache = *record
+                .in_cache
+                .get(i)
+                .context("record missing tier for signature")?;
+            let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+                key, subkey, value, expiration, in_cache,
+            );
+            signatures.push(signer.sign(&payload));
+        }
+        record.signatures = signatures;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,6 +1092,7 @@ fn split_by_key(request: &StoreRequest) -> Vec<StoreRequest> {
                 expiration_time: vec![*request.expiration_time.get(i)?],
                 in_cache: vec![*request.in_cache.get(i)?],
                 peer: request.peer.clone(),
+                signatures: vec![request.signatures.get(i).cloned().unwrap_or_default()],
             })
         })
         .collect()
@@ -1830,11 +1881,16 @@ mod tests {
     fn tombstone_replaces_the_live_record_in_a_real_store() {
         use kwaai_hivemind_dht::DHTStorage;
 
-        let p = peer();
+        // F-009: records under a peer subkey must be signed by that peer —
+        // the store validates them, so this test walks the production path
+        // (keypair-owned peer id, records signed) rather than a fixed one.
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        let p = keypair.public().to_peer_id();
         let info = server_info(None);
         let storage = DHTStorage::new(PeerId::random());
 
-        let announced = build_announce_records(&ctx(p), &info).unwrap();
+        let mut announced = build_announce_records(&ctx(p), &info).unwrap();
+        sign_records(&mut announced, &keypair).unwrap();
         assert!(
             storage.handle_store(announced[0].clone()).store_ok[0],
             "the announce must be accepted"
@@ -1844,9 +1900,11 @@ mod tests {
         // rejected; the real re-announce loop is 300 s apart. Nudge past it the
         // way wall-clock time does.
         let mut withdrawn = build_unannounce_records(&ctx(p), &info).unwrap();
+        sign_records(&mut withdrawn, &keypair).unwrap();
         for exp in &mut withdrawn[0].expiration_time {
             *exp += 1.0;
         }
+        sign_records(&mut withdrawn, &keypair).unwrap();
         assert!(
             storage.handle_store(withdrawn[0].clone()).store_ok[0],
             "the tombstone must be accepted over the live record"
@@ -1945,6 +2003,7 @@ mod tests {
             expiration_time: vec![],
             in_cache: vec![],
             peer: None,
+            signatures: vec![],
         };
         assert!(split_by_key(&empty).is_empty());
     }
@@ -1961,6 +2020,7 @@ mod tests {
             expiration_time: vec![1.0, 2.0],
             in_cache: vec![false, false],
             peer: None,
+            signatures: vec![],
         };
         assert_eq!(split_by_key(&misaligned).len(), 1);
     }
@@ -2255,5 +2315,51 @@ mod tests {
             "pre-existing fields must still decode alongside the new one"
         );
         assert!(!lease_v1);
+    }
+
+    // ── F-009: sign_records ─────────────────────────────────────────────
+
+    /// Every element a node announces must leave signed, and every signature
+    /// must verify against the key recoverable from the element's subkey.
+    #[test]
+    fn sign_records_signs_every_element() {
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        // The records announce THIS node — the context's peer must be the
+        // signer's, or the validator would rightly reject them.
+        let ctx = crate::announce::AnnounceContext {
+            peer_id: keypair.public().to_peer_id(),
+            prefix: "test/model",
+            repository: "test/model-hf",
+            total_blocks: 4,
+        };
+        let info = server_info(None);
+        let mut records = build_announce_records(&ctx, &info).expect("records build");
+
+        sign_records(&mut records, &keypair).expect("signing");
+
+        for record in &records {
+            assert!(
+                record.keys.len() == record.signatures.len(),
+                "one signature per element: {} keys, {} signatures",
+                record.keys.len(),
+                record.signatures.len()
+            );
+            for (i, subkey) in record.subkeys.iter().enumerate() {
+                let signature = &record.signatures[i];
+                assert!(!signature.is_empty(), "element {i} left unsigned");
+                // The receiving node's validator must accept each element
+                // as-is (peer subkeys by signature; the catalog subkey by
+                // exemption).
+                kwaai_hivemind_dht::validator::validate_element(
+                    &record.keys[i],
+                    subkey,
+                    &record.values[i],
+                    record.expiration_time[i],
+                    record.in_cache[i],
+                    Some(signature),
+                )
+                .unwrap_or_else(|e| panic!("element {i} must validate: {e}"));
+            }
+        }
     }
 }

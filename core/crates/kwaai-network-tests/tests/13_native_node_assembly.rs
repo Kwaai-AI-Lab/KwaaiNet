@@ -78,6 +78,7 @@ const ANNOUNCE_TTL_SECS: f64 = 360.0;
 struct AssembledNode {
     handle: NetworkHandle,
     peer_id: PeerId,
+    keypair: libp2p::identity::Keypair,
     storage: DHTStorage,
     /// Control-socket multiaddr, for `P2PClient::connect`.
     socket: String,
@@ -98,11 +99,14 @@ impl AssembledNode {
         let peer_id = keypair.public().to_peer_id();
 
         let (handle, service_task) =
-            NetworkService::spawn(NetworkConfig::for_tests(), keypair).expect("service starts");
+            NetworkService::spawn(NetworkConfig::for_tests(), keypair.clone())
+                .expect("service starts");
         let mut tasks = vec![service_task];
 
         // DHT serving — bootstrap-grade, as `-b` gave the p2pd path.
         let storage = DHTStorage::new(peer_id);
+        // Enforce, whatever the default: these records must pass as signed.
+        storage.set_validation_mode(kwaai_hivemind_dht::validator::ValidationMode::Enforce);
         tasks.push(
             dht_service::spawn_dht_service(handle.clone(), storage.clone())
                 .await
@@ -122,6 +126,7 @@ impl AssembledNode {
         Self {
             handle,
             peer_id,
+            keypair,
             storage,
             socket,
             addr: format!("{addr}/p2p/{peer_id}")
@@ -187,8 +192,14 @@ fn dht_id(raw_key: &str) -> Vec<u8> {
 /// One block record in the shape `announce::build_announce_records` produces:
 /// a real subkey (`msgpack(peer_b58)`, never a sentinel), a 360 s TTL, and
 /// `in_cache = false`.
-fn block_record(peer_id: PeerId, prefix: &str, block: i32, value: &[u8]) -> StoreRequest {
-    StoreRequest {
+fn block_record(
+    keypair: &libp2p::identity::Keypair,
+    prefix: &str,
+    block: i32,
+    value: &[u8],
+) -> StoreRequest {
+    let peer_id = keypair.public().to_peer_id();
+    let mut record = StoreRequest {
         auth: Some(RequestAuthInfo::new()),
         keys: vec![dht_id(&format!("{prefix}.{block}"))],
         subkeys: vec![rmp_serde::to_vec(&peer_id.to_base58()).expect("msgpack subkey")],
@@ -196,7 +207,19 @@ fn block_record(peer_id: PeerId, prefix: &str, block: i32, value: &[u8]) -> Stor
         expiration_time: vec![get_dht_time() + ANNOUNCE_TTL_SECS],
         in_cache: vec![false],
         peer: Some(NodeInfo::from_peer_id(peer_id)),
-    }
+        signatures: Vec::new(),
+    };
+    let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+        &record.keys[0],
+        &record.subkeys[0],
+        &record.values[0],
+        record.expiration_time[0],
+        false,
+    );
+    record
+        .signatures
+        .push(keypair.sign(&payload).expect("sign record"));
+    record
 }
 
 /// Push a record to `peer` over the handle, as `send_records_via_handle` does.
@@ -261,7 +284,7 @@ async fn announced_records_are_findable_on_the_bootstrap() {
 
     let prefix = "Qwen/Qwen3-8B-hf";
     let value = b"an Ext(64) ServerInfo would live here".to_vec();
-    let record = block_record(announcer.peer_id, prefix, 0, &value);
+    let record = block_record(&announcer.keypair, prefix, 0, &value);
 
     let stored = store_via_handle(&announcer.handle, bootstrap.peer_id, &record).await;
     assert_eq!(
@@ -318,7 +341,7 @@ async fn a_node_serves_its_own_announced_records() {
 
     let prefix = "Qwen/Qwen3-8B-hf";
     let value = b"locally stored ServerInfo".to_vec();
-    let record = block_record(announcer.peer_id, prefix, 7, &value);
+    let record = block_record(&announcer.keypair, prefix, 7, &value);
 
     // The local half of announce: store into our own storage.
     assert!(
