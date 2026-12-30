@@ -71,7 +71,8 @@ message, and the file is left unchanged.
 
 Today the daemon applies these live (from the next operation, e.g. the next
 chat/shard run): `shard.max_tokens`, `shard.forward_chain.originate`,
-`reputation.enabled`, and the RAG KB entries (`rag_kbs.*`). Everything else is
+`shard.local_route`, `reputation.enabled`, `announce_online_without_shard`,
+`contribute.auto_update` and the RAG KB entries (`rag_kbs.*`). Everything else is
 reported in `restart_required`. Don't hard-code this list in the GUI — use
 the reply, so it stays right as the daemon learns to apply more keys live.
 

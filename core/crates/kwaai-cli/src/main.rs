@@ -11,6 +11,7 @@ mod circuit_breaker;
 mod cli;
 mod config;
 mod config_edit;
+mod config_live;
 mod config_write;
 mod daemon;
 mod dht_records;
