@@ -25,6 +25,7 @@
 
 pub mod credential;
 pub mod did;
+pub mod node_binding;
 pub mod storage;
 pub mod trust_score;
 pub mod verify;

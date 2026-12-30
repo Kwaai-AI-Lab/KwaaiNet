@@ -34,8 +34,8 @@ use crate::display::*;
 use crate::routing::{HopTiming, RouteMode};
 use crate::rpc_client::{fail, RpcClient, RpcError};
 use crate::shard_cmd::{
-    build_pinned_path_ranked, circuit_id_from, load_circuits, now_epoch, prune_circuits,
-    save_circuits, truncate_str, BlockServerEntry, Circuit, SerializableEntry,
+    circuit_id_from, load_circuits, now_epoch, pin_then_dial, prune_circuits, save_circuits,
+    truncate_str, BlockServerEntry, Circuit, Dial, SerializableEntry,
 };
 
 /// How long Ctrl-C waits for the daemon to confirm the cancel before the
@@ -325,22 +325,17 @@ pub async fn circuit_create(args: CircuitCreateArgs) -> Result<()> {
 
     println!("  Found {} node(s)", chain.len());
 
-    // Pre-connect and pin by reachability, as `shard run` does — this path
-    // outlives the session, so an undialable peer baked in here costs more.
-    let mut unreached = HashSet::new();
-    for entry in chain.iter().filter(|e| e.peer_id != our_peer_id) {
-        if !dial(&mut client, entry).await {
-            unreached.insert(entry.peer_id);
-        }
-    }
-    let failed_peers = HashSet::new();
-    let pinned_path = build_pinned_path_ranked(
+    // Pin by reachability, as `shard run` does — this path outlives the
+    // session, so an undialable peer baked in here costs more.
+    let pinned_path = pin_then_dial(
         &chain,
         total_blocks,
-        &failed_peers,
-        &unreached,
-        Some(&our_peer_id),
-    )?;
+        &HashSet::new(),
+        &mut HashSet::new(),
+        (&our_peer_id, cfg.shard.local_route()),
+        &mut DaemonDial(&mut client),
+    )
+    .await?;
 
     let seed = format!("{}{}", now_epoch(), our_peer_id.to_base58());
     let id = circuit_id_from(&seed);
@@ -383,6 +378,21 @@ pub async fn circuit_create(args: CircuitCreateArgs) -> Result<()> {
     ));
     print_separator();
     Ok(())
+}
+
+/// [`pin_then_dial`]'s dialer when the daemon is on the far side of gRPC.
+struct DaemonDial<'a>(&'a mut RpcClient);
+
+impl Dial for DaemonDial<'_> {
+    async fn dial(&mut self, fresh: Vec<BlockServerEntry>) -> Vec<PeerId> {
+        let mut failed = Vec::new();
+        for entry in &fresh {
+            if !dial(self.0, entry).await {
+                failed.push(entry.peer_id);
+            }
+        }
+        failed
+    }
 }
 
 /// Have the daemon dial `entry`: at each address its record published, then
