@@ -127,28 +127,42 @@ pub fn dht_role(protocols: &[String]) -> DhtRole {
     }
 }
 
-/// The bootstrap peer IDs this node was configured to use.
+/// The bootstrap peer IDs this node was configured to use, read from the
+/// config file. For the CLI; the running node uses [`bootstrap_peer_ids_from`]
+/// with its snapshot.
+pub fn bootstrap_peer_ids() -> HashSet<PeerId> {
+    match KwaaiNetConfig::load_or_create() {
+        Ok(cfg) => bootstrap_peer_ids_from(&cfg),
+        Err(_) => peer_ids_from_multiaddrs(&NetworkConfig::with_petals_bootstrap().bootstrap_peers),
+    }
+}
+
+/// The bootstrap peer IDs `cfg` names.
 ///
 /// Prefers the user's `initial_peers` override and falls back to the built-in
 /// KwaaiNet/Petals defaults — the same precedence as `vpk discover` and
 /// `node.rs`, so all three agree on what counts as a bootstrap.
-pub fn bootstrap_peer_ids() -> HashSet<PeerId> {
-    let bootstraps: Vec<String> = match KwaaiNetConfig::load_or_create() {
-        Ok(cfg) if !cfg.initial_peers.is_empty() => cfg.initial_peers,
-        _ => NetworkConfig::with_petals_bootstrap().bootstrap_peers,
-    };
-
-    peer_ids_from_multiaddrs(&bootstraps)
+pub fn bootstrap_peer_ids_from(cfg: &KwaaiNetConfig) -> HashSet<PeerId> {
+    if cfg.initial_peers.is_empty() {
+        peer_ids_from_multiaddrs(&NetworkConfig::with_petals_bootstrap().bootstrap_peers)
+    } else {
+        peer_ids_from_multiaddrs(&cfg.initial_peers)
+    }
 }
 
-/// The trusted-relay peer IDs this node was configured with. Empty when none
-/// are configured, which is the production default.
+/// The trusted-relay peer IDs this node was configured with, read from the
+/// config file. For the CLI; the running node uses
+/// [`trusted_relay_peer_ids_from`] with its snapshot.
 pub fn trusted_relay_peer_ids() -> HashSet<PeerId> {
-    let relays = KwaaiNetConfig::load_or_create()
-        .map(|cfg| cfg.trusted_relays)
-        .unwrap_or_default();
+    KwaaiNetConfig::load_or_create()
+        .map(|cfg| trusted_relay_peer_ids_from(&cfg))
+        .unwrap_or_default()
+}
 
-    peer_ids_from_multiaddrs(&relays)
+/// The trusted-relay peer IDs `cfg` names. Empty when none are configured,
+/// which is the production default.
+pub fn trusted_relay_peer_ids_from(cfg: &KwaaiNetConfig) -> HashSet<PeerId> {
+    peer_ids_from_multiaddrs(&cfg.trusted_relays)
 }
 
 /// Pull the `/p2p/<peer-id>` component out of each configured multiaddr.
