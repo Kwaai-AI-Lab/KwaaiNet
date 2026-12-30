@@ -734,6 +734,8 @@ kwaainet rag serve --port 9090
 kwaainet rag connect-eve <PEER_ID>
 ```
 
+**PDF and DOCX ingest limits.** Ingest refuses any file over 256 MiB, and a `.docx` whose `word/document.xml` would inflate past 64 MiB. PDF text comes from `pdf-extract` 0.12; the slower legacy parser (0.10, which carries RUSTSEC-2026-0187) is **not** used unless you opt in. If a PDF ingests with garbled text, set `KWAAI_PDF_LEGACY_FALLBACK=1` to have it re-parsed with the legacy parser — at your own risk, and only for PDFs you trust.
+
 ### Document types supported
 
 | Format | Method |
