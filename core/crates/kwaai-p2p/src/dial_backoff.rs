@@ -693,7 +693,10 @@ mod tests {
         // As the OS reports it, a raw errno, not a constructed kind.
         #[cfg(target_os = "linux")]
         const ENETUNREACH: i32 = 101;
-        #[cfg(not(target_os = "linux"))]
+        // WSAENETUNREACH. Windows' error 51 is ERROR_REM_NOT_LIST, which is Uncategorized.
+        #[cfg(windows)]
+        const ENETUNREACH: i32 = 10051;
+        #[cfg(not(any(target_os = "linux", windows)))]
         const ENETUNREACH: i32 = 51;
         let os = std::io::Error::from_raw_os_error(ENETUNREACH);
         assert_eq!(os.kind(), NetworkUnreachable, "{os}");
