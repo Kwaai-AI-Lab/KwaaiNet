@@ -1439,11 +1439,14 @@ pub struct ShardRunOptions {
     pub raw_prompt: bool,
     /// Directory holding tokenizer.json. `None`: the model's HF snapshot.
     pub model_path: Option<PathBuf>,
+    /// The config this run uses throughout: the node's snapshot, taken when
+    /// the run was asked for. A reload during the run does not reach it.
+    pub config: Arc<KwaaiNetConfig>,
 }
 
 impl ShardRunOptions {
     /// A run of `turns` with every other choice left to the node.
-    pub fn new(turns: Vec<Turn>) -> Self {
+    pub fn new(turns: Vec<Turn>, config: Arc<KwaaiNetConfig>) -> Self {
         Self {
             turns,
             model: None,
@@ -1460,6 +1463,7 @@ impl ShardRunOptions {
             peer_id: None,
             raw_prompt: false,
             model_path: None,
+            config,
         }
     }
 }
@@ -1951,7 +1955,7 @@ async fn run_streaming_inner<P: PeerRpc>(
     opts: ShardRunOptions,
     tx: tokio::sync::mpsc::Sender<ShardRunEvent>,
 ) -> Result<FinishReason> {
-    let cfg = KwaaiNetConfig::load_or_create()?;
+    let cfg = opts.config.clone();
     let model_ref = opts.model.as_deref().unwrap_or(&cfg.model).to_string();
     let dht_prefix = if opts.model.is_some() && opts.model.as_deref() != Some(&cfg.model) {
         let base = model_ref.split('/').next_back().unwrap_or(&model_ref);
@@ -1975,7 +1979,7 @@ async fn run_streaming_inner<P: PeerRpc>(
     let progress = opts.events.then(|| ChannelProgressSink::new(tx.clone()));
     let sink: Option<&dyn ProgressSink> = progress.as_ref().map(|s| s as &dyn ProgressSink);
 
-    // An explicit length wins; otherwise shard.max_tokens, read per run.
+    // An explicit length wins; otherwise shard.max_tokens from the run's snapshot.
     let max_tokens = opts
         .max_tokens
         .filter(|&n| n > 0)
@@ -2972,7 +2976,8 @@ pub struct BlockServerEntry {
 /// network outgrows "ask everyone we know", the per-key ranking already exists
 /// and this function becomes the place that consults it.
 async fn resolve_query_peers<P: PeerRpc>(client: &mut P, configured: &[String]) -> Vec<String> {
-    match KwaaiNetConfig::load_or_create() {
+    // The node's snapshot inside `run-node`, the file in a CLI command.
+    match crate::config_live::current_or_load().as_deref() {
         Ok(c) if c.decentralized_dht => {}
         // Flag off, or the config could not be read: behave exactly as before.
         _ => return configured.to_vec(),
