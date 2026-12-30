@@ -89,7 +89,10 @@ impl Compressor for BlockwiseQuantizer {
         debug!("Dequantizing tensor shape={:?}", compressed.shape);
         // F-010: the header is attacker-controlled once this type crosses a
         // wire. chunks(0) panics; a missing scale silently dequantizes with
-        // 1.0 — wrong values instead of an error.
+        // 1.0 — wrong values instead of an error; and a shape whose element
+        // count disagrees with the data is accepted by `Tensor::from_vec`
+        // (candle 0.10 does not check a plain shape) and panics on the first
+        // read. All three are checked before anything is allocated.
         if compressed.block_size == 0 {
             return Err(CompressionError::InvalidData(
                 "block_size must be non-zero".to_string(),
@@ -103,14 +106,20 @@ impl Compressor for BlockwiseQuantizer {
                 expected_scales
             )));
         }
+        let shape_elements = crate::shape_element_count(&compressed.shape)?;
+        if shape_elements != compressed.data.len() {
+            return Err(CompressionError::InvalidData(format!(
+                "shape {:?} has {} elements, but the data holds {}",
+                compressed.shape,
+                shape_elements,
+                compressed.data.len()
+            )));
+        }
         let mut data = Vec::with_capacity(compressed.data.len());
 
         for (block_idx, block) in compressed.data.chunks(compressed.block_size).enumerate() {
-            let scale = compressed
-                .scales
-                .get(block_idx)
-                .map(|s| s.to_f32())
-                .unwrap_or(1.0);
+            // In range by the scales-count check above.
+            let scale = compressed.scales[block_idx].to_f32();
             for &q in block {
                 data.push(q as f32 * scale);
             }
@@ -320,6 +329,49 @@ mod tests {
                 },
                 expect: Err("scales"),
             },
+            // Positive: a multi-dimensional shape whose product matches.
+            QuantCase {
+                description: "two-dimensional shape consistent with the data",
+                qt: QuantizedTensor {
+                    data: vec![1, 2, 3, 4],
+                    scales: vec![half::f16::from_f32(1.0)],
+                    shape: vec![2, 2],
+                    block_size: 4,
+                },
+                expect: Ok(Some(vec![1.0, 2.0, 3.0, 4.0])),
+            },
+            // Negative: candle accepts this shape with two bytes of data and
+            // the first read panics — the reviewer's reproduction.
+            QuantCase {
+                description: "shape claims more elements than the data holds",
+                qt: QuantizedTensor {
+                    data: vec![1, 2],
+                    scales: vec![half::f16::from_f32(1.0)],
+                    shape: vec![1_000_000],
+                    block_size: 2,
+                },
+                expect: Err("shape"),
+            },
+            QuantCase {
+                description: "shape claims fewer elements than the data holds",
+                qt: QuantizedTensor {
+                    data: vec![1, 2, 3, 4],
+                    scales: vec![half::f16::from_f32(1.0)],
+                    shape: vec![3],
+                    block_size: 4,
+                },
+                expect: Err("shape"),
+            },
+            QuantCase {
+                description: "shape element count overflows",
+                qt: QuantizedTensor {
+                    data: vec![1, 2],
+                    scales: vec![half::f16::from_f32(1.0)],
+                    shape: vec![usize::MAX, 2],
+                    block_size: 2,
+                },
+                expect: Err("overflows"),
+            },
         ]
     }
 
@@ -332,8 +384,9 @@ mod tests {
             match case.expect {
                 Ok(expected) => {
                     let tensor = got.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    assert_eq!(tensor.dims(), case.qt.shape.as_slice(), "{label}: dims");
                     if let Some(expected) = expected {
-                        let data = tensor.to_vec1::<f32>().unwrap();
+                        let data = tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap();
                         assert_eq!(data, expected, "{label}");
                     }
                 }

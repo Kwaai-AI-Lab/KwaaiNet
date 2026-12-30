@@ -59,3 +59,18 @@ pub trait CompressedData {
     /// Get original size in bytes
     fn original_size_bytes(&self) -> usize;
 }
+
+/// Element count of a tensor shape, refusing the product rather than
+/// wrapping it.
+///
+/// A compressed header is attacker-controlled once it crosses a wire, and
+/// candle does not check a plain shape against the data it is given
+/// (`Tensor::from_vec` accepts any element count; the first read panics), so
+/// every `decompress` checks the shape itself before allocating or reading.
+pub(crate) fn shape_element_count(shape: &[usize]) -> CompressionResult<usize> {
+    shape.iter().try_fold(1usize, |size, &dim| {
+        size.checked_mul(dim).ok_or_else(|| {
+            CompressionError::InvalidData("shape element count overflows usize".to_string())
+        })
+    })
+}
