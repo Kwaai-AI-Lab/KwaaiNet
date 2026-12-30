@@ -165,6 +165,11 @@ none of them is an ancestor of `main` and git reports a conflict over content th
 is already there. The fix is to retarget and drop what has landed
 (`git rebase --onto origin/main <last-landed-sha>`), never to merge `main` in.
 
+**When GitHub itself treats the PRs as a stack, merging the base also rebases the
+child, and that rebase drops merge commits**, along with any fix made inside one. After #351 merged, #354's approved
+head was replaced by one that no longer compiled. Treat the child's new head as
+unreviewed: compare it with the approved head and wait for its CI before merging.
+
 **`gh pr merge` refuses anything GitHub treats as a stack**, as does the plain REST
 merge endpoint. Use the asynchronous endpoint and poll the returned UUID:
 
