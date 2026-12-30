@@ -59,7 +59,8 @@ const DAEMON_FNS: &[(&str, &str, &str)] = &[
     ("shard_cmd.rs", SHARD_CMD, "RouteSource::circuit"),
     ("shard_cmd.rs", SHARD_CMD, "RouteSource::discover"),
     ("shard_cmd.rs", SHARD_CMD, "dial_entries"),
-    ("shard_cmd.rs", SHARD_CMD, "unreached_peers"),
+    ("shard_cmd.rs", SHARD_CMD, "pin_and_dial"),
+    ("shard_cmd.rs", SHARD_CMD, "pin_then_dial"),
     ("shard_cmd.rs", SHARD_CMD, "refresh_circuit_addrs"),
     ("shard_cmd.rs", SHARD_CMD, "build_pinned_path_ranked"),
     // BlockCoverage (and ShardRun's discovery)

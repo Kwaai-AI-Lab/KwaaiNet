@@ -1,9 +1,12 @@
 [package]
 name = "summit-server"
-version.workspace = true
-edition.workspace = true
-authors.workspace = true
-license.workspace = true
+# Deliberately NOT a workspace member (commit 9d9193cb): webauthn-rs pulls
+# openssl-sys, which breaks cargo-dist's musl/Windows release builds. The
+# keys below are inlined so this crate still builds standalone —
+# `cargo build` from this directory, its own lockfile.
+version = "0.7.7"
+edition = "2021"
+license = "Apache-2.0"
 description = "Kwaai Summit on-ramp server — passkey registration and SummitAttendeeVC issuance"
 publish = false
 
@@ -19,27 +22,28 @@ tower = "0.4"
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 
 # Async runtime
-tokio = { workspace = true }
+tokio = { version = "1.35", features = ["full"] }
 
 # WebAuthn / passkey
 webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"] }
+base64urlsafedata = "0.5"
 
 # Postgres
 deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"] }
 tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-chrono-0_4", "with-serde_json-1"] }
 
 # Serialisation
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 # IDs and time
-uuid = { workspace = true }
-chrono = { workspace = true }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
 
 # Cryptography — issuer Ed25519 key for VC signing
-ed25519-dalek = { workspace = true }
-base64 = { workspace = true }
-bs58 = { workspace = true }
+ed25519-dalek = "2"
+base64 = "0.22"
+bs58 = "0.5"
 hex = "0.4"
 rand = "0.8"
 
@@ -47,12 +51,12 @@ rand = "0.8"
 kwaai-trust = { path = "../kwaai-trust" }
 
 # Error handling
-anyhow = { workspace = true }
-thiserror = { workspace = true }
+anyhow = "1.0"
+thiserror = "1.0"
 
 # Logging
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # URL parsing (webauthn-rs requires it)
 url = "2"

@@ -381,6 +381,8 @@ jobs:
   wasm:
     name: WASM
     runs-on: ubuntu-latest
+    env:
+      WASM_PACK_VERSION: 0.15.2
     steps:
       - uses: actions/checkout@v4
       - name: fetch patched deps
@@ -406,16 +408,18 @@ jobs:
             echo "RUSTC_WRAPPER=sccache"
           } >> "$GITHUB_ENV"
 
+      # --locked: wasm-pack's own lockfile, so a new dependency release can't
+      # raise the rustc floor under us (cargo-platform 0.3.5 needs 1.97).
       - name: Cache wasm-pack binary
         id: wasm-pack-cache
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/wasm-pack
-          key: wasm-pack-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: wasm-pack-${{ runner.os }}-${{ env.WASM_PACK_VERSION }}
 
       - name: Install wasm-pack (cache miss only)
         if: steps.wasm-pack-cache.outputs.cache-hit != 'true'
-        run: cargo install wasm-pack
+        run: cargo install wasm-pack --version "$WASM_PACK_VERSION" --locked
 
       - name: Cache cargo + target (wasm)
         id: cargo-cache
