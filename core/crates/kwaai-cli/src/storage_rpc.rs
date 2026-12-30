@@ -142,6 +142,13 @@ pub fn ownership_required_from(var: Option<&str>) -> bool {
 /// Whether this node gates tenant mutations on ownership. The kill-switch
 /// for a mixed-version fleet: `KWAAI_STORAGE_REQUIRE_TENANT_OWNERSHIP=0`
 /// restores the old anyone-can-mutate behavior during an upgrade window.
+///
+/// Read once when the handler is built, so flipping it takes a restart.
+/// While it is off, any caller can mutate any tenant, and a tenant created
+/// then records the owner the request *claimed* rather than the transport
+/// caller. That attribution survives turning the switch back on: such a
+/// tenant belongs to the claimed peer, so tenants created in the window
+/// should be recreated once enforcement returns.
 pub fn ownership_required() -> bool {
     ownership_required_from(
         std::env::var("KWAAI_STORAGE_REQUIRE_TENANT_OWNERSHIP")
@@ -195,30 +202,39 @@ pub fn visible_tenants(
 
 // ── Server-side handler factory ───────────────────────────────────────────────
 
+/// What a storage unary handler returns for one request: the boxed
+/// response future `P2PClient::add_unary_handler_with_caller` polls.
+type HandlerFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = kwaai_p2p_daemon::Result<Vec<u8>>> + Send>>;
+
 /// Build a unary handler that dispatches storage RPC requests to the local
 /// `StorageDb`. Register it with
 /// `P2PClient::add_unary_handler_with_caller` so the caller's peer id
-/// reaches [`dispatch`].
-#[allow(clippy::type_complexity)]
+/// reaches [`dispatch`]. Tenant-ownership enforcement follows
+/// [`ownership_required`], read once here.
 pub fn make_storage_rpc_handler(
     db: StorageDb,
     capacity_gb: f64,
     peer_id: String,
-) -> impl Fn(
-    Vec<u8>,
-    Vec<u8>,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = kwaai_p2p_daemon::Result<Vec<u8>>> + Send>,
-> + Send
-       + Sync
-       + 'static {
+) -> impl Fn(Vec<u8>, Vec<u8>) -> HandlerFuture + Send + Sync + 'static {
+    make_storage_rpc_handler_with(db, capacity_gb, peer_id, ownership_required())
+}
+
+/// [`make_storage_rpc_handler`] with the enforcement switch passed in, so
+/// the handler can be exercised without reading the environment.
+pub fn make_storage_rpc_handler_with(
+    db: StorageDb,
+    capacity_gb: f64,
+    peer_id: String,
+    enforced: bool,
+) -> impl Fn(Vec<u8>, Vec<u8>) -> HandlerFuture + Send + Sync + 'static {
     move |caller_bytes: Vec<u8>, req_bytes: Vec<u8>| {
         let db = db.clone();
         let peer_id = peer_id.clone();
         Box::pin(async move {
             // The daemon sends the caller's peer id, empty if it did not say.
             let caller = PeerId::from_bytes(&caller_bytes).ok();
-            let resp = dispatch(db, capacity_gb, peer_id, caller, req_bytes).await;
+            let resp = dispatch(db, capacity_gb, peer_id, enforced, caller, req_bytes).await;
             Ok(rmp_serde::to_vec_named(&resp).unwrap_or_default())
         })
     }
@@ -228,6 +244,7 @@ async fn dispatch(
     db: StorageDb,
     capacity_gb: f64,
     peer_id: String,
+    enforced: bool,
     caller: Option<PeerId>,
     req_bytes: Vec<u8>,
 ) -> StorageResponse {
@@ -280,11 +297,10 @@ async fn dispatch(
             // Whose peer id the tenant records: the transport caller when
             // enforcement is on (finding F-007) — the client-asserted
             // `peer_id` only under the kill-switch.
-            let owner =
-                match create_tenant_owner(ownership_required(), caller.as_ref(), &input.peer_id) {
-                    Ok(owner) => owner,
-                    Err(e) => return StorageResponse::err(e),
-                };
+            let owner = match create_tenant_owner(enforced, caller.as_ref(), &input.peer_id) {
+                Ok(owner) => owner,
+                Err(e) => return StorageResponse::err(e),
+            };
             match tm
                 .create(
                     &owner,
@@ -316,7 +332,7 @@ async fn dispatch(
         StorageOp::ListTenants => {
             let tm = TenantManager::new(db);
             match tm.list().await {
-                Ok(all) => match visible_tenants(ownership_required(), all, caller.as_ref()) {
+                Ok(all) => match visible_tenants(enforced, all, caller.as_ref()) {
                     Ok(list) => encode_ok(&list),
                     Err(e) => StorageResponse::err(e),
                 },
@@ -334,7 +350,7 @@ async fn dispatch(
                 Ok(None) => return StorageResponse::err("tenant not found"),
                 Err(e) => return StorageResponse::err(e),
             };
-            if ownership_required() && !caller_owns(caller.as_ref(), &info) {
+            if enforced && !caller_owns(caller.as_ref(), &info) {
                 return StorageResponse::err("not this tenant's owner");
             }
             match tm.delete(tid).await {
@@ -368,7 +384,7 @@ async fn dispatch(
                 Ok(None) => return StorageResponse::err("tenant not found"),
                 Err(e) => return StorageResponse::err(format!("tenant lookup: {e}")),
             };
-            if ownership_required() && !caller_owns(caller.as_ref(), &tenant_info) {
+            if enforced && !caller_owns(caller.as_ref(), &tenant_info) {
                 return StorageResponse::err("not this tenant's owner");
             }
             if tenant_info.capacity_limit_mb > 0 {
@@ -442,7 +458,7 @@ async fn dispatch(
                 Ok(None) => return StorageResponse::err("tenant not found"),
                 Err(e) => return StorageResponse::err(e),
             };
-            if ownership_required() && !caller_owns(caller.as_ref(), &info) {
+            if enforced && !caller_owns(caller.as_ref(), &info) {
                 return StorageResponse::err("not this tenant's owner");
             }
             let vs = VectorStore::new(db);
@@ -787,10 +803,25 @@ mod f007_tests {
         tenant_id: Option<Uuid>,
         payload: &impl Serialize,
     ) -> StorageResponse {
+        call_with_enforcement(db, true, caller, op, tenant_id, payload).await
+    }
+
+    /// `dispatch` takes the switch as a parameter, so no test reads the
+    /// environment: the suite behaves the same with
+    /// `KWAAI_STORAGE_REQUIRE_TENANT_OWNERSHIP=0` set in the shell.
+    async fn call_with_enforcement(
+        db: &StorageDb,
+        enforced: bool,
+        caller: Option<PeerId>,
+        op: StorageOp,
+        tenant_id: Option<Uuid>,
+        payload: &impl Serialize,
+    ) -> StorageResponse {
         dispatch(
             db.clone(),
             100.0,
             "eve-server".into(),
+            enforced,
             caller,
             rmp_serde::to_vec_named(&StorageRequest {
                 op,
@@ -1223,31 +1254,66 @@ mod f007_tests {
         }
     }
 
+    /// One row of the create-owner policy table.
+    struct OwnerCase {
+        description: &'static str,
+        enforced: bool,
+        caller: Option<PeerId>,
+        /// `Ok(owner)` — the peer id recorded; `Err(())` — refused.
+        expected: Result<String, ()>,
+    }
+
     #[test]
-    #[allow(clippy::type_complexity)] // the policy table's row type
     fn create_tenant_owner_policy_table() {
         let caller = PeerId::random();
-        let caller_b58 = caller.to_base58();
-        let cases: Vec<(bool, Option<PeerId>, &str, Result<&str, ()>)> = vec![
+        let cases = vec![
             // Positive: enforced, transport caller is recorded.
-            (true, Some(caller), "claimed", Ok(caller_b58.as_str())),
+            OwnerCase {
+                description: "enforced: the transport caller is recorded",
+                enforced: true,
+                caller: Some(caller),
+                expected: Ok(caller.to_base58()),
+            },
             // Negative: enforced, no caller to attribute.
-            (true, None, "claimed", Err(())),
+            OwnerCase {
+                description: "enforced, unnamed caller: refused",
+                enforced: true,
+                caller: None,
+                expected: Err(()),
+            },
             // Kill-switch: enforcement off, the claim is recorded as before.
-            (false, Some(caller), "claimed", Ok("claimed")),
-            (false, None, "claimed", Ok("claimed")),
+            OwnerCase {
+                description: "kill-switch: the claim is recorded",
+                enforced: false,
+                caller: Some(caller),
+                expected: Ok("claimed".into()),
+            },
+            OwnerCase {
+                description: "kill-switch, unnamed caller: the claim is recorded",
+                enforced: false,
+                caller: None,
+                expected: Ok("claimed".into()),
+            },
         ];
-        for (enforced, caller, claimed, expect) in cases {
-            let got = create_tenant_owner(enforced, caller.as_ref(), claimed);
-            match expect {
-                Ok(owner) => assert_eq!(got.unwrap(), owner, "enforced={enforced}"),
-                Err(()) => assert!(got.is_err(), "enforced={enforced}: was allowed"),
+        for case in cases {
+            let got = create_tenant_owner(case.enforced, case.caller.as_ref(), "claimed");
+            match case.expected {
+                Ok(owner) => assert_eq!(got.unwrap(), owner, "{}", case.description),
+                Err(()) => assert!(got.is_err(), "{}: was allowed", case.description),
             }
         }
     }
 
+    /// One row of the list-visibility policy table.
+    struct VisibleCase {
+        description: &'static str,
+        enforced: bool,
+        caller: Option<PeerId>,
+        /// `Ok(ids)` — the tenants listed; `Err(())` — refused.
+        expected: Result<Vec<Uuid>, ()>,
+    }
+
     #[tokio::test]
-    #[allow(clippy::type_complexity)] // the policy table's row type
     async fn visible_tenants_policy_table() {
         let (tmp, db) = test_db();
         let a = PeerId::random();
@@ -1258,24 +1324,229 @@ mod f007_tests {
         assert_eq!(all.len(), 2);
         drop(tmp);
 
-        let cases: Vec<(bool, Option<PeerId>, Result<Vec<Uuid>, ()>)> = vec![
-            (true, Some(a), Ok(vec![ta.tenant_id])), // positive
-            (true, Some(b), Ok(vec![tb.tenant_id])),
-            (true, None, Err(())),                                  // negative
-            (false, Some(a), Ok(vec![ta.tenant_id, tb.tenant_id])), // kill-switch
-            (false, None, Ok(vec![ta.tenant_id, tb.tenant_id])),
+        let cases = vec![
+            // Positive: each peer sees its own.
+            VisibleCase {
+                description: "enforced: the caller sees its own tenant",
+                enforced: true,
+                caller: Some(a),
+                expected: Ok(vec![ta.tenant_id]),
+            },
+            VisibleCase {
+                description: "enforced: the other peer sees its own tenant",
+                enforced: true,
+                caller: Some(b),
+                expected: Ok(vec![tb.tenant_id]),
+            },
+            // Negative: an unnamed caller enumerates nothing.
+            VisibleCase {
+                description: "enforced, unnamed caller: refused",
+                enforced: true,
+                caller: None,
+                expected: Err(()),
+            },
+            // Kill-switch: the full list goes out as before.
+            VisibleCase {
+                description: "kill-switch: the full list",
+                enforced: false,
+                caller: Some(a),
+                expected: Ok(vec![ta.tenant_id, tb.tenant_id]),
+            },
+            VisibleCase {
+                description: "kill-switch, unnamed caller: the full list",
+                enforced: false,
+                caller: None,
+                expected: Ok(vec![ta.tenant_id, tb.tenant_id]),
+            },
         ];
-        for (enforced, caller, expect) in cases {
-            let got = visible_tenants(enforced, all.clone(), caller.as_ref());
-            match expect {
-                Ok(expect_ids) => {
+        for case in cases {
+            let got = visible_tenants(case.enforced, all.clone(), case.caller.as_ref());
+            match case.expected {
+                Ok(expected) => {
                     let seen: Vec<Uuid> = got.unwrap().iter().map(|t| t.tenant_id).collect();
-                    assert_eq!(seen, expect_ids, "enforced={enforced}, caller={caller:?}");
+                    assert_eq!(seen, expected, "{}", case.description);
                 }
-                Err(()) => {
-                    assert!(got.is_err(), "enforced={enforced}: was allowed");
-                }
+                Err(()) => assert!(got.is_err(), "{}: was allowed", case.description),
             }
         }
+    }
+
+    /// The handler production registers decodes the caller the way the
+    /// daemon sends it: `PeerId::to_bytes()` (pinned from the other side by
+    /// `kwaai-p2p-daemon/tests/control_server.rs →
+    /// a_socket_client_handler_is_told_the_caller`), empty when the caller
+    /// was not named. Everything else in this module hands `dispatch` a
+    /// ready-made `Option<PeerId>`; this row is the one that would catch the
+    /// encoding drifting — a base58 string here, say, and every create is
+    /// refused as "caller unknown" while the rest of the table stays green.
+    /// Driven through `_with` so the row does not read the environment.
+    #[tokio::test]
+    async fn handler_decodes_the_caller_as_the_daemon_sends_it() {
+        let (_tmp, db) = test_db();
+        let handler = make_storage_rpc_handler_with(db.clone(), 100.0, "eve-server".into(), true);
+        let create = |peer_id: &str| {
+            rmp_serde::to_vec_named(&StorageRequest {
+                op: StorageOp::CreateTenant,
+                tenant_id: None,
+                payload: rmp_serde::to_vec_named(&CreateTenantPayload {
+                    peer_id: peer_id.to_string(),
+                    capacity_limit_mb: 1024,
+                    display_name: None,
+                    vector_dimension: 4,
+                })
+                .unwrap(),
+            })
+            .unwrap()
+        };
+        let owner = PeerId::random();
+        let outsider = PeerId::random();
+
+        // Positive: the owner's bytes name the owner, and the tenant is theirs.
+        let resp: StorageResponse = rmp_serde::from_slice(
+            &handler(owner.to_bytes(), create("claimed-but-ignored"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(resp.ok, "{:?}", resp.error);
+        let tenant: TenantInfo = rmp_serde::from_slice(&resp.payload).unwrap();
+        assert_eq!(tenant.peer_id, owner.to_base58());
+
+        // Negative: a base58 string is not the wire form; nobody is named.
+        for (label, bytes) in [
+            ("empty", Vec::new()),
+            ("base58 text", owner.to_base58().into_bytes()),
+            ("garbage", b"not a peer id".to_vec()),
+        ] {
+            let resp: StorageResponse =
+                rmp_serde::from_slice(&handler(bytes, create("x")).await.unwrap()).unwrap();
+            assert!(
+                !resp.ok,
+                "{label}: an unnamed caller must not create a tenant"
+            );
+            assert!(
+                resp.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("caller unknown"),
+                "{label}: {:?}",
+                resp.error
+            );
+        }
+
+        // And the named owner is enforced on a mutation through the same path.
+        let del = |tid: Uuid| {
+            rmp_serde::to_vec_named(&StorageRequest {
+                op: StorageOp::DeleteTenant,
+                tenant_id: Some(tid.to_string()),
+                payload: rmp_serde::to_vec_named(&DeleteVectorsPayload { ids: vec![] }).unwrap(),
+            })
+            .unwrap()
+        };
+        let refused: StorageResponse = rmp_serde::from_slice(
+            &handler(outsider.to_bytes(), del(tenant.tenant_id))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!refused.ok, "the outsider's delete must be refused");
+        let allowed: StorageResponse = rmp_serde::from_slice(
+            &handler(owner.to_bytes(), del(tenant.tenant_id))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(allowed.ok, "the owner's delete: {:?}", allowed.error);
+    }
+
+    /// What the kill-switch does, so its doc comment is a tested claim:
+    /// with enforcement off anyone can mutate, a tenant then created records
+    /// the *claimed* owner, and that attribution outlasts turning the
+    /// switch back on.
+    #[tokio::test]
+    async fn kill_switch_table() {
+        let (_tmp, db) = test_db();
+        let owner = PeerId::random();
+        let other = PeerId::random();
+
+        // Off: the claim is recorded, not the caller.
+        let claimed = other.to_base58();
+        let created = call_with_enforcement(
+            &db,
+            false,
+            Some(owner),
+            StorageOp::CreateTenant,
+            None,
+            &CreateTenantPayload {
+                peer_id: claimed.clone(),
+                capacity_limit_mb: 1024,
+                display_name: None,
+                vector_dimension: 4,
+            },
+        )
+        .await;
+        assert!(created.ok, "{:?}", created.error);
+        let tenant: TenantInfo = rmp_serde::from_slice(&created.payload).unwrap();
+        assert_eq!(tenant.peer_id, claimed);
+
+        // Back on: that attribution outlasts the switch. The tenant is the
+        // claimed peer's, not its creator's.
+        let del = DeleteVectorsPayload { ids: vec![] };
+        let creator = call(
+            &db,
+            Some(owner),
+            StorageOp::DeleteTenant,
+            Some(tenant.tenant_id),
+            &del,
+        )
+        .await;
+        assert!(
+            !creator.ok,
+            "after the switch returns, the creator no longer owns it"
+        );
+        let claimant = call(
+            &db,
+            Some(other),
+            StorageOp::DeleteTenant,
+            Some(tenant.tenant_id),
+            &del,
+        )
+        .await;
+        assert!(
+            claimant.ok,
+            "after the switch returns, the claimed peer does: {:?}",
+            claimant.error
+        );
+
+        // Off: any caller may delete (the old behaviour).
+        let second = call_with_enforcement(
+            &db,
+            false,
+            Some(owner),
+            StorageOp::CreateTenant,
+            None,
+            &CreateTenantPayload {
+                peer_id: owner.to_base58(),
+                capacity_limit_mb: 1024,
+                display_name: None,
+                vector_dimension: 4,
+            },
+        )
+        .await;
+        let second: TenantInfo = rmp_serde::from_slice(&second.payload).unwrap();
+        let anyone = call_with_enforcement(
+            &db,
+            false,
+            Some(PeerId::random()),
+            StorageOp::DeleteTenant,
+            Some(second.tenant_id),
+            &del,
+        )
+        .await;
+        assert!(
+            anyone.ok,
+            "kill-switch off, third party: {:?}",
+            anyone.error
+        );
     }
 }
