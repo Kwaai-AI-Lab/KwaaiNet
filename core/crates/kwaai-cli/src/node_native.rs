@@ -914,10 +914,7 @@ fn reload_block_range(config: &mut KwaaiNetConfig) {
         return;
     }
     if let Some(store) = crate::config_live::installed() {
-        store.patch_in_memory(|c| {
-            c.start_block = fresh.start_block;
-            c.blocks = fresh.blocks;
-        });
+        store.follow_block_range(fresh.start_block, fresh.blocks);
     }
     info!(
         "Block range updated: [{}–{}) → [{}–{})",

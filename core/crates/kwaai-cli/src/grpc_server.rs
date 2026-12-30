@@ -3700,7 +3700,7 @@ pub fn spawn(config: Arc<ConfigStore>, requested_port: Option<u16>) -> Result<Gr
 /// nothing left to assert.
 #[cfg(test)]
 pub(crate) fn spawn_on_tcp_port(config: KwaaiNetConfig, tcp_port: u16) -> GrpcServerHandle {
-    let store = ConfigStore::new(config, crate::cli::StartOverrides::default());
+    let store = ConfigStore::new(config);
     spawn_bound(Arc::new(store), tcp_port, true).expect("test gRPC server binds")
 }
 

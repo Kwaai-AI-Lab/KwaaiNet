@@ -1289,24 +1289,28 @@ impl KwaaiNetConfig {
     /// The second value says whether the legacy `initial_peers` default was
     /// migrated in memory, so a caller that owns the file can persist it.
     ///
-    /// This is the only read the running node makes of `config.yaml` after
-    /// start-up: [`crate::config_live::ConfigStore::reload`] and the store's
-    /// merge-before-write go through it, so a missing, truncated or invalid
-    /// file is an error the caller sees, never a silently-defaulted config.
+    /// A missing, truncated or invalid file is an error the caller sees, never
+    /// a silently-defaulted config.
     pub fn read_from(path: &std::path::Path) -> Result<(Self, bool)> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut cfg: KwaaiNetConfig =
             from_yaml(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let migrated = cfg.normalise();
+        Ok((cfg, migrated))
+    }
+
+    /// What every load does to a parsed file, in memory. True when the legacy
+    /// `initial_peers` default was migrated.
+    pub(crate) fn normalise(&mut self) -> bool {
         // Map-derived fields are only valid for the model that was active when
         // the map was consulted. If the configured model is an explicit HF path,
         // clear them so node.rs derives the correct values from the model name.
-        if cfg.model.contains('/') {
-            cfg.model_dht_prefix = None;
-            cfg.model_repository = None;
+        if self.model.contains('/') {
+            self.model_dht_prefix = None;
+            self.model_repository = None;
         }
-        let migrated = migrate_default_peers(&mut cfg.initial_peers);
-        Ok((cfg, migrated))
+        migrate_default_peers(&mut self.initial_peers)
     }
 
     /// Load config from `~/.kwaainet/config.yaml`, creating it with defaults if absent.

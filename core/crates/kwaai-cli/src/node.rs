@@ -62,10 +62,7 @@ pub async fn run_node(
     // Config: this is the one read of config.yaml the node makes. From here on
     // every daemon-side consumer takes it from the snapshot, which only an
     // explicit, validated reload replaces — see `config_live`.
-    let config_store = std::sync::Arc::new(crate::config_live::ConfigStore::new(
-        config.clone(),
-        overrides.clone(),
-    ));
+    let config_store = std::sync::Arc::new(crate::config_live::ConfigStore::new(config.clone()));
     if !crate::config_live::install(config_store.clone()) {
         warn!("a config snapshot was already installed in this process; keeping it");
     }

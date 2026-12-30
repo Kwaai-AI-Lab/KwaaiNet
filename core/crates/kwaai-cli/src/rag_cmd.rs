@@ -389,6 +389,7 @@ pub(crate) async fn init_kb(
     progress: impl Fn(&str),
 ) -> Result<InitOutcome> {
     crate::config::validate_kb_name(name)?;
+    config.ensure_readable()?;
     let data_dir = rag_dir
         .clone()
         .unwrap_or_else(|| RagConfig::default_data_dir_for(name));
