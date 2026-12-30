@@ -190,10 +190,15 @@ broken `main` can wedge the whole network.
   (calibrated against PRs already known to conflict), build the batch as one
   binary, test it, then merge exactly that and confirm `main`'s tree equals the
   tested tree. Two PRs that each look right alone can break together.
+- A red `main` hides whatever comes after the first failure. Find out why it is
+  red, and what didn't run because of it, before merging past it.
 - *Earned:* nine pushes without a binary run (v0.3–0.4). A 0.7.4-based test
   build without MLX (12-11). On 12-23 a three-PR batch merged as precisely the
   tree that had been tested. #333 fixed its bug in isolation, but on top of
-  #382 restarted the wrong binary in a case #382 alone got right.
+  #382 restarted the wrong binary in a case #382 alone got right. One Windows
+  test failed on every push to `main` after #281, so the test binaries after it
+  stopped running there; and nothing ran the debug `kwaainet.exe`, which
+  crashed at start-up (#404, 12-27).
 
 **14. Negative variants and a clean start.** Every scenario also runs with its
 state missing, and with process-group signals. Anything touching start-up is
@@ -201,10 +206,14 @@ tested from an empty home directory. (Mechanics in CLAUDE.md.)
 
 **15. Every bug fix comes with a regression test** that fails on the old code.
 A counter, hook or event handler is tested through the path production takes,
-not by calling it directly.
+not by calling it directly. Prove a test by breaking the code it guards: if
+it stays green, it doesn't guard that code.
 - *Earned:* #281's "dials skipped" counter passed a unit test that fed it the
   error by hand; in the real swarm that error never arrives, and only a test
   driving a real `Swarm` showed it would always read 0, before merge (12-20).
+  #365's test that `restart` keeps its flags still passed when restart was
+  changed to pass none (12-26). The same check on #383's new test confirmed it
+  catches the drift it was written for (12-30).
 
 **16. Respect the hardware.** Check the memory budget before loading on small
 machines. One model-loading process at a time. Watch memory during long runs.
