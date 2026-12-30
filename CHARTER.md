@@ -83,6 +83,12 @@ own plans.
 
 **5. Summaries come last, derived from the list.** No "all" or "N/N" until every
 item has its own verdict. Keep a visible corrections ledger when retracting.
+Prose that states a count the list or a script computes is re-derived on every
+refresh, or not written at all.
+- *Earned:* a status page's intro said "four overdue" after its computed
+  figure had moved on (12-22). Its next refresh said "eight" conflicting PRs
+  where the list held nine; a cross-check against GitHub caught it before
+  it went up (12-24).
 
 ### II. Fresh state, or no claim
 
@@ -93,6 +99,9 @@ between reading and acting.
 - Re-check it before posting or merging.
 - Filter "ready" signals by the time of the restart: match only log lines
   stamped after the action began, never the newest match in the file.
+- Your own drafts are state too. Re-read a drafted review when the plan around
+  it changes: one asked for docs "in this PR" after the decision to merge
+  first had made that impossible (12-23).
 - *Earned:* a whole review pass went stale (2026-09). A node was declared ready
   from yesterday's log line. It recurred after a build switch, matching a line
   from minutes earlier (12-16).
@@ -136,8 +145,12 @@ next.
 
 **10. Cap a batch at about five, and don't open what you can't finish.** Land the
 churn before reviewing against it. Post incrementally.
+Count against the cap as you go: say so at five, before opening the sixth, and
+let the Principal decide. Going past it at the Principal's explicit request is
+fine; say that it is past the cap.
 - *Earned:* 2026-09: twenty reviews against a base about to change. Care per item
-  fell as volume rose.
+  fell as volume rose. On 12-22 the cap was passed on "continue reviewing" and
+  flagged only at nine.
 
 **11. Plan the test from the code path.** Before asking to test, trace how the
 feature is actually reached: which node, which flag, which client. Then plan the
@@ -147,7 +160,9 @@ the test inside the timeouts it depends on. Keep time-critical steps where
 the session controls them, not relayed through a person. If the change only acts
 under a condition (relayed links, NAT, a full cache), make the test create that
 condition, and in the first minutes count the log lines or counters that prove
-the new code ran: zero means stop and redesign, not run longer.
+the new code ran: zero means stop and redesign, not run longer. Judge the outcome
+from the system, never from the program's own success message: which file a
+restarted process actually has mapped, what is listening, what is on disk.
 - *Earned:* 12-11 planned a test on a node that never runs the code. 12-12 found
   first that no CLI sends the field under test, and wrote a client. 12-13: a
   relayed restart took longer than the cache's idle limit, so the test measured
@@ -155,7 +170,9 @@ the new code ran: zero means stop and redesign, not run longer.
   cache, which lives in the daemon; restarting only the shard child isolated
   the failure. Four test runs of #278 on the live network never saw a relayed
   link, so its code never ran; an isolated test network behind NAT answered
-  #281 in an evening (12-19).
+  #281 in an evening (12-19). `kwaainet update` printed "daemon restarted with
+  new binary" in three cases where `lsof` showed the old one running (#333,
+  12-23).
 
 **12. Stop and ask when the approved plan stops fitting.** A second unapproved
 change on the Principal's machines is worse than a pause.
@@ -169,8 +186,14 @@ broken `main` can wedge the whole network.
 - A test build matches a release: the PR merged onto current `main`, with the
   same features.
 - Restart nodes the way they are normally started.
+- Test and merge in themed batches. Check every combination for conflicts
+  (calibrated against PRs already known to conflict), build the batch as one
+  binary, test it, then merge exactly that and confirm `main`'s tree equals the
+  tested tree. Two PRs that each look right alone can break together.
 - *Earned:* nine pushes without a binary run (v0.3–0.4). A 0.7.4-based test
-  build without MLX (12-11).
+  build without MLX (12-11). On 12-23 a three-PR batch merged as precisely the
+  tree that had been tested. #333 fixed its bug in isolation, but on top of
+  #382 restarted the wrong binary in a case #382 alone got right.
 
 **14. Negative variants and a clean start.** Every scenario also runs with its
 state missing, and with process-group signals. Anything touching start-up is
@@ -185,7 +208,15 @@ not by calling it directly.
 
 **16. Respect the hardware.** Check the memory budget before loading on small
 machines. One model-loading process at a time. Watch memory during long runs.
-- *Earned:* four hangs on the 24 GB Mac; swap during the #340 runs.
+Know what a test process will start on its own: a fresh home directory does not
+isolate caches it shares with production. Start test nodes with contribution
+off and check the log says so. Signal only the process you started, by a PID
+checked to be exactly one.
+- *Earned:* four hangs on the 24 GB Mac; swap during the #340 runs. A test node
+  would have started a shard, because the model cache it shares with the
+  production node made the model look available (12-23). `pgrep -f` matched a
+  background task's shell wrapper as well as the node, and `kill` got two PIDs
+  (12-23).
 
 **17. Make long work observable and launches safe.** Anything longer than about
 30 s writes progress somewhere readable. Validate inputs before a background
@@ -204,7 +235,13 @@ use. The Principal wants to learn the terms, not have them hidden.
 **20. Reviews that survive.** Open with the reviewed head SHA. Anchor findings to
 functions, not line numbers. Be strict on a first-time contributor's first PR:
 every finding is required. Record findings you didn't block on in the squash
-message.
+message. When a change signs with a long-lived key, ask what else that key
+signs: every new signature by the node's identity key needs its own domain
+prefix, and the signer refuses input of the wrong shape.
+- *Earned:* #380's new CLI signed whatever bytes it was given with the libp2p
+  identity key, which the Noise handshake also signs with over a known prefix.
+  Its own tests passed; a reproduction against the PR's binary made it a
+  finding rather than a hunch (12-21).
 
 ### VI. Boundaries
 
