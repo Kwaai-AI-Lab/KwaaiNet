@@ -28,7 +28,7 @@ use tokio::sync::Mutex;
 
 use crate::block_rpc::{token_ids_to_bytes, InferenceRequest, PayloadType, SamplingParams};
 use crate::cli::ShardApiArgs;
-use crate::config::KwaaiNetConfig;
+use crate::config::{KwaaiNetConfig, LocalRoute};
 use crate::display::*;
 use crate::hf;
 use crate::shard_cmd::{
@@ -65,7 +65,13 @@ struct AppState {
     /// Prompt tokens per prefill step (#301).
     prefill_chunk: usize,
     our_peer_id: PeerId,
+    /// Peers a request failed to dial, kept across requests so a dead peer
+    /// costs one dial rather than one per request; a peer that answers a
+    /// later dial leaves it. Locked only while `client` is held.
+    unreached: Mutex<std::collections::HashSet<PeerId>>,
     route: crate::routing::RouteMode,
+    /// `shard.local_route`, read when the API starts.
+    local_route: LocalRoute,
     /// When set, use llama.cpp GPU inference instead of P2P chain.
     /// Only populated when: llama-cpp feature + all blocks local + GGUF available.
     #[cfg(feature = "llama-cpp")]
@@ -242,18 +248,21 @@ async fn run_inference(
     let mut client_guard = state.client.lock().await;
     let mut failed_peers: std::collections::HashSet<libp2p::PeerId> =
         std::collections::HashSet::new();
-    let mut unreached =
-        crate::shard_cmd::unreached_peers(&mut client_guard, &state.chain, &state.our_peer_id)
-            .await;
+    let mut unreached = state.unreached.lock().await;
 
     // Pin peer path for this request so KV-caches stay coherent.
-    let mut pinned_path = match crate::shard_cmd::build_pinned_path_ranked(
+    let mut pinned_path = match crate::shard_cmd::pin_and_dial(
+        &mut client_guard,
         &state.chain,
         state.total_blocks,
         &failed_peers,
-        &unreached,
-        Some(&state.our_peer_id),
-    ) {
+        &mut unreached,
+        &state.our_peer_id,
+        state.local_route,
+        None,
+    )
+    .await
+    {
         Ok(p) => p,
         Err(e) => {
             let _ = tx.send(Piece::Error(format!("chain error: {e}"))).await;
@@ -310,19 +319,18 @@ async fn run_inference(
             Ok(r) => r,
             Err(e) => {
                 // Try rebuilding path excluding failed peer
-                unreached = crate::shard_cmd::unreached_peers(
+                match crate::shard_cmd::pin_and_dial(
                     &mut client_guard,
-                    &state.chain,
-                    &state.our_peer_id,
-                )
-                .await;
-                match crate::shard_cmd::build_pinned_path_ranked(
                     &state.chain,
                     state.total_blocks,
                     &failed_peers,
-                    &unreached,
-                    Some(&state.our_peer_id),
-                ) {
+                    &mut unreached,
+                    &state.our_peer_id,
+                    state.local_route,
+                    None,
+                )
+                .await
+                {
                     Ok(new_path) => {
                         pinned_path = new_path;
                         // Re-prefill everything so far in a fresh session.
@@ -691,6 +699,8 @@ fn estimate_tokens(text: &str) -> u32 {
 ///
 /// Returns `Some(path)` when: all blocks are hosted by our peer AND a GGUF
 /// model file is available (via CLI args, Ollama, or ~/.kwaainet/models/).
+/// `shard.local_route: never` rules out auto-detection; an explicit
+/// `--gguf-path` or `--ollama-model` still wins, with a warning.
 #[cfg(feature = "llama-cpp")]
 fn detect_gguf_path(
     chain: &[BlockServerEntry],
@@ -698,10 +708,20 @@ fn detect_gguf_path(
     our_peer_id: &PeerId,
     args: &ShardApiArgs,
     model_ref: &str,
+    local_route: LocalRoute,
 ) -> Option<std::path::PathBuf> {
+    let never = local_route == LocalRoute::Never;
+    let overrides = |flag: &str| {
+        if never {
+            print_warning(&format!(
+                "{flag} overrides shard.local_route: never — running the model on this node"
+            ));
+        }
+    };
     // Explicit --gguf-path always wins (user override, skip coverage check)
     if let Some(ref p) = args.gguf_path {
         if p.exists() {
+            overrides("--gguf-path");
             return Some(p.clone());
         }
     }
@@ -709,8 +729,14 @@ fn detect_gguf_path(
     // Explicit --ollama-model also overrides coverage check
     if let Some(ref name) = args.ollama_model {
         if let Ok(path) = crate::ollama::resolve_model_blob(name) {
+            overrides("--ollama-model");
             return Some(path);
         }
+    }
+
+    if never {
+        print_info("shard.local_route: never — not running the model on this node");
+        return None;
     }
 
     // For auto-detection, require our own entries alone to cover every block.
@@ -725,7 +751,7 @@ fn detect_gguf_path(
         total_blocks,
         &none,
         &none,
-        Some(our_peer_id),
+        Some((our_peer_id, LocalRoute::Neutral)),
     )
     .is_ok();
 
@@ -928,17 +954,18 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     }
     println!();
 
-    // Pre-connect to all block-server peers
-    for entry in &chain {
-        let _ = client
-            .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
-            .await;
-    }
-
     // Detect llama.cpp fast path (full model on this node + GGUF available)
     #[cfg(feature = "llama-cpp")]
     let llama_model: Option<Arc<LlamaModelHolder>> = {
-        match detect_gguf_path(&chain, total_blocks, &our_peer_id, &args, &model_ref) {
+        let gguf = detect_gguf_path(
+            &chain,
+            total_blocks,
+            &our_peer_id,
+            &args,
+            &model_ref,
+            cfg.shard.local_route(),
+        );
+        match gguf {
             Some(gguf_path) => {
                 print_info(&format!("Loading llama.cpp model: {}", gguf_path.display()));
                 match crate::llama_local::load_model(&gguf_path) {
@@ -972,7 +999,9 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         bos_id,
         prefill_chunk: crate::shard_cmd::prefill_chunk_tokens_for_model(&model_dir),
         our_peer_id,
+        unreached: Mutex::new(std::collections::HashSet::new()),
         route: crate::routing::RouteMode::resolve(None, &cfg),
+        local_route: cfg.shard.local_route(),
         #[cfg(feature = "llama-cpp")]
         llama_model,
     });
@@ -1023,6 +1052,31 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `never` skips auto-detection, but an explicit `--gguf-path` the user
+    /// typed still wins.
+    #[cfg(feature = "llama-cpp")]
+    #[test]
+    fn an_explicit_gguf_path_wins_over_local_route_never() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct W {
+            #[command(flatten)]
+            a: ShardApiArgs,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("m.gguf");
+        std::fs::write(&gguf, b"GGUF").unwrap();
+        let us = PeerId::random();
+        let detect = |argv: &[&str], mode| {
+            let w = W::try_parse_from(argv).unwrap();
+            detect_gguf_path(&[], 32, &us, &w.a, "no/such-model", mode)
+        };
+        let flag = ["x", "--gguf-path", gguf.to_str().unwrap()];
+        assert_eq!(detect(&flag, LocalRoute::Never), Some(gguf.clone()));
+        assert_eq!(detect(&flag, LocalRoute::Prefer), Some(gguf));
+        assert_eq!(detect(&["x"], LocalRoute::Never), None);
+    }
 
     async fn body_text(resp: Response) -> String {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)

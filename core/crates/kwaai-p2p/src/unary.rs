@@ -182,7 +182,9 @@ pub enum Event {
 pub struct Config {
     /// Per-call budget, covering the whole exchange after negotiation
     /// (write + remote handler + read). Also bounds how long an inbound
-    /// stream waits for its local handler.
+    /// stream waits for its local handler, and — since F-006 — how long
+    /// the inbound read of the request frame may take, so a trickling
+    /// peer cannot pin a stream open forever.
     pub request_timeout: Duration,
     /// Cap on concurrent stream workers per connection; streams beyond it are
     /// dropped at negotiation.
@@ -386,7 +388,11 @@ impl Handler {
         self.inbound_workers.push(
             async move {
                 let outcome: Result<(), wire::WireError> = async {
-                    let frame = wire::read_framed_futures(&mut stream).await?;
+                    // F-006: the read phase gets the same budget the handler
+                    // wait gets below — before this, a peer could declare a
+                    // large frame and trickle it forever, pinning the
+                    // (pre-allocated) buffer for the life of the connection.
+                    let frame = wire::read_framed_deadline(&mut stream, timeout).await?;
                     let (call_id, _peer, frame_proto, data) = wire::decode_unary_request(&frame)?;
                     if frame_proto != proto.as_ref() {
                         // Dispatch is by negotiated protocol; the frame field is

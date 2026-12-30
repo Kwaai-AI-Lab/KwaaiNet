@@ -47,3 +47,5 @@ env_logger = "0.11"
 # tests/control_server.rs drives the real P2PClient against a ControlServer
 # backed by a real NetworkService.
 tempfile = "3"
+# umask(2), to test the control socket's mode under umask 0 (F-011).
+libc = "0.2"

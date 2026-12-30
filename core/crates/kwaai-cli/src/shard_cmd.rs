@@ -39,7 +39,7 @@ use crate::cli::{
     CircuitAction, CircuitCloseArgs, CircuitCreateArgs, ShardAction, ShardArgs, ShardChainArgs,
     ShardDownloadArgs, ShardRunArgs, ShardServeArgs,
 };
-use crate::config::{KwaaiNetConfig, DEFAULT_MAX_TOKENS};
+use crate::config::{KwaaiNetConfig, LocalRoute, DEFAULT_MAX_TOKENS};
 use crate::display::*;
 use crate::hf;
 use crate::reputation::ReputationStore;
@@ -1687,14 +1687,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
     println!("  Max tokens:   {}", max_tokens);
     print_separator();
 
-    // Connect to all block-server peers — best effort, handing the daemon the
-    // addresses each one published so that later dials can reuse them too.
-    for entry in &chain {
-        let _ = client
-            .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
-            .await;
-    }
-    let mut unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
+    let mut unreached = std::collections::HashSet::new();
 
     // ── Inference loop ────────────────────────────────────────────────────────
     let mut generated_ids: Vec<u32> = Vec::new();
@@ -1703,13 +1696,17 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
 
     // Pin the peer path for this session — same peers handle the same blocks
     // on every token so their KV-caches stay coherent.
-    let mut pinned_path = build_pinned_path_ranked(
+    let mut pinned_path = pin_and_dial(
+        &mut client,
         &chain,
         total_blocks,
         &failed_peers,
-        &unreached,
-        Some(&our_peer_id),
-    )?;
+        &mut unreached,
+        &our_peer_id,
+        cfg.shard.local_route(),
+        None,
+    )
+    .await?;
 
     println!("  Pinned path:");
     for (i, entry) in pinned_path.iter().enumerate() {
@@ -1806,14 +1803,17 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
                     "{e:#} — rebuilding path and re-prefilling {} token(s) in a new session",
                     token_ids.len() + generated_ids.len()
                 ));
-                unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
-                pinned_path = build_pinned_path_ranked(
+                pinned_path = pin_and_dial(
+                    &mut client,
                     &chain,
                     total_blocks,
                     &failed_peers,
-                    &unreached,
-                    Some(&our_peer_id),
-                )?;
+                    &mut unreached,
+                    &our_peer_id,
+                    cfg.shard.local_route(),
+                    None,
+                )
+                .await?;
                 // Discard the partial hops from the attempt that failed, so the
                 // stats table reports only the path that actually produced the
                 // token — matching the pre-sink `token_hops.clear()`.
@@ -2688,8 +2688,24 @@ async fn run_streaming_inner(
         .as_deref()
         .zip(opts.conversations.as_deref());
     let mut turn = CacheTurn::begin(conversation, &model_ref, mode, &token_ids);
+    // Read once: the cached-turn check and every pin below use the same mode.
+    let local_route = cfg.shard.local_route();
+    if let Some(why) = turn.enforce_local_route(&our_peer_id, local_route, token_ids.len()) {
+        emit_progress(sink, || {
+            InferenceProgress::new(run_started, ProgressPhase::PathRebuild)
+                .msg(format!("{why} — discovering a new path"))
+        });
+        let _ = turn.fallback(why, token_ids.len());
+    }
     if let Some(resume) = &turn.resume {
-        let failed = dial_entries(&mut client, resume.ledger.path(), &route, sink).await;
+        let failed = dial_entries(
+            &mut client,
+            resume.ledger.path(),
+            &our_peer_id,
+            route.started,
+            sink,
+        )
+        .await;
         if let Some(name) = failed.first().map(|e| e.public_name.clone()) {
             let why = format!("cached route: hop {name} unreachable");
             emit_progress(sink, || {
@@ -2711,14 +2727,17 @@ async fn run_streaming_inner(
         ),
         None => {
             let c = route.chain(&mut client, sink).await?;
-            unreached = unreached_peers(&mut client, &c, &our_peer_id).await;
-            let path = build_pinned_path_ranked(
+            let path = pin_and_dial(
+                &mut client,
                 &c,
                 total_blocks,
                 &failed_peers,
-                &unreached,
-                Some(&our_peer_id),
-            )?;
+                &mut unreached,
+                &our_peer_id,
+                local_route,
+                sink.map(|s| (route.started, s)),
+            )
+            .await?;
             chain = Some(c);
             let cur = PrefillCursor::new(token_ids.clone(), rand_session_id(), chunk);
             let ledger = TurnLedger::fresh(cur.session_id, &path);
@@ -2846,14 +2865,17 @@ async fn run_streaming_inner(
                     chain = Some(route.chain(&mut client, sink).await?);
                 }
                 let c = chain.as_deref().unwrap_or_default();
-                unreached = unreached_peers(&mut client, c, &our_peer_id).await;
-                pinned_path = build_pinned_path_ranked(
+                pinned_path = pin_and_dial(
+                    &mut client,
                     c,
                     total_blocks,
                     &failed_peers,
-                    &unreached,
-                    Some(&our_peer_id),
-                )?;
+                    &mut unreached,
+                    &our_peer_id,
+                    local_route,
+                    sink.map(|s| (route.started, s)),
+                )
+                .await?;
                 path_attempt += 1;
                 emit_progress(sink, || {
                     InferenceProgress::new(run_started, ProgressPhase::ChainPinned)
@@ -2951,8 +2973,6 @@ impl RouteSource {
                 entry.trust_score = Some(store.score(&entry.peer_id.to_base58()).score);
             }
         }
-        // Best-effort: an entry that fails here may still answer its hop.
-        dial_entries(client, &chain, self, sink).await;
         Ok(chain)
     }
 
@@ -3048,17 +3068,18 @@ impl RouteSource {
 async fn dial_entries<'a>(
     client: &mut P2PClient,
     entries: &'a [BlockServerEntry],
-    route: &RouteSource,
+    our_peer_id: &PeerId,
+    started: std::time::Instant,
     sink: Option<&dyn ProgressSink>,
 ) -> Vec<&'a BlockServerEntry> {
     let mut failed = Vec::new();
     for entry in entries {
-        let is_self = entry.peer_id == route.our_peer_id;
+        let is_self = entry.peer_id == *our_peer_id;
         // Announced first because the dial itself can take tens of seconds
         // to time out, during which the result-only event would leave the
         // client unable to say who is being waited on.
         emit_progress(sink, || {
-            InferenceProgress::new(route.started, ProgressPhase::PeerDialStart)
+            InferenceProgress::new(started, ProgressPhase::PeerDialStart)
                 .peer(entry, is_self)
                 .msg("dialing")
         });
@@ -3069,7 +3090,7 @@ async fn dial_entries<'a>(
                 .await
                 .is_ok();
         emit_progress(sink, || {
-            InferenceProgress::new(route.started, ProgressPhase::PeerDial)
+            InferenceProgress::new(started, ProgressPhase::PeerDial)
                 .peer(entry, is_self)
                 .ok(dialed)
                 .ms(dial_started.elapsed().as_secs_f64() * 1000.0)
@@ -3080,6 +3101,115 @@ async fn dial_entries<'a>(
         }
     }
     failed
+}
+
+/// Pin a path, then dial only its peers, one at a time. A peer whose dial
+/// fails joins `unreached` and the path is pinned again, so a hop the new
+/// path drops is never dialed. It ends when every remote hop on the path has
+/// been dialed once; a path wholly our own dials nobody.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pin_and_dial(
+    client: &mut P2PClient,
+    chain: &[BlockServerEntry],
+    total_blocks: usize,
+    failed_peers: &std::collections::HashSet<PeerId>,
+    unreached: &mut std::collections::HashSet<PeerId>,
+    our_peer_id: &PeerId,
+    local_route: LocalRoute,
+    progress: Option<(std::time::Instant, &dyn ProgressSink)>,
+) -> Result<Vec<BlockServerEntry>> {
+    let (started, sink) = match progress {
+        Some((t, s)) => (t, Some(s)),
+        None => (std::time::Instant::now(), None),
+    };
+    let mut dialer = LiveDial {
+        client,
+        our_peer_id,
+        started,
+        sink,
+    };
+    let local = (our_peer_id, local_route);
+    pin_then_dial(
+        chain,
+        total_blocks,
+        failed_peers,
+        unreached,
+        local,
+        &mut dialer,
+    )
+    .await
+}
+
+/// How [`pin_then_dial`] reaches peers: given entries to dial, the peers it
+/// failed to reach.
+trait Dial {
+    fn dial(
+        &mut self,
+        fresh: Vec<BlockServerEntry>,
+    ) -> impl std::future::Future<Output = Vec<PeerId>> + Send;
+}
+
+struct LiveDial<'a> {
+    client: &'a mut P2PClient,
+    our_peer_id: &'a PeerId,
+    started: std::time::Instant,
+    sink: Option<&'a dyn ProgressSink>,
+}
+
+impl Dial for LiveDial<'_> {
+    async fn dial(&mut self, fresh: Vec<BlockServerEntry>) -> Vec<PeerId> {
+        dial_entries(
+            self.client,
+            &fresh,
+            self.our_peer_id,
+            self.started,
+            self.sink,
+        )
+        .await
+        .iter()
+        .map(|e| e.peer_id)
+        .collect()
+    }
+}
+
+/// [`pin_and_dial`]'s loop; `dial` is given one not-yet-dialed remote entry
+/// at a time and returns it if it failed to reach it.
+async fn pin_then_dial(
+    chain: &[BlockServerEntry],
+    total_blocks: usize,
+    failed_peers: &std::collections::HashSet<PeerId>,
+    unreached: &mut std::collections::HashSet<PeerId>,
+    (our_peer_id, local_route): (&PeerId, LocalRoute),
+    dialer: &mut impl Dial,
+) -> Result<Vec<BlockServerEntry>> {
+    let mut tried = std::collections::HashSet::new();
+    loop {
+        let path = build_pinned_path_ranked(
+            chain,
+            total_blocks,
+            failed_peers,
+            unreached,
+            Some((our_peer_id, local_route)),
+        )?;
+        // One dial per pass: a failure re-pins before the rest of the path
+        // is dialed, since the new path may not need them.
+        let Some(next) = path
+            .iter()
+            .find(|e| e.peer_id != *our_peer_id && !tried.contains(&e.peer_id))
+            .cloned()
+        else {
+            return Ok(path);
+        };
+        let peer = next.peer_id;
+        tried.insert(peer);
+        let failed = dialer.dial(vec![next]).await;
+        if failed.is_empty() {
+            // A peer that answers now loses an earlier attempt's penalty.
+            unreached.remove(&peer);
+        } else {
+            unreached.extend(failed);
+        }
+    }
 }
 
 /// A resumable session, as [`CacheTurn::begin`] found it.
@@ -3157,6 +3287,19 @@ impl<'a> CacheTurn<'a> {
         self.fell_back = true;
         self.resume = None;
         self.missed(why, refill)
+    }
+
+    /// Drop the cached session when its path breaks `shard.local_route`
+    /// (`never` or `only`), prefilling `refill` tokens; the reason, if dropped.
+    fn enforce_local_route(
+        &mut self,
+        our_peer_id: &PeerId,
+        mode: LocalRoute,
+        refill: usize,
+    ) -> Option<String> {
+        let why = local_route_violation(self.resume.as_ref()?.ledger.path(), our_peer_id, mode)?;
+        let _ = self.fallback(why.clone(), refill);
+        Some(why)
     }
 
     /// A hop failed and the path was rebuilt: nothing cached survives it.
@@ -4053,48 +4196,13 @@ pub fn covered_block_count(chain: &[BlockServerEntry], total_blocks: usize) -> u
         .count()
 }
 
-/// Chain peers the daemon holds no connection to after the pre-connect —
-/// read back from the daemon rather than from the dial results, so a peer
-/// reached by any route counts. A failed query is no information, not
-/// "everything unreached": it yields an empty set and a warning.
-pub(crate) async fn unreached_peers(
-    client: &mut P2PClient,
-    chain: &[BlockServerEntry],
-    our_peer_id: &PeerId,
-) -> std::collections::HashSet<PeerId> {
-    let peers = match client.list_peers().await {
-        Ok(peers) => peers,
-        Err(e) => {
-            tracing::warn!("list_peers failed, pinning by span alone: {e:#}");
-            return std::collections::HashSet::new();
-        }
-    };
-    let connected: std::collections::HashSet<PeerId> = peers
-        .iter()
-        .filter_map(|p| PeerId::from_bytes(&p.id).ok())
-        .collect();
-    unreached_in(chain, &connected, our_peer_id)
-}
-
-/// `chain` minus `connected` and minus ourselves: the daemon never lists
-/// its own node as a connection, but our own shard is always reachable.
-fn unreached_in(
-    chain: &[BlockServerEntry],
-    connected: &std::collections::HashSet<PeerId>,
-    our_peer_id: &PeerId,
-) -> std::collections::HashSet<PeerId> {
-    chain
-        .iter()
-        .map(|e| e.peer_id)
-        .filter(|p| p != our_peer_id && !connected.contains(p))
-        .collect()
-}
-
 /// Pin a deterministic, non-overlapping path covering `[0, total_blocks)`.
 ///
 /// The cheapest path wins, compared in order: fewest unreached hops (a hint,
-/// not proof, so a last resort), fewest blocks served by anyone but us, fewest
-/// hops. `failed_peers` are skipped.
+/// not proof, so a last resort), then — under [`LocalRoute::Prefer`] — fewest
+/// blocks served by anyone but us, then fewest hops. `failed_peers` are
+/// skipped; `local` (our peer id and `shard.local_route`) may also exclude
+/// our shard or everyone else's. `None` is [`LocalRoute::Neutral`].
 ///
 /// Each hop starts where the previous ended: a request carries no block
 /// range, so a hop starting earlier would re-apply layers and silently
@@ -4104,12 +4212,91 @@ pub fn build_pinned_path_ranked(
     total_blocks: usize,
     failed_peers: &std::collections::HashSet<PeerId>,
     unreached: &std::collections::HashSet<PeerId>,
-    our_peer_id: Option<&PeerId>,
+    local: Option<(&PeerId, LocalRoute)>,
 ) -> Result<Vec<BlockServerEntry>> {
+    let (us, mode) = local.map_or((None, LocalRoute::Neutral), |(p, m)| (Some(p), m));
+    let is_us = |e: &BlockServerEntry| us == Some(&e.peer_id);
+    let usable = |e: &&BlockServerEntry| {
+        !failed_peers.contains(&e.peer_id)
+            && match mode {
+                LocalRoute::Never => !is_us(e),
+                LocalRoute::Only => is_us(e),
+                LocalRoute::Neutral | LocalRoute::Prefer => true,
+            }
+    };
+    let prefer_us = mode == LocalRoute::Prefer;
+    match cheapest_path(chain, total_blocks, unreached, usable, |e| {
+        prefer_us && is_us(e)
+    }) {
+        Ok(path) => Ok(path),
+        Err(gap) if mode == LocalRoute::Only => {
+            let why = if us.is_some_and(|p| failed_peers.contains(p)) {
+                "This node's hop failed".to_string()
+            } else {
+                format!("This node does not serve block {gap}")
+            };
+            anyhow::bail!(
+                "{why}, and shard.local_route is 'only' — it must serve every block \
+                 itself (a whole-model Ollama server advertises no blocks, so it does not count)"
+            )
+        }
+        Err(gap) => {
+            // Name the setting when our own shard would have closed the gap.
+            let ours_would_cover = mode == LocalRoute::Never
+                && cheapest_path(
+                    chain,
+                    total_blocks,
+                    unreached,
+                    |e| !failed_peers.contains(&e.peer_id),
+                    |_| false,
+                )
+                .is_ok();
+            anyhow::bail!(
+                "No server covers block {} — chain has a gap \
+                 (or all candidates blacklisted){}",
+                gap,
+                if ours_would_cover {
+                    "; this node could, but shard.local_route is 'never'"
+                } else {
+                    ""
+                }
+            )
+        }
+    }
+}
+
+/// Why a path pinned earlier (a cached turn) breaks `never` or `only`, if
+/// it does. `neutral` and `prefer` accept any path, so its KV is kept.
+fn local_route_violation(
+    path: &[BlockServerEntry],
+    our_peer_id: &PeerId,
+    mode: LocalRoute,
+) -> Option<String> {
+    let ours = |e: &BlockServerEntry| e.peer_id == *our_peer_id;
+    match mode {
+        LocalRoute::Never if path.iter().any(ours) => {
+            Some("cached route uses this node but shard.local_route is 'never'".into())
+        }
+        LocalRoute::Only if !path.iter().all(ours) => {
+            Some("cached route uses other peers but shard.local_route is 'only'".into())
+        }
+        _ => None,
+    }
+}
+
+/// The DP behind [`build_pinned_path_ranked`]; `free` marks entries whose
+/// blocks cost nothing. A gap returns the furthest position reached.
+fn cheapest_path(
+    chain: &[BlockServerEntry],
+    total_blocks: usize,
+    unreached: &std::collections::HashSet<PeerId>,
+    usable: impl Fn(&&BlockServerEntry) -> bool,
+    free: impl Fn(&BlockServerEntry) -> bool,
+) -> std::result::Result<Vec<BlockServerEntry>, usize> {
     let mut edges: Vec<&BlockServerEntry> = chain
         .iter()
         .filter(|e| e.start_block < total_blocks && e.end_block > e.start_block)
-        .filter(|e| !failed_peers.contains(&e.peer_id))
+        .filter(usable)
         .collect();
     // Positions ascend, so every hop into a position is relaxed before any
     // hop out of it; ties keep the first, which this order makes stable.
@@ -4120,20 +4307,19 @@ pub fn build_pinned_path_ranked(
             .then_with(|| a.peer_id.to_bytes().cmp(&b.peer_id.to_bytes()))
     });
 
-    // (unreached hops, remote blocks, hops); tuples compare in that order.
+    // (unreached hops, costed blocks, hops); tuples compare in that order.
     type Cost = (usize, usize, usize);
     // best[pos] = (cost to reach pos, index into `edges` of the hop that did).
     let mut best: Vec<Option<(Cost, Option<usize>)>> = vec![None; total_blocks + 1];
     best[0] = Some(((0, 0, 0), None));
     for (i, e) in edges.iter().enumerate() {
-        let Some(((unr, remote, hops), _)) = best[e.start_block] else {
+        let Some(((unr, blocks, hops), _)) = best[e.start_block] else {
             continue;
         };
         let end = e.end_block.min(total_blocks);
-        let ours = our_peer_id == Some(&e.peer_id);
         let cost = (
             unr + usize::from(unreached.contains(&e.peer_id)),
-            remote + if ours { 0 } else { end - e.start_block },
+            blocks + if free(e) { 0 } else { end - e.start_block },
             hops + 1,
         );
         if best[end].is_none_or(|(held, _)| cost < held) {
@@ -4143,15 +4329,10 @@ pub fn build_pinned_path_ranked(
 
     if best[total_blocks].is_none() {
         // The furthest position reached with no way on is where the gap is.
-        let gap = (0..total_blocks)
+        return Err((0..total_blocks)
             .rev()
             .find(|&p| best[p].is_some())
-            .unwrap_or(0);
-        anyhow::bail!(
-            "No server covers block {} — chain has a gap \
-             (or all candidates blacklisted)",
-            gap
-        );
+            .unwrap_or(0));
     }
     let mut path = Vec::new();
     let mut pos = total_blocks;
@@ -4373,22 +4554,19 @@ async fn cmd_circuit_create(args: CircuitCreateArgs) -> Result<()> {
 
     println!("  Found {} node(s)", chain.len());
 
-    // Pre-connect and pin by reachability, as `shard run` does — this path
-    // outlives the session, so an undialable peer baked in here costs more.
-    for entry in &chain {
-        let _ = client
-            .connect_peer_with_addrs(&entry.peer_id, &entry.dial_addrs)
-            .await;
-    }
-    let unreached = unreached_peers(&mut client, &chain, &our_peer_id).await;
-    let failed_peers = std::collections::HashSet::new();
-    let pinned_path = build_pinned_path_ranked(
+    // Pin by reachability, as `shard run` does — this path outlives the
+    // session, so an undialable peer baked in here costs more.
+    let pinned_path = pin_and_dial(
+        &mut client,
         &chain,
         total_blocks,
-        &failed_peers,
-        &unreached,
-        Some(&our_peer_id),
-    )?;
+        &std::collections::HashSet::new(),
+        &mut std::collections::HashSet::new(),
+        &our_peer_id,
+        cfg.shard.local_route(),
+        None,
+    )
+    .await?;
 
     // Generate circuit ID
     let seed = format!("{}{}", now_epoch(), our_peer_id.to_base58());
@@ -5612,17 +5790,6 @@ mod tests {
     }
 
     #[test]
-    fn our_own_node_is_never_unreached() {
-        let us = PeerId::random();
-        let other = PeerId::random();
-        let chain = vec![server(us, 0, 16), server(other, 16, 32)];
-        // The daemon lists neither: it never lists itself, and `other` is down.
-        let connected = std::collections::HashSet::new();
-        let unreached = unreached_in(&chain, &connected, &us);
-        assert_eq!(unreached, [other].into_iter().collect());
-    }
-
-    #[test]
     fn pinning_ranks_reached_peers_first_and_unreached_last() {
         let reached = PeerId::random();
         let unreached = PeerId::random();
@@ -5722,7 +5889,14 @@ mod tests {
         let none = std::collections::HashSet::new();
         let skip: std::collections::HashSet<PeerId> = [u].into_iter().collect();
         let pin = |chain: &[BlockServerEntry], unreached, failed| {
-            let path = build_pinned_path_ranked(chain, 32, failed, unreached, Some(&us)).unwrap();
+            let path = build_pinned_path_ranked(
+                chain,
+                32,
+                failed,
+                unreached,
+                Some((&us, LocalRoute::Prefer)),
+            )
+            .unwrap();
             assert_contiguous(&path, 32);
             path.iter()
                 .map(|e| (e.peer_id, e.start_block))
@@ -5757,6 +5931,331 @@ mod tests {
         let chain = vec![server(us, 0, 32), server(r, 0, 32)];
         let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
         assert_eq!(pin(&chain, &none, &failed), [(r, 0)]);
+    }
+
+    #[test]
+    fn local_route_never_neutral_and_only() {
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let none = std::collections::HashSet::new();
+        let pin = |chain: &[BlockServerEntry], mode| {
+            build_pinned_path_ranked(chain, 32, &none, &none, Some((&us, mode))).map(|p| {
+                p.iter()
+                    .map(|e| (e.peer_id, e.start_block))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Prefer takes ours at the cost of a hop; the others take the one-hop path.
+        let chain = vec![server(r, 0, 32), server(us, 0, 16), server(r, 16, 32)];
+
+        assert_eq!(pin(&chain, LocalRoute::Prefer).unwrap(), [(us, 0), (r, 16)]);
+        assert_eq!(pin(&chain, LocalRoute::Neutral).unwrap(), [(r, 0)]);
+        assert_eq!(pin(&chain, LocalRoute::Never).unwrap(), [(r, 0)]);
+
+        // Neutral leaves ours in play where it is the shorter path.
+        let chain = vec![server(us, 0, 32), server(r, 0, 16), server(r, 16, 32)];
+        assert_eq!(pin(&chain, LocalRoute::Neutral).unwrap(), [(us, 0)]);
+        assert_eq!(pin(&chain, LocalRoute::Never).unwrap(), [(r, 0), (r, 16)]);
+        assert_eq!(pin(&chain, LocalRoute::Only).unwrap(), [(us, 0)]);
+
+        // Never names the setting when only our shard closes the gap.
+        let chain = vec![server(us, 0, 16), server(r, 16, 32)];
+        let err = pin(&chain, LocalRoute::Never).unwrap_err().to_string();
+        assert!(err.contains("block 0") && err.contains("'never'"), "{err}");
+        let err = pin(&[server(r, 16, 32)], LocalRoute::Never)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("'never'"), "{err}");
+
+        // Only fails unless our own entries cover the whole model.
+        let err = pin(&chain, LocalRoute::Only).unwrap_err().to_string();
+        assert!(err.contains("block 16") && err.contains("'only'"), "{err}");
+        assert!(err.starts_with("This node does not serve"), "{err}");
+        let chain = vec![server(us, 0, 16), server(us, 16, 32), server(r, 0, 32)];
+        assert_eq!(pin(&chain, LocalRoute::Only).unwrap(), [(us, 0), (us, 16)]);
+
+        // Only says so when our own hop failed rather than being absent.
+        let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
+        let err =
+            build_pinned_path_ranked(&chain, 32, &failed, &none, Some((&us, LocalRoute::Only)))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.starts_with("This node's hop failed") && err.contains("'only'"),
+            "{err}"
+        );
+    }
+
+    /// A cached turn whose path breaks `never`/`only` falls back to a MISS
+    /// with the reason; `neutral` and `prefer` keep the cached session.
+    #[test]
+    fn a_cached_turn_falls_back_when_its_path_breaks_local_route() {
+        use crate::routing::conversation_cache::{CacheState, ConversationCache, TurnLedger};
+        use crate::routing::HopKv;
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let fed: Vec<u32> = (0..100).collect();
+        let mut tokens = fed.clone();
+        tokens.push(7);
+        // A cached conversation over `path`, begun as a fresh turn.
+        fn turn_over<'a>(
+            cache: &'a ConversationCache,
+            path: &[BlockServerEntry],
+            fed: &[u32],
+            tokens: &[u32],
+        ) -> CacheTurn<'a> {
+            let mut l = TurnLedger::fresh(5, path);
+            let r: Vec<HopKv> = path
+                .iter()
+                .map(|e| HopKv {
+                    peer_id: e.peer_id,
+                    start_block: e.start_block,
+                    kv: Some(kwaai_inference::kv::KvState {
+                        len: 100,
+                        digest: [1; 32],
+                        expires_in_s: 600,
+                    }),
+                })
+                .collect();
+            l.record(0, fed, &r, std::time::Instant::now(), false);
+            let (ticket, _) = cache.take("c");
+            cache.put("c", ticket, l.into_entry("m", RouteMode::Star).unwrap());
+            CacheTurn::begin(Some(("c", cache)), "m", RouteMode::Star, tokens)
+        }
+        let mixed = vec![server(us, 0, 16), server(r, 16, 32)];
+        let remote = vec![server(r, 0, 32)];
+
+        for (path, mode, drops) in [
+            (&mixed, LocalRoute::Never, true),
+            (&mixed, LocalRoute::Only, true),
+            (&remote, LocalRoute::Only, true),
+            (&remote, LocalRoute::Never, false),
+            (&mixed, LocalRoute::Neutral, false),
+            (&mixed, LocalRoute::Prefer, false),
+        ] {
+            let cache = ConversationCache::default();
+            let mut turn = turn_over(&cache, path, &fed, &tokens);
+            assert!(turn.resume.is_some(), "{mode:?}: the turn starts as a hit");
+            let why = turn.enforce_local_route(&us, mode, tokens.len());
+            assert_eq!(why.is_some(), drops, "{mode:?} {why:?}");
+            assert_eq!(turn.resume.is_some(), !drops, "{mode:?}");
+            let rep = turn.report().unwrap();
+            if drops {
+                assert_eq!(
+                    (rep.state, rep.reused_tokens, rep.prefill_tokens),
+                    (CacheState::Miss, 0, tokens.len() as u32),
+                    "{mode:?}"
+                );
+                assert_eq!(rep.miss_reason, why, "{mode:?}");
+            } else {
+                assert_eq!(
+                    (rep.state, rep.reused_tokens),
+                    (CacheState::Hit, 100),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cached_path_is_dropped_only_when_it_breaks_never_or_only() {
+        let us = PeerId::random();
+        let r = PeerId::random();
+        let mixed = vec![server(us, 0, 16), server(r, 16, 32)];
+        let local = vec![server(us, 0, 32)];
+        let remote = vec![server(r, 0, 32)];
+        let v = |p: &[BlockServerEntry], m| local_route_violation(p, &us, m).is_some();
+
+        for m in [LocalRoute::Neutral, LocalRoute::Prefer] {
+            assert!(!v(&mixed, m) && !v(&local, m) && !v(&remote, m), "{m:?}");
+        }
+        assert!(v(&mixed, LocalRoute::Never) && v(&local, LocalRoute::Never));
+        assert!(!v(&remote, LocalRoute::Never));
+        assert!(v(&mixed, LocalRoute::Only) && v(&remote, LocalRoute::Only));
+        assert!(!v(&local, LocalRoute::Only));
+    }
+
+    /// A pinned hop as (peer, start block).
+    type Hop = (PeerId, usize);
+
+    /// Runs [`pin_then_dial`] against a fake dialer; returns the path and
+    /// every batch it was asked to dial.
+    fn pin_dialing(
+        chain: &[BlockServerEntry],
+        us: PeerId,
+        mode: LocalRoute,
+        down: &[PeerId],
+    ) -> (Result<Vec<Hop>>, Vec<Vec<PeerId>>) {
+        let none = std::collections::HashSet::new();
+        pin_dialing_from(chain, us, mode, down, &none, none.clone())
+    }
+
+    /// [`pin_dialing`] with `failed_peers` and a starting `unreached`.
+    fn pin_dialing_from(
+        chain: &[BlockServerEntry],
+        us: PeerId,
+        mode: LocalRoute,
+        down: &[PeerId],
+        failed_peers: &std::collections::HashSet<PeerId>,
+        mut unreached: std::collections::HashSet<PeerId>,
+    ) -> (Result<Vec<Hop>>, Vec<Vec<PeerId>>) {
+        struct Fake<'a> {
+            down: &'a [PeerId],
+            batches: Vec<Vec<PeerId>>,
+        }
+        impl Dial for Fake<'_> {
+            async fn dial(&mut self, fresh: Vec<BlockServerEntry>) -> Vec<PeerId> {
+                let ids: Vec<PeerId> = fresh.iter().map(|e| e.peer_id).collect();
+                self.batches.push(ids.clone());
+                ids.into_iter().filter(|p| self.down.contains(p)).collect()
+            }
+        }
+        let mut fake = Fake {
+            down,
+            batches: Vec::new(),
+        };
+        let path = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(pin_then_dial(
+                chain,
+                32,
+                failed_peers,
+                &mut unreached,
+                (&us, mode),
+                &mut fake,
+            ));
+        let path = path.map(|p| p.iter().map(|e| (e.peer_id, e.start_block)).collect());
+        (path, fake.batches)
+    }
+
+    #[test]
+    fn a_path_of_our_own_dials_nobody() {
+        let us = PeerId::random();
+        let chain = vec![server(us, 0, 32), server(PeerId::random(), 0, 16)];
+        for mode in [LocalRoute::Prefer, LocalRoute::Only] {
+            let (path, batches) = pin_dialing(&chain, us, mode, &[]);
+            assert_eq!(path.unwrap(), [(us, 0)], "{mode:?}");
+            assert!(batches.is_empty(), "{mode:?} dialed {batches:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_pinned_path_is_dialed_and_a_failure_repins() {
+        let (us, c) = (PeerId::random(), PeerId::random());
+        // `a` and `b` tie, and the tie goes to the lower peer id.
+        let (a, b) = {
+            let (x, y) = (PeerId::random(), PeerId::random());
+            if x.to_bytes() < y.to_bytes() {
+                (x, y)
+            } else {
+                (y, x)
+            }
+        };
+        // Ours then `a` is pinned; `b` and `c` are never dialed.
+        let chain = vec![
+            server(us, 0, 16),
+            server(a, 16, 32),
+            server(b, 16, 32),
+            server(c, 0, 32),
+        ];
+        let (path, batches) = pin_dialing(&chain, us, LocalRoute::Prefer, &[]);
+        assert_eq!(path.unwrap(), [(us, 0), (a, 16)]);
+        assert_eq!(batches, [vec![a]]);
+
+        // `a` is down: the path is pinned again around it and `b` dialed.
+        let (path, batches) = pin_dialing(&chain, us, LocalRoute::Prefer, &[a]);
+        assert_eq!(path.unwrap(), [(us, 0), (b, 16)]);
+        assert_eq!(batches, [vec![a], vec![b]]);
+
+        // Every alternative down: the last resort is kept, each dialed once.
+        let chain = vec![server(us, 0, 16), server(a, 16, 32)];
+        let (path, batches) = pin_dialing(&chain, us, LocalRoute::Prefer, &[a]);
+        assert_eq!(path.unwrap(), [(us, 0), (a, 16)]);
+        assert_eq!(batches, [vec![a]]);
+    }
+
+    #[test]
+    fn a_hop_the_repin_drops_is_never_dialed() {
+        let (us, a, b, c) = (
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+        );
+        // `c` alone is fewer hops but was unreached before, so `a`+`b` is
+        // pinned. `a` is down; the re-pin takes `c`, which leaves `b` out.
+        let chain = vec![server(a, 0, 16), server(b, 16, 32), server(c, 0, 32)];
+        let none = std::collections::HashSet::new();
+        let (path, batches) = pin_dialing_from(
+            &chain,
+            us,
+            LocalRoute::Neutral,
+            &[a],
+            &none,
+            [c].into_iter().collect(),
+        );
+        assert_eq!(path.unwrap(), [(c, 0)]);
+        assert_eq!(batches, [vec![a], vec![c]]);
+    }
+
+    #[test]
+    fn a_failed_own_shard_is_routed_around_under_prefer() {
+        let (us, a) = (PeerId::random(), PeerId::random());
+        // Our shard covers everything and `prefer` would pick it, but its hop
+        // failed earlier in the run: the path goes to `a`, which is dialed.
+        let chain = vec![server(us, 0, 32), server(a, 0, 32)];
+        let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
+        let (path, batches) = pin_dialing_from(
+            &chain,
+            us,
+            LocalRoute::Prefer,
+            &[],
+            &failed,
+            std::collections::HashSet::new(),
+        );
+        assert_eq!(path.unwrap(), [(a, 0)]);
+        assert_eq!(batches, [vec![a]]);
+
+        // With `a` down too, the dead `a` is the last resort; ours stays out.
+        let (path, batches) = pin_dialing_from(
+            &chain,
+            us,
+            LocalRoute::Prefer,
+            &[a],
+            &failed,
+            std::collections::HashSet::new(),
+        );
+        assert_eq!(path.unwrap(), [(a, 0)]);
+        assert_eq!(batches, [vec![a]]);
+    }
+
+    #[test]
+    fn a_peer_that_answers_loses_its_unreached_penalty() {
+        struct AllUp;
+        impl Dial for AllUp {
+            async fn dial(&mut self, _: Vec<BlockServerEntry>) -> Vec<PeerId> {
+                Vec::new()
+            }
+        }
+        let (us, a) = (PeerId::random(), PeerId::random());
+        let chain = vec![server(us, 0, 16), server(a, 16, 32)];
+        // An earlier pin found `a` down; it is the only way on, and answers.
+        let mut unreached: std::collections::HashSet<PeerId> = [a].into_iter().collect();
+        let none = std::collections::HashSet::new();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(pin_then_dial(
+                &chain,
+                32,
+                &none,
+                &mut unreached,
+                (&us, LocalRoute::Prefer),
+                &mut AllUp,
+            ))
+            .unwrap();
+        assert!(unreached.is_empty(), "{unreached:?}");
     }
 
     #[test]

@@ -188,6 +188,14 @@ pub enum WireError {
     /// Underlying I/O failure while reading a frame.
     #[error("io: {0}")]
     Io(#[from] io::Error),
+    /// The frame did not arrive within its read budget (finding F-006: a
+    /// trickling peer could otherwise pin a pre-allocated buffer open for the
+    /// life of the connection).
+    #[error("frame read exceeded its budget: {budget_ms}ms")]
+    ReadDeadline {
+        /// The budget that expired, in milliseconds.
+        budget_ms: u64,
+    },
 }
 
 /// Result alias for wire codec operations.
@@ -261,9 +269,7 @@ where
         return Err(WireError::FrameTooLarge { len });
     }
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
-    Ok(payload)
+    Ok(read_payload_incremental(reader, len).await?)
 }
 
 /// [`read_framed`] for `futures_io` readers — the trait family libp2p
@@ -299,8 +305,78 @@ where
         return Err(WireError::FrameTooLarge { len });
     }
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
+    Ok(read_payload_futures_incremental(reader, len).await?)
+}
+
+/// [`read_framed_futures`] with a read budget (finding F-006).
+///
+/// Cuts a frame off — varint prefix or payload, whichever is in flight —
+/// with [`WireError::ReadDeadline`] if it cannot be read inside `budget`.
+/// The refusal and outbound unary paths already wrap their reads in outer
+/// timeouts; this exists for the inbound unary worker, where the read was
+/// the one phase with no deadline at all.
+///
+/// `biased` matters: the read arm is polled first, so a frame that is
+/// already complete (or a rejection that fires immediately, like
+/// [`WireError::FrameTooLarge`]) wins even against a zero budget — the
+/// deadline can mask a rejection, never manufacture one.
+pub async fn read_framed_deadline<R>(
+    reader: &mut R,
+    budget: std::time::Duration,
+) -> WireResult<Vec<u8>>
+where
+    R: futures::io::AsyncRead + Unpin,
+{
+    tokio::select! {
+        biased;
+        result = read_framed_futures(reader) => result,
+        _ = tokio::time::sleep(budget) => Err(WireError::ReadDeadline {
+            budget_ms: budget.as_millis() as u64,
+        }),
+    }
+}
+
+/// Read a declared payload length in bounded steps, growing the buffer as
+/// bytes arrive rather than pre-committing the declared length (finding
+/// F-006). Committed memory tracks bytes actually received, plus at most
+/// one [`PAYLOAD_CHUNK`] of slack.
+const PAYLOAD_CHUNK: usize = 64 * 1024;
+
+async fn read_payload_futures_incremental<R>(
+    reader: &mut R,
+    len: usize,
+) -> std::result::Result<Vec<u8>, io::Error>
+where
+    R: futures::io::AsyncRead + Unpin,
+{
+    use futures::io::AsyncReadExt as _;
+
+    let mut payload = Vec::with_capacity(len.min(PAYLOAD_CHUNK));
+    while payload.len() < len {
+        let start = payload.len();
+        let want = (len - start).min(PAYLOAD_CHUNK);
+        payload.resize(start + want, 0);
+        reader.read_exact(&mut payload[start..]).await?;
+    }
+    Ok(payload)
+}
+
+/// [`read_payload_futures_incremental`] for the tokio twin — same shape,
+/// same 64 KiB steps, so the twins stay twins.
+async fn read_payload_incremental<R>(
+    reader: &mut R,
+    len: usize,
+) -> std::result::Result<Vec<u8>, io::Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut payload = Vec::with_capacity(len.min(PAYLOAD_CHUNK));
+    while payload.len() < len {
+        let start = payload.len();
+        let want = (len - start).min(PAYLOAD_CHUNK);
+        payload.resize(start + want, 0);
+        reader.read_exact(&mut payload[start..]).await?;
+    }
     Ok(payload)
 }
 
@@ -711,6 +787,205 @@ mod tests {
             read_framed_futures(&mut reader).await,
             Err(WireError::BadVarint)
         ));
+    }
+
+    // ------------------------------------------------- F-006: read deadline
+
+    /// Yields one byte every `interval` until `data` runs out, then EOF.
+    /// One byte per poll keeps every boundary visible: the varint, the
+    /// payload, and any mid-frame stall.
+    struct TrickleReader {
+        data: Vec<u8>,
+        pos: usize,
+        interval: std::time::Duration,
+        next_ready: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl futures::io::AsyncRead for TrickleReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::result::Result<usize, io::Error>> {
+            use std::future::Future as _;
+            let this = &mut *self;
+            if this.pos >= this.data.len() {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            loop {
+                match &mut this.next_ready {
+                    Some(sleep) => match sleep.as_mut().poll(cx) {
+                        std::task::Poll::Ready(()) => this.next_ready = None,
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                    },
+                    None => {
+                        buf[0] = this.data[this.pos];
+                        this.pos += 1;
+                        this.next_ready = Some(Box::pin(tokio::time::sleep(this.interval)));
+                        return std::task::Poll::Ready(Ok(1));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Never yields a byte and never wakes — a stream opened and abandoned
+    /// after (at most) its length prefix.
+    struct StallingReader;
+
+    impl futures::io::AsyncRead for StallingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut [u8],
+        ) -> std::task::Poll<std::result::Result<usize, io::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// How a row feeds its reader.
+    enum Feed {
+        /// Bytes already buffered — every read completes immediately.
+        Ready(Vec<u8>),
+        /// One byte every `interval` (the attacker's tool).
+        Trickle(Vec<u8>),
+        /// Never a byte, never a wake.
+        Stall,
+    }
+
+    /// One row of the read-deadline table.
+    struct DeadlineCase {
+        description: &'static str,
+        budget: std::time::Duration,
+        feed: Feed,
+        /// Interval between bytes the reader yields.
+        interval: std::time::Duration,
+        /// How long the case may take in wall time before the row itself is
+        /// wrong — bounds red runs so a missing deadline fails fast
+        /// instead of hanging the suite.
+        row_bound: std::time::Duration,
+        expect: Result<Option<Vec<u8>>, &'static str>,
+    }
+
+    fn deadline_cases() -> Vec<DeadlineCase> {
+        vec![
+            // Positive: frames that arrive within budget are read whole.
+            DeadlineCase {
+                description: "complete frame within budget",
+                budget: std::time::Duration::from_secs(5),
+                feed: Feed::Trickle(frame(b"hello frame")),
+                interval: std::time::Duration::from_millis(1),
+                row_bound: std::time::Duration::from_secs(2),
+                expect: Ok(Some(b"hello frame".to_vec())),
+            },
+            DeadlineCase {
+                description: "empty payload within budget",
+                budget: std::time::Duration::from_secs(5),
+                feed: Feed::Trickle(frame(b"")),
+                interval: std::time::Duration::from_millis(1),
+                row_bound: std::time::Duration::from_secs(2),
+                expect: Ok(Some(vec![])),
+            },
+            // Negative: the reader cannot finish inside the budget.
+            DeadlineCase {
+                description: "trickle cut off mid-payload",
+                budget: std::time::Duration::from_millis(50),
+                // 4096-byte payload at 4ms/byte is ~16s of trickle; the
+                // varint lands immediately, so the budget expires deep in
+                // the payload phase.
+                feed: Feed::Trickle(frame(&vec![0xA5u8; 4096])),
+                interval: std::time::Duration::from_millis(4),
+                row_bound: std::time::Duration::from_secs(1),
+                expect: Err("budget"),
+            },
+            DeadlineCase {
+                description: "stalled before the length prefix completes",
+                budget: std::time::Duration::from_millis(50),
+                feed: Feed::Stall,
+                interval: std::time::Duration::from_millis(1),
+                row_bound: std::time::Duration::from_secs(1),
+                expect: Err("budget"),
+            },
+            // Corner: with the bytes already buffered, an oversized
+            // declaration is refused on its own merits, instantly — the
+            // deadline must not mask the rejection. (With a *trickling*
+            // reader the varint itself takes time, and a 1ns budget rightly
+            // expires first — that is the deadline doing its job, not a race.)
+            DeadlineCase {
+                description: "buffered oversized declaration beats the deadline",
+                budget: std::time::Duration::from_nanos(1),
+                feed: Feed::Ready(
+                    unsigned_varint::encode::usize(
+                        MAX_FRAME_LEN + 1,
+                        &mut unsigned_varint::encode::usize_buffer(),
+                    )
+                    .to_vec(),
+                ),
+                interval: std::time::Duration::from_millis(1),
+                row_bound: std::time::Duration::from_secs(2),
+                expect: Err("too large"),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn read_framed_deadline_table() {
+        for case in deadline_cases() {
+            let got = match case.feed {
+                Feed::Ready(data) => {
+                    let mut reader = futures::io::Cursor::new(data);
+                    tokio::time::timeout(
+                        case.row_bound,
+                        read_framed_deadline(&mut reader, case.budget),
+                    )
+                    .await
+                }
+                Feed::Trickle(data) => {
+                    let mut reader = TrickleReader {
+                        data,
+                        pos: 0,
+                        interval: case.interval,
+                        next_ready: None,
+                    };
+                    tokio::time::timeout(
+                        case.row_bound,
+                        read_framed_deadline(&mut reader, case.budget),
+                    )
+                    .await
+                }
+                Feed::Stall => {
+                    let mut reader = StallingReader;
+                    tokio::time::timeout(
+                        case.row_bound,
+                        read_framed_deadline(&mut reader, case.budget),
+                    )
+                    .await
+                }
+            };
+            let label = case.description;
+            match case.expect {
+                Ok(expected) => {
+                    let got = got
+                        .unwrap_or_else(|_| panic!("{label}: row bound elapsed"))
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    assert_eq!(Some(got), expected, "{label}");
+                }
+                Err(fragment) => {
+                    // Red note: with no deadline in place the outer row bound
+                    // elapses first — that IS the failure this row pins.
+                    let inner =
+                        got.unwrap_or_else(|_| panic!("{label}: row bound elapsed — no deadline"));
+                    let err = inner
+                        .err()
+                        .unwrap_or_else(|| panic!("{label}: was allowed"));
+                    let msg = format!("{err}");
+                    assert!(
+                        msg.contains(fragment),
+                        "{label}: {msg:?} lacks {fragment:?}"
+                    );
+                }
+            }
+        }
     }
 
     // ------------------------------------------------- wrong-envelope decode
