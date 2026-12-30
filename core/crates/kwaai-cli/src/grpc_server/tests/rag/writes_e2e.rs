@@ -1853,6 +1853,8 @@ async fn an_eve_kbs_ingest_query_and_delete_go_through_the_daemon() {
         },
     );
     cfg.save().unwrap();
+    // Written behind the daemon, which takes it only when told to.
+    bed.rpc().await.config_reload().await.expect("reload");
 
     let eve_vectors = || async {
         let probe = vec![1.0f32; 8];
@@ -1936,6 +1938,26 @@ async fn destroy_of_a_kb_whose_directory_holds_other_kbs_is_refused() {
         bed.grpc.rag.events.lock().unwrap().is_empty(),
         "something was evicted"
     );
+}
+
+/// A config.yaml that does not parse cannot have the KB removed from it, so
+/// destroy must fail before it deletes anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn destroy_with_an_unreadable_config_deletes_nothing() {
+    let bed = Bed::new().await;
+    bed.init_and_ingest().await;
+    let config = bed.home().join("config.yaml");
+    let good = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, "rag_kbs: [half-writ").unwrap();
+
+    let o = bed.cli(&["rag", "destroy", "--yes", "--kb", KB]).await;
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(bed.grpc.rag.events.lock().unwrap().is_empty());
+    assert!(!bed.query_docs(KB, "distributed inference").await.is_empty());
+
+    std::fs::write(&config, good).unwrap();
+    let o = bed.cli(&["rag", "destroy", "--yes", "--kb", KB]).await;
+    assert!(o.status.success(), "{}", text(&o));
 }
 
 /// A client that sends its whole document and then half-closes its request
@@ -2095,7 +2117,7 @@ async fn with_no_identity_attached_rag_init_is_refused_and_creates_no_key() {
 
 #[test]
 fn a_destroy_and_a_write_into_one_kb_exclude_each_other() {
-    let svc = KwaaiNetService::new(KwaaiNetConfig::default());
+    let svc = KwaaiNetService::new(Arc::new(KwaaiNetConfig::default().into()));
     let rag = &svc.rag;
     let w = rag.begin_write("a").expect("a write");
     let e = rag.begin_destroy("a").err().expect("refused");
@@ -2112,6 +2134,21 @@ fn a_destroy_and_a_write_into_one_kb_exclude_each_other() {
         rag.writers.lock().unwrap().is_empty(),
         "registry left entries"
     );
+}
+
+/// Opening a KB creates its directory, so a status that ran while a destroy
+/// was deleting one would bring the directory back.
+#[tokio::test]
+async fn status_waits_for_a_destroy_in_progress() {
+    let svc = KwaaiNetService::new(Arc::new(KwaaiNetConfig::default().into()));
+    let destroying = svc.rag.removing.write().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    spawn_session_rag_status(1, RagStatusRequest::default(), tx, svc.rag.clone());
+    let early = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+    assert!(early.is_err(), "status answered mid-destroy: {early:?}");
+    drop(destroying);
+    let reply = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+    assert!(matches!(reply, Ok(Some(Ok(_)))), "{reply:?}");
 }
 
 #[test]

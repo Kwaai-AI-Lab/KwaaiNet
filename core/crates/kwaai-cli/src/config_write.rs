@@ -121,7 +121,7 @@ pub fn save_map_model(
 
 /// The file path, for when the caller already knows no node is running.
 pub fn via_file(edit: &Edit) -> Result<Written> {
-    let guard = config_edit::write_lock();
+    let guard = crate::config_live::write_lock();
     let applied = config_edit::apply_to_file(&crate::config::config_file(), edit, &guard)?;
     Ok(Written {
         via: Via::File,

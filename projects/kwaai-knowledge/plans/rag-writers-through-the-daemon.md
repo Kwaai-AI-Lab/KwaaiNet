@@ -21,7 +21,7 @@ description.
 | `graph build` / `coref` / `extract-relations` / `enrich-entities` / `alias-scan` / `reembed` / `seed` / dedup steps | graph store only (entities, relations, entity embeddings) | local | — |
 | `dream run` | graph store | local | — |
 | `summarize` | MetaStore `summary_nodes` | local | — |
-| `connect-eve` | config only | local | — |
+| `connect-eve` | config only | moved | `config_set` |
 | `rag serve` | a separate HTTP process that keeps its own store and writes on POST/DELETE | **not moved** (follow-up) | — |
 
 Readers stay local: `list`, `docs`, `query`, `chat`, `cache`, `eval`, and the
@@ -96,8 +96,8 @@ holds. `rag_destroy` is its own frame and does not overload `rag_delete`.
   with nothing, as before.
 - Destroying a KB whose directory holds other KBs is refused (see above).
 - Embedding uses the daemon's environment (`OLLAMA_BASE_URL`), not the CLI's.
-- `connect-eve` still writes config locally. The daemon reads config on each
-  operation, so it picks the change up.
+- `connect-eve` changes config through the daemon's `config_set` (T4), so the
+  next operation uses it. With no daemon it edits the file.
 
 ## The node's identity
 
@@ -113,10 +113,10 @@ write is refused with `UNAVAILABLE`. So a fresh or relocated
 grows a stray `identity.key` or records the wrong owner. `rag_cmd::init_kb`
 now takes the peer id as a parameter.
 
-## Seams left for T0
+## Config
 
-The daemon's RAG handlers read config through `rag_cmd::load_rag_config_for`,
-`kb_location` and `forget_kb`. All three call
-`KwaaiNetConfig::load_or_create()`. This is the existing pattern of the daemon
-RAG path on this base. T0 (#370) has not landed, and when it does its guard
-will flag these calls for conversion to the daemon's config handle.
+The daemon's RAG handlers take config from the node's `ConfigStore` (T0,
+#370): each op reads the snapshot, and init and destroy change the KB registry
+through `ConfigStore::update_persisted`, which writes only the keys that
+changed. `rag_status` waits for a destroy in progress, because opening a KB
+creates its directory.

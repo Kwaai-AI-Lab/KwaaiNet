@@ -23,23 +23,13 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
 use anyhow::{Context, Result};
 use serde_yaml::{Mapping, Value};
 
 use crate::config::KwaaiNetConfig;
-
-/// Serialises config.yaml writers inside one process (the daemon's
-/// `config_set` / `config_reload` handlers, and the CLI's direct path).
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
-
-/// Take the in-process config write lock. A panic while it was held leaves
-/// nothing half-done in memory (the file write is atomic), so poisoning is
-/// ignored.
-pub fn write_lock() -> MutexGuard<'static, ()> {
-    WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
-}
+use crate::config_live::{diff_paths, effective_value, join, key_text, restart_required};
 
 /// An edit that is the operator's mistake, not the node's: a bad value, an
 /// unknown key, a document that does not parse. The gRPC handler maps it to
@@ -55,7 +45,7 @@ impl std::fmt::Display for Invalid {
 
 impl std::error::Error for Invalid {}
 
-fn invalid(msg: impl Into<String>) -> anyhow::Error {
+pub(crate) fn invalid(msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Invalid(msg.into()))
 }
 
@@ -102,103 +92,6 @@ pub struct Applied {
     /// The subset of `changed` whose effective value changed and that a
     /// running node only picks up on restart.
     pub restart_required: Vec<String>,
-}
-
-// ---------------------------------------------------------------------------
-// Which keys a running node applies without a restart
-// ---------------------------------------------------------------------------
-
-/// Keys the running daemon reads per operation, so a change applies from the
-/// next operation without a restart. Each is backed by code, not intent:
-///
-/// * `shard.max_tokens`, `shard.forward_chain.originate`,
-///   `reputation.enabled` — read per run by the daemon's `shard_run`
-///   (`shard_cmd::run_streaming_inner`, `RouteMode::resolve`).
-/// * `rag_kbs`, `rag` — the daemon's RAG handlers load config per operation
-///   (see "Config freshness" in `grpc_server.rs`).
-///
-/// Everything else — the p2p stack, announce, ports, the model the node
-/// serves, log level, vpk, storage, the shard children's settings — is read
-/// once at start-up, so it needs a restart. An unknown key is restart-only:
-/// claiming a change applied when it did not is the failure this avoids.
-///
-/// [`merge_live`] must copy exactly these.
-const LIVE_KEYS: &[&str] = &[
-    "shard.max_tokens",
-    "shard.forward_chain.originate",
-    "reputation.enabled",
-    "rag_kbs",
-    "rag",
-];
-
-/// Does a change to `key` need a restart to reach the running node?
-pub fn restart_required(key: &str) -> bool {
-    !LIVE_KEYS.iter().any(|live| {
-        key == *live
-            || key
-                .strip_prefix(live)
-                .is_some_and(|rest| rest.starts_with('.'))
-    })
-}
-
-/// The running snapshot after a config change: `running` with the
-/// [`LIVE_KEYS`] taken from `fresh`. Restart-only keys keep the values the
-/// node is running with (so `status` keeps reporting the model it serves),
-/// and the start flags — which only ever touch restart-only keys — stay
-/// applied.
-pub fn merge_live(running: &KwaaiNetConfig, fresh: &KwaaiNetConfig) -> KwaaiNetConfig {
-    let mut next = running.clone();
-    next.shard.max_tokens = fresh.shard.max_tokens;
-    next.shard.forward_chain.originate = fresh.shard.forward_chain.originate;
-    next.reputation.enabled = fresh.reputation.enabled;
-    next.rag_kbs = fresh.rag_kbs.clone();
-    next.rag = fresh.rag.clone();
-    next
-}
-
-/// Restart-only keys whose effective value differs between two file states
-/// (what the node started with, and what the file says now).
-pub fn restart_pending(started: &KwaaiNetConfig, now: &KwaaiNetConfig) -> Result<Vec<String>> {
-    let a = effective_value(started)?;
-    let b = effective_value(now)?;
-    Ok(diff_paths(&a, &b)
-        .into_iter()
-        .filter(|p| restart_required(p))
-        .collect())
-}
-
-/// The config as a YAML value with every field present: what the node
-/// effectively runs with. Every comparison of two typed configs goes through
-/// this, never plain `to_value`.
-///
-/// Plain serialization skips some structs while they equal their default
-/// (`shard`, `shard.forward_chain`, `reputation`, `contribute`) and writes
-/// all their fields the moment one differs. Diffing that shows the default
-/// siblings as changed too — `shard.max_tokens` going from unset to 99 would
-/// also report `shard.backend`. Expanding them on both sides makes a diff
-/// list only what really changed. A struct given a new skip-when-default
-/// attribute must be added here.
-pub fn effective_value(cfg: &KwaaiNetConfig) -> Result<Value> {
-    let mut v = serde_yaml::to_value(cfg).context("serializing config")?;
-    let mut shard = serde_yaml::to_value(&cfg.shard).context("serializing config")?;
-    shard
-        .as_mapping_mut()
-        .context("shard serializes as a mapping")?
-        .insert(
-            Value::String("forward_chain".into()),
-            serde_yaml::to_value(&cfg.shard.forward_chain).context("serializing config")?,
-        );
-    let reputation = serde_yaml::to_value(&cfg.reputation).context("serializing config")?;
-    let contribute = serde_yaml::to_value(&cfg.contribute).context("serializing config")?;
-    let map = v
-        .as_mapping_mut()
-        .context("config serializes as a mapping")?;
-    // Replace, not fill: a struct that is present may still have skipped a
-    // default sub-struct (`shard.forward_chain`).
-    map.insert(Value::String("shard".into()), shard);
-    map.insert(Value::String("reputation".into()), reputation);
-    map.insert(Value::String("contribute".into()), contribute);
-    Ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +233,16 @@ pub fn apply(doc: &Value, edit: &Edit) -> Result<Applied> {
 
     // 4. The result must load as a config, exactly as the loader parses it.
     let config = load_doc(&out)?;
+    // Refused for what the edit breaks, not for what was broken before it:
+    // one bad KB must not block every other key.
+    let known = crate::config_live::problems(&before);
+    let new: Vec<String> = crate::config_live::problems(&config)
+        .into_iter()
+        .filter(|p| !known.contains(p))
+        .collect();
+    if !new.is_empty() {
+        return Err(invalid(new.join("; ")));
+    }
     let after_val = effective_value(&config)?;
 
     let changed = diff_paths(doc, &out);
@@ -358,7 +261,7 @@ pub fn apply(doc: &Value, edit: &Edit) -> Result<Applied> {
 
 /// Read `path`, apply `edit`, and write the result atomically — unless it
 /// changes nothing, when the file is left alone (and not created). The
-/// caller holds [`write_lock`] (the guard proves it), so it can keep it for
+/// caller holds [`crate::config_live::write_lock`] (the guard proves it), so it can keep it for
 /// whatever must happen in write order — the daemon's snapshot swap.
 pub fn apply_to_file(
     path: &Path,
@@ -479,61 +382,6 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
 // Document helpers
 // ---------------------------------------------------------------------------
 
-fn key_text(k: &Value) -> String {
-    match k {
-        Value::String(s) => s.clone(),
-        other => serde_yaml::to_string(other)
-            .unwrap_or_default()
-            .trim_end()
-            .to_string(),
-    }
-}
-
-fn join(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        key.to_string()
-    } else {
-        format!("{prefix}.{key}")
-    }
-}
-
-/// Dotted leaf paths whose values differ between two documents. Mappings are
-/// compared key by key — a mapping on one side and nothing on the other
-/// counts as an empty mapping, so the paths are always leaves (`shard` going
-/// from absent to `{max_tokens: 5}` is `shard.max_tokens`, not `shard`).
-pub fn diff_paths(a: &Value, b: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    diff_into(Some(a), Some(b), "", &mut out);
-    out
-}
-
-fn diff_into(a: Option<&Value>, b: Option<&Value>, prefix: &str, out: &mut Vec<String>) {
-    let empty = Mapping::new();
-    let as_map = |v: Option<&Value>| match v {
-        Some(Value::Mapping(m)) => Some(m.clone()),
-        None => Some(empty.clone()),
-        _ => None,
-    };
-    let either_map = matches!(a, Some(Value::Mapping(_))) || matches!(b, Some(Value::Mapping(_)));
-    if either_map {
-        if let (Some(ma), Some(mb)) = (as_map(a), as_map(b)) {
-            let mut keys: Vec<&Value> = ma.keys().collect();
-            for k in mb.keys() {
-                if !ma.contains_key(k) {
-                    keys.push(k);
-                }
-            }
-            for k in keys {
-                diff_into(ma.get(k), mb.get(k), &join(prefix, &key_text(k)), out);
-            }
-            return;
-        }
-    }
-    if a != b && !prefix.is_empty() {
-        out.push(prefix.to_string());
-    }
-}
-
 /// `(dotted path, value)` for every non-mapping value in a document.
 fn leaves(doc: &Value) -> Vec<(String, &Value)> {
     fn walk<'a>(v: &'a Value, prefix: &str, out: &mut Vec<(String, &'a Value)>) {
@@ -644,6 +492,7 @@ fn merge(doc: &mut Value, partial: &Value, prefix: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_live::write_lock;
 
     fn doc(yaml: &str) -> Value {
         parse_doc(yaml).expect("test YAML parses")
@@ -876,6 +725,15 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_is_refused_for_what_it_breaks_not_for_what_was_broken() {
+        assert!(is_invalid(&set(&doc(""), "model", "").unwrap_err()));
+        let broken = doc("rag_kbs:\n  docs:\n    tenant_id: not-a-uuid\n");
+        let a = set(&broken, "blocks", "3").expect("an unrelated key still applies");
+        assert_eq!(a.config.blocks, 3);
+        assert!(is_invalid(&set(&broken, "model", "").unwrap_err()));
+    }
+
+    #[test]
     fn an_empty_edit_is_invalid() {
         assert!(is_invalid(&apply(&doc(""), &Edit::default()).unwrap_err()));
     }
@@ -1094,7 +952,9 @@ mod tests {
         for live in [
             "shard.max_tokens",
             "shard.forward_chain.originate",
+            "shard.local_route",
             "reputation.enabled",
+            "contribute.auto_update",
             "rag_kbs",
             "rag_kbs.docs.eve_peer_id",
             "rag.storage_url",
@@ -1136,49 +996,6 @@ mod tests {
         assert!(same.changed.is_empty() && same.restart_required.is_empty());
     }
 
-    #[test]
-    fn merge_live_takes_live_keys_and_keeps_the_running_rest() {
-        let running = KwaaiNetConfig {
-            blocks: 10,
-            model: "running-model".into(),
-            ..KwaaiNetConfig::default()
-        };
-        let fresh = load_doc(&doc(
-            "blocks: 3\nmodel: other\nshard:\n  max_tokens: 99\n  forward_chain:\n    originate: true\nreputation:\n  enabled: false\nrag_kbs:\n  docs:\n    tenant_id: t1\n",
-        ))
-        .unwrap();
-        let next = merge_live(&running, &fresh);
-        assert_eq!(next.blocks, 10);
-        assert_eq!(next.model, "running-model");
-        assert_eq!(next.shard.max_tokens, Some(99));
-        assert!(next.shard.forward_chain.originate);
-        assert!(!next.reputation.enabled);
-        assert!(next.rag_kbs.contains_key("docs"));
-    }
-
-    /// `merge_live` and `LIVE_KEYS` must agree: every key merge_live copies
-    /// is classified live, and a change to anything it does not copy is not.
-    #[test]
-    fn merge_live_copies_exactly_what_live_keys_names() {
-        let running = load_doc(&empty_doc()).unwrap();
-        let fresh = load_doc(&doc(
-            "blocks: 3\nport: 1234\nshard:\n  max_tokens: 99\n  kv_idle_secs: 600\n  forward_chain:\n    originate: true\n    serve: false\nreputation:\n  enabled: false\nrag_kbs:\n  docs:\n    tenant_id: t1\n",
-        ))
-        .unwrap();
-        let next = merge_live(&running, &fresh);
-        let a = effective_value(&running).unwrap();
-        let b = effective_value(&next).unwrap();
-        let copied = diff_paths(&a, &b);
-        assert!(!copied.is_empty());
-        for p in &copied {
-            assert!(!restart_required(p), "merge_live copied restart-only {p}");
-        }
-        let c = effective_value(&fresh).unwrap();
-        for p in diff_paths(&b, &c) {
-            assert!(restart_required(&p), "live key {p} was not copied");
-        }
-    }
-
     /// Regression: a skipped-when-default struct turning non-default made
     /// every default sibling look changed.
     #[test]
@@ -1195,14 +1012,6 @@ mod tests {
                 "shard.max_tokens"
             ]
         );
-    }
-
-    #[test]
-    fn restart_pending_lists_restart_keys_that_differ_from_start() {
-        let started = load_doc(&doc("blocks: 4\n")).unwrap();
-        let now = load_doc(&doc("blocks: 3\nshard:\n  max_tokens: 9\n")).unwrap();
-        assert_eq!(restart_pending(&started, &now).unwrap(), vec!["blocks"]);
-        assert!(restart_pending(&started, &started).unwrap().is_empty());
     }
 
     // --- document helpers ---------------------------------------------------------
