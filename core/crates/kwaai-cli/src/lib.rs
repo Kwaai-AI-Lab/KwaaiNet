@@ -15,6 +15,7 @@ pub mod capacity_lease;
 pub mod chat_ui;
 pub mod circuit_breaker;
 pub mod cli;
+pub mod commands;
 pub mod config;
 pub mod daemon;
 pub mod dht_records;
