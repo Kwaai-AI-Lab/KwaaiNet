@@ -19,6 +19,7 @@ WORKDIR /workspace
 COPY Cargo.toml Cargo.lock ./
 COPY crates/kwaai-storage/Cargo.toml crates/kwaai-storage/
 COPY crates/kwaai-cli/Cargo.toml crates/kwaai-cli/
+COPY crates/kwaainet/Cargo.toml crates/kwaainet/
 COPY crates/kwaai-p2p/Cargo.toml crates/kwaai-p2p/
 COPY crates/kwaai-p2p-daemon/Cargo.toml crates/kwaai-p2p-daemon/
 COPY crates/kwaai-hivemind-dht/Cargo.toml crates/kwaai-hivemind-dht/
@@ -39,7 +40,10 @@ RUN cargo build --release -p kwaainet --features storage 2>&1 | grep -v "^warnin
 
 # Copy real source and build
 COPY . .
-RUN touch crates/kwaai-cli/src/main.rs crates/kwaai-storage/src/lib.rs && \
+# The stubs above gave every crate both a main.rs and a lib.rs; drop the two
+# that would otherwise become extra targets (kwaai-cli is a library only).
+RUN rm -f crates/kwaai-cli/src/main.rs crates/kwaainet/src/lib.rs && \
+    touch crates/kwaainet/src/main.rs crates/kwaai-cli/src/lib.rs crates/kwaai-storage/src/lib.rs && \
     cargo build --release -p kwaainet --features storage
 
 # ── Runtime image ─────────────────────────────────────────────────────────────

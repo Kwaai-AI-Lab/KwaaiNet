@@ -230,10 +230,10 @@ Full playbook: [docs/PORTABILITY.md](docs/PORTABILITY.md). Tooling:
 |---------|--------|-----------|------|
 | **kwaai-trust** | kwaai-trust, kwaai-wasm | identity.rs, reputation.rs, reputation_cmd.rs | `projects/kwaai-trust/` |
 | **kwaai-network** | kwaai-p2p, kwaai-p2p-daemon (control-socket protocol), kwaai-hivemind-dht, kwaai-rpc | p2p_cmd.rs, node.rs | `projects/kwaai-network/` |
-| **kwaai-compute** | kwaai-inference, kwaai-compression, kwaai-distributed | shard_cmd.rs, block_rpc.rs | `projects/kwaai-compute/` |
+| **kwaai-compute** | kwaai-inference | shard_cmd.rs, block_rpc.rs | `projects/kwaai-compute/` |
 | **kwaai-storage** | kwaai-storage | vpk.rs | `projects/kwaai-storage/` |
 | **kwaai-knowledge** | kwaai-rag, kwaai-provenance | rag_cmd.rs, rag_api.rs | `projects/kwaai-knowledge/` |
-| **kwaai-platform** | kwaai-cli, summit-server | main.rs, config.rs, updater.rs | `projects/kwaai-platform/` |
+| **kwaai-platform** | kwaainet, kwaai-cli, summit-server | main.rs, commands.rs, config.rs, updater.rs | `projects/kwaai-platform/` |
 
 **For domain work, see `projects/{project}/CLAUDE.md`** — each contains: scope, crate ownership, infrastructure details, build commands, current state, key files, and do-not list.
 

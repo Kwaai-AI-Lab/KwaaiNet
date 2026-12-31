@@ -13,7 +13,7 @@
 #
 # USAGE
 #   # From the repo root — build first, then run:
-#   cargo build -p kwaai-cli
+#   cargo build -p kwaainet
 #   bash tests/uninstall-test.sh
 #
 #   # Or point at a pre-built binary:
@@ -43,7 +43,7 @@ KWAAINET_BIN="${KWAAINET_BIN:-$REPO_ROOT/core/target/debug/kwaainet}"
 
 if [[ ! -x "$KWAAINET_BIN" ]]; then
     echo "ERROR: kwaainet binary not found at $KWAAINET_BIN"
-    echo "Build it first: cd core && cargo build -p kwaai-cli"
+    echo "Build it first: cd core && cargo build -p kwaainet"
     exit 1
 fi
 
