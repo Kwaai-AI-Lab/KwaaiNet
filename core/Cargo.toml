@@ -7,6 +7,7 @@ members = [
     "crates/kwaai-hivemind-dht",
     "crates/kwaai-p2p-daemon",
     "crates/kwaai-cli",
+    "crates/kwaainet",
     "crates/kwaai-trust",
     "crates/kwaai-storage",
     "crates/kwaai-rag",
@@ -50,7 +51,7 @@ kwaai-trust        = { path = "crates/kwaai-trust",        version = "0.7.4" }
 kwaai-p2p          = { path = "crates/kwaai-p2p",          version = "0.7.4", default-features = false }
 kwaai-hivemind-dht = { path = "crates/kwaai-hivemind-dht", version = "0.7.4" }
 kwaai-inference    = { path = "crates/kwaai-inference",    version = "0.7.4" }
-kwaai-cli          = { path = "crates/kwaai-cli",          version = "0.7.4" }
+kwaai-cli          = { path = "crates/kwaai-cli",          version = "0.7.4", default-features = false }
 kwaai-p2p-daemon   = { path = "crates/kwaai-p2p-daemon",   version = "0.7.4", default-features = false }
 kwaai-wasm         = { path = "crates/kwaai-wasm",         version = "0.7.4" }
 kwaai-storage      = { path = "crates/kwaai-storage",      version = "0.7.4" }

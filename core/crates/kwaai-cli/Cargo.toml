@@ -1,21 +1,19 @@
 [package]
-name = "kwaainet"
+name = "kwaai-cli"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository = "https://github.com/Kwaai-AI-Lab/KwaaiNet"
 homepage = "https://kwaai.org"
-description = "kwaainet – KwaaiNet node CLI"
-default-run = "kwaainet"
+description = "Turns a typed command into calls and prints the result."
 publish = false
 keywords = ["ai", "p2p", "decentralized", "inference", "kwaainet"]
 categories = ["command-line-utilities", "network-programming"]
 
 
-[[bin]]
-name = "kwaainet"
-path = "src/main.rs"
+[lib]
+path = "src/lib.rs"
 
 [dependencies]
 # CLI

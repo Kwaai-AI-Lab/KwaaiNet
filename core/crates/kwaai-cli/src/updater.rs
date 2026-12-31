@@ -925,7 +925,7 @@ static CANCEL_UPDATE: AtomicBool = AtomicBool::new(false);
 
 /// Make an update stop at its next download chunk, or before it touches the
 /// installed binary. One-way: for shutdown.
-pub(crate) fn cancel_update() {
+pub fn cancel_update() {
     CANCEL_UPDATE.store(true, Ordering::Relaxed);
 }
 

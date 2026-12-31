@@ -1,63 +1,41 @@
 //! kwaainet – KwaaiNet node CLI
 
-mod announce;
-mod api;
-mod block_rpc;
-mod calibration;
-mod capacity_lease;
-#[cfg(feature = "rag")]
-mod chat_ui;
-mod circuit_breaker;
-mod cli;
-mod config;
-mod daemon;
-mod dht_records;
-mod display;
-#[cfg(feature = "rag")]
-mod eval_dump;
-mod grpc_server;
-mod health;
-mod hf;
-mod hive;
-mod identity;
-mod inference_mux;
-mod llama_local;
-mod map;
-mod monitor;
-mod net;
 mod node;
 mod node_native;
-mod ollama;
-mod ollama_proxy;
-mod p2p_cmd;
-mod peer_cache;
-mod peers_view;
-mod placement;
-mod progress;
+use kwaai_cli::announce;
+use kwaai_cli::api;
+use kwaai_cli::calibration;
+use kwaai_cli::capacity_lease;
+use kwaai_cli::cli;
+use kwaai_cli::config;
+use kwaai_cli::daemon;
+use kwaai_cli::display;
+use kwaai_cli::grpc_server;
+use kwaai_cli::hf;
+use kwaai_cli::hive;
+use kwaai_cli::identity;
+use kwaai_cli::inference_mux;
+use kwaai_cli::map;
+use kwaai_cli::monitor;
+use kwaai_cli::net;
+use kwaai_cli::ollama;
+use kwaai_cli::ollama_proxy;
+use kwaai_cli::p2p_cmd;
+use kwaai_cli::peer_cache;
 #[cfg(feature = "rag")]
-mod rag_api;
-#[cfg(feature = "rag")]
-mod rag_cmd;
-mod rebalancer;
-mod reputation;
-mod reputation_cmd;
-mod routing;
-mod run_cmd;
-mod service;
-mod shard_api;
-mod shard_cmd;
+use kwaai_cli::rag_cmd;
+use kwaai_cli::reputation;
+use kwaai_cli::reputation_cmd;
+use kwaai_cli::run_cmd;
+use kwaai_cli::service;
+use kwaai_cli::shard_cmd;
 #[cfg(feature = "storage")]
-mod storage;
-#[cfg(feature = "storage")]
-mod storage_rpc;
-mod supervisor;
-#[cfg(feature = "synthetic")]
-mod synthetic;
-mod throughput;
-mod uninstall;
-mod updater;
-mod vpk;
-mod vpk_bench;
+use kwaai_cli::storage;
+use kwaai_cli::supervisor;
+use kwaai_cli::throughput;
+use kwaai_cli::uninstall;
+use kwaai_cli::updater;
+use kwaai_cli::vpk;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
