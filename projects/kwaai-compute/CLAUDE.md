@@ -3,8 +3,8 @@
 ## Project scope
 
 kwaai-compute owns distributed LLM inference: Petals-style block-sharded inference (CandelEngine),
-model loading (SafeTensors + GGUF), RoPE/GQA/SwiGLU attention, per-session KV cache, OpenAI-compatible
-HTTP API, and the compression/distributed crates. It does **not** own P2P routing (kwaai-network)
+model loading (SafeTensors + GGUF), RoPE/GQA/SwiGLU attention, per-session KV cache and the
+OpenAI-compatible HTTP API. It does **not** own P2P routing (kwaai-network)
 or the RAG knowledge layer (kwaai-knowledge).
 
 ## Crate ownership

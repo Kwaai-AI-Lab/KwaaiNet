@@ -140,34 +140,6 @@
       {
         "type": "lldb",
         "request": "launch",
-        "name": "Debug p2p_node",
-        "cargo": {
-          "args": ["build", "--example=p2p_node"],
-          "filter": {
-            "name": "p2p_node",
-            "kind": "example"
-          }
-        },
-        "args": [],
-        "cwd": "${workspaceFolder:core}"
-      },
-      {
-        "type": "lldb",
-        "request": "launch",
-        "name": "Debug dht_node",
-        "cargo": {
-          "args": ["build", "--example=dht_node"],
-          "filter": {
-            "name": "dht_node",
-            "kind": "example"
-          }
-        },
-        "args": [],
-        "cwd": "${workspaceFolder:core}"
-      },
-      {
-        "type": "lldb",
-        "request": "launch",
         "name": "Debug unit tests",
         "cargo": {
           "args": ["test", "--no-run", "--workspace"],
