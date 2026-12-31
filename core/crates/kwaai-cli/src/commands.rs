@@ -3,6 +3,7 @@
 //! sets up logging, runs the daemon itself for `run-node`, and hands every
 //! other command to [`run`].
 
+use crate::config_ext::NodeConfigExt as _;
 use std::future::Future;
 use std::pin::Pin;
 

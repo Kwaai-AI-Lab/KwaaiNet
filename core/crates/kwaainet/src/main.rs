@@ -6,6 +6,7 @@ use kwaai_cli::announce;
 use kwaai_cli::capacity_lease;
 use kwaai_cli::cli;
 use kwaai_cli::config;
+use kwaai_cli::config_ext;
 use kwaai_cli::daemon;
 use kwaai_cli::grpc_server;
 use kwaai_cli::identity;

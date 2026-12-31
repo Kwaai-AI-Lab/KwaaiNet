@@ -29,6 +29,7 @@
 //! framing is unchanged). See the TODO inside `spawn_inference` for the
 //! plan to lift this restriction without forking the inference path.
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -941,7 +942,7 @@ fn rag_kb_or_default(kb: &str) -> Result<String> {
     if kb.is_empty() {
         return Ok("default".to_string());
     }
-    crate::config::validate_kb_name(kb)?;
+    crate::config_ext::validate_kb_name(kb)?;
     Ok(kb.to_string())
 }
 

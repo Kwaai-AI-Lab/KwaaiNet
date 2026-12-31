@@ -17,6 +17,7 @@ pub mod circuit_breaker;
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod config_ext;
 pub mod daemon;
 pub mod dht_records;
 pub mod display;

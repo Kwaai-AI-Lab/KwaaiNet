@@ -46,6 +46,7 @@
 //! What is *not* in reach in-process is real hole punching, which needs actual
 //! NATs between two nodes.
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
 use kwaai_hivemind_dht::DHTStorage;
 use kwaai_p2p::{NetworkConfig, NetworkHandle, NetworkService};
@@ -597,7 +598,7 @@ pub async fn run_native_node(
     let (start_block, end_block) = announced_range(
         &config,
         ShardManager::shard_is_ready(),
-        KwaaiNetConfig::announce_state(),
+        crate::config_ext::announce_state(),
     );
     let mut server_info = DHTServerInfo::new(
         start_block,
@@ -980,12 +981,12 @@ const STATE_ONLINE: i32 = 2;
 /// node, and an arm that skipped it re-announced from a stale sentinel.
 async fn refresh_server_info(server_info: &mut DHTServerInfo, config: &KwaaiNetConfig) {
     crate::ollama::refresh_whole_model_ready(config.ollama_port).await;
-    let state = KwaaiNetConfig::announce_state();
+    let state = crate::config_ext::announce_state();
     let (start_block, end_block) = announced_range(config, ShardManager::shard_is_ready(), state);
     server_info.start_block = start_block;
     server_info.end_block = end_block;
     server_info.state = state;
-    server_info.shard_loading = KwaaiNetConfig::announce_shard_loading();
+    server_info.shard_loading = crate::config_ext::announce_shard_loading();
 }
 
 /// Fold one announce round's per-bootstrap timings into the reputation store.
@@ -1393,17 +1394,17 @@ mod tests {
         };
 
         assert_eq!(
-            announce("203.0.113.5", kwaai_p2p::Ipv6Mode::Auto).as_deref(),
+            announce("203.0.113.5", crate::config::Ipv6Mode::Auto).as_deref(),
             Some("/ip4/203.0.113.5/tcp/8080")
         );
         if kwaai_p2p::IPV6_BUILD {
             assert_eq!(
-                announce("2606:4700::1111", kwaai_p2p::Ipv6Mode::Auto).as_deref(),
+                announce("2606:4700::1111", crate::config::Ipv6Mode::Auto).as_deref(),
                 Some("/ip6/2606:4700::1111/tcp/8080")
             );
         }
         assert_eq!(
-            announce("2606:4700::1111", kwaai_p2p::Ipv6Mode::Off),
+            announce("2606:4700::1111", crate::config::Ipv6Mode::Off),
             None,
             "announcing a v6 address a disabled stack cannot serve is worse than announcing none"
         );
@@ -1411,7 +1412,7 @@ mod tests {
         // A hostname is not an IP; it keeps the behaviour it always had rather
         // than acquiring a new failure mode here.
         assert_eq!(
-            announce("node.example.com", kwaai_p2p::Ipv6Mode::Auto).as_deref(),
+            announce("node.example.com", crate::config::Ipv6Mode::Auto).as_deref(),
             Some("/ip4/node.example.com/tcp/8080")
         );
     }
