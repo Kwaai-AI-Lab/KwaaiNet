@@ -639,3 +639,350 @@ fn start_without_a_usable_map_keeps_the_configured_model() {
         .is_some()));
     reaper.reaped = Some(pid);
 }
+
+/// Stop the node `pid` through the CLI and wait for it to go.
+fn stop_and_wait(home: &Home, reaper: &mut Reaper, pid: u32) {
+    home.run(&["stop"])
+        .ok()
+        .stdout_has("KwaaiNet daemon stopped");
+    assert!(
+        wait_for(SHUTDOWN, || !alive(pid)),
+        "the daemon outlived stop"
+    );
+    reaper.exited(pid);
+}
+
+/// Foreground `start` runs the node in its own process; Ctrl-C reaches its group.
+#[test]
+fn start_in_the_foreground_stops_cleanly_on_a_signal() {
+    use nix::sys::signal::{kill, killpg, Signal};
+    use nix::unistd::Pid;
+    use std::os::unix::process::CommandExt;
+    for (how, group, signal) in [
+        ("SIGINT to the group", true, Signal::SIGINT),
+        ("SIGTERM to the process", false, Signal::SIGTERM),
+    ] {
+        let home = Home::sealed();
+        let before = home.read("config.yaml");
+        std::fs::create_dir_all(home.file("logs")).unwrap();
+        let log = std::fs::File::create(home.file("logs/kwaainet.log")).unwrap();
+        home.assert_sealed();
+        let child = home
+            .cmd(&[
+                "start",
+                "--model",
+                "kwaai-test/no-such-model",
+                "--no-contribute",
+                "--grpc-port",
+                "0",
+            ])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .process_group(0)
+            .spawn()
+            .expect("spawn start");
+        let mut reaper = Reaper {
+            home: &home,
+            child: Some(child),
+            pids: vec![],
+            detached: false,
+            reaped: None,
+        };
+        let pid = reaper.child.as_ref().unwrap().id();
+        wait_until_running(&home, pid, 1);
+        assert!(
+            home.read("logs/kwaainet.log")
+                .contains("Starting KwaaiNet Node"),
+            "{how}: start printed no header"
+        );
+        assert!(
+            !home.file("run/start-args.json").exists(),
+            "{how}: a foreground start records no relaunch flags"
+        );
+
+        let target = Pid::from_raw(pid as i32);
+        if group {
+            killpg(target, signal).unwrap();
+        } else {
+            kill(target, signal).unwrap();
+        }
+        let mut child = reaper.child.take().unwrap();
+        assert!(
+            wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
+            "{how}: the node outlived the signal"
+        );
+        reaper.reaped = Some(pid);
+        assert!(child.wait().unwrap().success(), "{how}: a clean exit");
+        assert!(!home.pid_file().exists(), "{how}: PID file left behind");
+        assert!(!home.file("run/kwaainet.grpc").exists(), "{how}");
+        assert_eq!(home.read("config.yaml"), before, "{how}: config rewritten");
+    }
+}
+
+/// A PID file naming a dead process does not block a start; the flags given to
+/// start reach the node and never config.yaml.
+#[test]
+fn start_daemon_over_a_stale_pid_file_and_never_saves_its_flags() {
+    let home = Home::sealed();
+    let mut reaper = Reaper {
+        home: &home,
+        child: None,
+        pids: vec![],
+        detached: true,
+        reaped: None,
+    };
+    std::fs::create_dir_all(home.file("run")).unwrap();
+    std::fs::write(home.pid_file(), "2000000000").unwrap();
+    let before = home.read("config.yaml");
+
+    home.assert_sealed();
+    let out = home
+        .run(&[
+            "start",
+            "--daemon",
+            "--model",
+            "kwaai-test/no-such-model",
+            "--no-contribute",
+            "--grpc-port",
+            "0",
+            "--public-name",
+            "kwaai-test-flag",
+            "--blocks",
+            "3",
+        ])
+        .ok()
+        .stdout_has("Name:    kwaai-test-flag")
+        .stdout_has("Blocks:  3")
+        .stdout_has("KwaaiNet daemon started");
+    let pid = started_pid(&out.stdout);
+    reaper.pids.push(pid);
+    wait_until_running(&home, pid, 1);
+
+    assert_eq!(home.read("config.yaml"), before, "start saved a flag");
+    let recorded: serde_json::Value =
+        serde_json::from_str(&home.read("run/start-args.json")).unwrap();
+    assert_eq!(recorded["public_name"], "kwaai-test-flag");
+    assert_eq!(recorded["blocks"], 3);
+    assert_eq!(home.run(&["config", "--json"]).ok().json()["blocks"], 8);
+
+    // The node is up and logging where `logs` looks.
+    home.run(&["logs", "-n", "500"]).ok().stdout_has(RUNNING);
+
+    stop_and_wait(&home, &mut reaper, pid);
+    assert_eq!(home.read("config.yaml"), before, "stop saved a flag");
+}
+
+#[test]
+fn restart_with_no_node_and_no_start_args_starts_a_bare_daemon() {
+    let home = Home::sealed();
+    let mut reaper = Reaper {
+        home: &home,
+        child: None,
+        pids: vec![],
+        detached: true,
+        reaped: None,
+    };
+    let before = home.read("config.yaml");
+    home.assert_sealed();
+    let out = home
+        .run(&["restart"])
+        .ok()
+        .stdout_has("Restarting KwaaiNet Node")
+        .stdout_has("KwaaiNet daemon restarted");
+    let pid = started_pid(&out.stdout);
+    reaper.pids.push(pid);
+    wait_until_running(&home, pid, 1);
+
+    let argv: Vec<String> = cmdline(pid).into_iter().skip(1).collect();
+    assert_eq!(
+        argv,
+        ["run-node"],
+        "a relaunch with nothing recorded is bare"
+    );
+    let recorded: serde_json::Value =
+        serde_json::from_str(&home.read("run/start-args.json")).expect("start-args.json");
+    assert_eq!(recorded["no_contribute"], false);
+    assert!(recorded["model"].is_null());
+    assert_eq!(home.read("config.yaml"), before);
+
+    stop_and_wait(&home, &mut reaper, pid);
+}
+
+/// Pinned, not endorsed: a node started without `start --daemon` has no
+/// start-args.json, so restart and reconnect relaunch it without its flags.
+#[test]
+fn a_relaunch_of_a_node_without_start_args_drops_its_flags() {
+    for verb in ["restart", "reconnect"] {
+        let home = Home::sealed();
+        let mut reaper = Reaper {
+            home: &home,
+            child: Some(spawn_run_node(&home)),
+            pids: vec![],
+            detached: true,
+            reaped: None,
+        };
+        let first = reaper.child.as_ref().unwrap().id();
+        wait_until_running(&home, first, 1);
+        assert!(cmdline(first).iter().any(|a| a == "--no-contribute"));
+        assert!(!home.file("run/start-args.json").exists());
+
+        home.assert_sealed();
+        let out = home.run(&[verb]).ok();
+        let second = started_pid(&out.stdout);
+        reaper.pids.push(second);
+        let mut child = reaper.child.take().unwrap();
+        assert!(
+            wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
+            "{verb}: the old node outlived it"
+        );
+        reaper.reaped = Some(first);
+        wait_until_running(&home, second, 2);
+        let argv: Vec<String> = cmdline(second).into_iter().skip(1).collect();
+        assert_eq!(argv, ["run-node"], "{verb} kept the flags: update this pin");
+
+        stop_and_wait(&home, &mut reaper, second);
+    }
+}
+
+/// Reconnect is a restart that keeps the recorded flags and leaves them recorded.
+#[test]
+fn reconnect_relaunches_a_running_node_with_its_recorded_flags() {
+    let home = Home::sealed();
+    let mut reaper = Reaper {
+        home: &home,
+        child: None,
+        pids: vec![],
+        detached: true,
+        reaped: None,
+    };
+    let flags = [
+        "--model",
+        "kwaai-test/no-such-model",
+        "--no-contribute",
+        "--grpc-port",
+        "0",
+    ];
+    let mut argv = vec!["start", "--daemon"];
+    argv.extend(flags);
+    home.assert_sealed();
+    let first = started_pid(&home.run(&argv).ok().stdout);
+    reaper.pids.push(first);
+    wait_until_running(&home, first, 1);
+    let recorded = home.read("run/start-args.json");
+
+    home.assert_sealed();
+    let out = home
+        .run(&["reconnect"])
+        .ok()
+        .stdout_has("P2P Network Reconnection")
+        .stdout_has("Reconnecting to P2P network.");
+    let second = started_pid(&out.stdout);
+    reaper.pids.push(second);
+    assert_ne!(first, second);
+    assert!(
+        wait_for(SHUTDOWN, || !alive(first)),
+        "the old node outlived reconnect"
+    );
+    reaper.exited(first);
+    wait_until_running(&home, second, 2);
+    let given: Vec<String> = cmdline(second).into_iter().skip(1).collect();
+    for flag in flags {
+        assert!(given.iter().any(|a| a == flag), "lacks {flag}: {given:?}");
+    }
+    assert_eq!(home.read("run/start-args.json"), recorded);
+
+    stop_and_wait(&home, &mut reaper, second);
+}
+
+/// Against a sealed node with no peers. Pinned, not endorsed: every failure exits 0.
+#[test]
+fn p2p_commands_against_a_sealed_node() {
+    const ALPHA: &str = "12D3KooWQ8vrERR8bnPByEjjtqV6hTWehaf8TmK7qR1cUsyrPpfZ";
+    let home = Home::sealed();
+    let mut reaper = Reaper {
+        home: &home,
+        child: Some(spawn_run_node(&home)),
+        pids: vec![],
+        detached: false,
+        reaped: None,
+    };
+    let pid = reaper.child.as_ref().unwrap().id();
+    wait_until_running(&home, pid, 1);
+
+    let peer = home.run(&["identity", "--json", "show"]).ok().json()["peer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    home.run(&["p2p", "info"])
+        .ok()
+        .stdout_has("KwaaiNet P2P — Local Node Identity")
+        .stdout_has(&format!("Peer ID:  {peer}"))
+        .stdout_has("[direct] /ip4/127.0.0.1/tcp/");
+    support::assert_golden(
+        "p2p_peers_list_empty.txt",
+        &home.run(&["p2p", "peers", "list"]).ok().stdout,
+    );
+    support::assert_golden(
+        "p2p_peers_find_not_found.txt",
+        &home
+            .run(&["p2p", "peers", "find", ALPHA, "--timeout", "7"])
+            .ok()
+            .stdout,
+    );
+
+    let addr = format!("/ip4/127.0.0.1/tcp/1/p2p/{ALPHA}");
+    home.run(&["p2p", "peers", "connect", "--addr", &addr])
+        .ok()
+        .stdout_has(&format!("Multiaddr:   {addr}"))
+        .stderr_has("connect_peer failed");
+    home.run(&["p2p", "peers", "connect", "--addr", "notamultiaddr"])
+        .ok()
+        .stderr_has("--addr rejected: parse --addr as multiaddr");
+    home.run(&["p2p", "peers", "connect", "--peer", "bad"])
+        .ok()
+        .stderr_has("--peer is not a valid base58 peer ID");
+    home.run(&[
+        "p2p",
+        "peers",
+        "send",
+        "--peer",
+        ALPHA,
+        "--message",
+        "hi",
+        "--timeout",
+        "2",
+    ])
+    .ok()
+    .stdout_has("Payload: 2 bytes")
+    .stderr_has("call_unary_handler failed");
+    home.run(&[
+        "p2p",
+        "probe",
+        "--peer",
+        ALPHA,
+        "--count",
+        "1",
+        "--timeout",
+        "2",
+    ])
+    .ok()
+    .stdout_has("Calls:   1 (plus 1 warm-up, excluded)")
+    .stderr_has("could not reach the peer");
+
+    // Commands that read only local state answer the same with the node up.
+    home.run(&["shard", "status"])
+        .ok()
+        .stdout_has("Range:        [0, 8)");
+    home.run(&["vpk", "status"])
+        .ok()
+        .stdout_has("VPK:      Disabled");
+
+    home.run(&["stop"]).ok();
+    let mut child = reaper.child.take().unwrap();
+    assert!(wait_for(SHUTDOWN, || child
+        .try_wait()
+        .ok()
+        .flatten()
+        .is_some()));
+    reaper.reaped = Some(pid);
+}
