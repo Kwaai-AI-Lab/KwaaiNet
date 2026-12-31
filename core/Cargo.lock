@@ -2955,69 +2955,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kwaai-compression"
-version = "0.7.7"
-dependencies = [
- "bincode",
- "candle-core",
- "criterion",
- "half",
- "serde",
- "thiserror 1.0.69",
- "tracing",
-]
-
-[[package]]
-name = "kwaai-core"
-version = "0.7.7"
-dependencies = [
- "async-trait",
- "bincode",
- "candle-core",
- "chrono",
- "futures",
- "hex",
- "kwaai-compression",
- "kwaai-distributed",
- "kwaai-hivemind-dht",
- "kwaai-inference",
- "kwaai-p2p",
- "libp2p",
- "prost 0.12.6",
- "reqwest",
- "rmp-serde",
- "rmpv",
- "serde",
- "serde_json",
- "sha1",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "kwaai-distributed"
-version = "0.7.7"
-dependencies = [
- "anyhow",
- "async-trait",
- "bincode",
- "candle-core",
- "candle-nn",
- "futures",
- "half",
- "kwaai-compression",
- "kwaai-inference",
- "kwaai-p2p",
- "serde",
- "thiserror 1.0.69",
- "tokio",
- "tokio-test",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "kwaai-hivemind-dht"
 version = "0.7.7"
 dependencies = [
