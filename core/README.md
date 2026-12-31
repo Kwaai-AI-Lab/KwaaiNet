@@ -129,12 +129,9 @@ core/
 │   ├── kwaai-hivemind-dht/  # Hivemind/Petals DHT protocol
 │   ├── kwaai-rpc/           # Shared RPC types
 │   ├── kwaai-inference/     # ML inference engine (Candle, block sharding)
-│   ├── kwaai-distributed/   # Distributed ML (MoE, gradient averaging)
-│   ├── kwaai-compression/   # Gradient compression (8-bit quantization)
 │   ├── kwaai-wasm/          # Browser WASM bindings (scaffold)
 │   ├── kwaai-network-tests/ # Cross-crate network integration tests
 │   └── summit-server/       # Summit registration/attestation service
-├── examples/                # Runnable examples
 └── tests/                   # Integration tests
 ```
 
@@ -177,19 +174,6 @@ ML inference using Candle:
 - Per-block KV-cache with session management
 - Multi-device: CPU, CUDA, Metal
 
-### kwaai-distributed
-
-Distributed ML operations:
-- Mixture of Experts (MoE) with TopK routing
-- Decentralised parameter averaging
-- Fault-tolerant expert routing
-
-### kwaai-compression
-
-Communication optimisation:
-- Blockwise 8-bit quantisation (~4x compression)
-- Sparse gradient compression (Top-K selection)
-
 ## Building
 
 ```bash
@@ -210,11 +194,6 @@ cargo test
 # Lint
 cargo clippy
 ```
-
-## Documentation
-
-- [Two-Machine Test](examples/TWO_MACHINE_TEST.md)
-- [Examples README](examples/README.md)
 
 ## License
 

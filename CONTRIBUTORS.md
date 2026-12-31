@@ -32,8 +32,8 @@ The following areas need contributors. Pick what interests you and open a PR or 
 > What is **not yet implemented** is true Petals-style distributed block sharding.
 > Each node currently runs the full model independently. The `start_block`/`end_block`
 > fields in DHT announcements are metadata only — no activation tensors are exchanged
-> between nodes. The `forward()` method in `engine.rs` returns an error stub and the
-> `kwaai-distributed` MoE routing returns input unchanged. The items below are needed
+> between nodes. The `forward()` method in `engine.rs` returns an error stub and there
+> is no MoE routing. The items below are needed
 > to close that gap.
 
 **Model loading**
@@ -91,11 +91,10 @@ The following areas need contributors. Pick what interests you and open a PR or 
       next node in the block chain; discover the next node from the DHT block registry
 - [ ] **Client-side coordinator** — logic to find which nodes hold which blocks for a given
       model (via DHT lookup), chain the RPC calls in order, and reassemble the final logits
-      for sampling; lives in `kwaai-distributed/src/coordinator.rs`
+      for sampling
 - [ ] **Session management** — track in-flight inference sessions (sequence length, KV cache
       state) across the multi-node chain; handle node dropout / re-routing mid-sequence
-- [ ] **Real MoE expert routing** — replace the uniform stub in `kwaai-distributed/src/moe.rs`
-      with real softmax + top-k gating and remote expert calls via P2P for MoE models
+- [ ] **Real MoE expert routing** — real softmax + top-k gating and remote expert calls via P2P for MoE models
       (e.g. Mixtral)
 - [ ] **End-to-end test** — two-node integration test on localhost: node A serves blocks 0–3,
       node B serves blocks 4–7, client sends a prompt and receives correct output

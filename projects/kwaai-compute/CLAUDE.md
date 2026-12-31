@@ -12,8 +12,6 @@ or the RAG knowledge layer (kwaai-knowledge).
 | Crate | Path | Description |
 |-------|------|-------------|
 | `kwaai-inference` | `core/crates/kwaai-inference/` | CandelEngine, shard logic, model loading |
-| `kwaai-compression` | `core/crates/kwaai-compression/` | Weight compression utilities |
-| `kwaai-distributed` | `core/crates/kwaai-distributed/` | Distributed coordination |
 
 CLI entry points in `core/crates/kwaai-cli/src/`:
 - `shard_cmd.rs` — `kwaainet shard serve/run/status/chain`
@@ -50,8 +48,8 @@ kwaainet shard chain --total-blocks 32
 ## Build & test
 
 ```bash
-# Build inference crates
-cargo build -p kwaai-inference -p kwaai-compression
+# Build the inference crate
+cargo build -p kwaai-inference
 
 # Build the full binary (includes shard commands)
 cargo build -p kwaainet

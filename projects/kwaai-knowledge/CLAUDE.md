@@ -154,7 +154,7 @@ kwaainet rag dream --kb D6 --query "Tell me about Walied Rassool"
   narrow LLM pass verifies the middle. Use that (`--relation-threshold-high`)
   or seed YAML, not the naive path.
 - Do not change chunk size away from 100w without re-running Phase 2 experiments
-- Do not use `cargo build -p kwaai-core` to test CLI changes — the binary is `-p kwaainet`
+- To test CLI changes, build the binary with `cargo build -p kwaainet`
 - Do not skip `codesign -s - --force ~/.cargo/bin/kwaainet` after installing on macOS 26+
 
 ## Vocabulary
