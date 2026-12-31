@@ -827,7 +827,10 @@ fn a_relaunch_of_a_node_without_start_args_drops_its_flags() {
         assert!(!home.file("run/start-args.json").exists());
 
         home.assert_sealed();
-        let out = home.run(&[verb]).ok();
+        // No PATH: had the node died, reconnect would restart a real installed service.
+        let mut cmd = home.cmd(&[verb]);
+        cmd.env("PATH", home.file("no-tools"));
+        let out = home.run_cmd(cmd, &[verb]).ok();
         let second = started_pid(&out.stdout);
         reaper.pids.push(second);
         let mut child = reaper.child.take().unwrap();

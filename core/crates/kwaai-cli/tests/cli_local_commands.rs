@@ -147,6 +147,14 @@ fn logs_follow_prints_the_tail_then_what_is_appended() {
     use std::io::{BufRead, Write};
     let home = Home::sealed();
     with_log(&home, "kwaainet.log", 5);
+    /// Kills `logs --follow`, which never exits by itself, even if the test panics.
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     let mut child = home
         .cmd(&["logs", "--follow", "-n", "2"])
         .stdout(std::process::Stdio::piped())
@@ -154,6 +162,7 @@ fn logs_follow_prints_the_tail_then_what_is_appended() {
         .spawn()
         .expect("spawn logs --follow");
     let stdout = child.stdout.take().unwrap();
+    let child = Kill(child);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stdout)
@@ -171,8 +180,7 @@ fn logs_follow_prints_the_tail_then_what_is_appended() {
         .unwrap();
     writeln!(log, "appended while following").unwrap();
     let appended = next();
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     assert_eq!(
         (first.0.as_deref(), first.1.as_deref()),
         (Ok("kwaainet.log line 4"), Ok("kwaainet.log line 5"))
@@ -486,6 +494,7 @@ fn reconnect_without_a_node_restarts_a_running_service() {
 
 // ── shard (no node) ──────────────────────────────────────────────────────────
 
+/// Pinned, not endorsed: the hint names `config --set`, a flag that does not exist.
 #[test]
 fn shard_status_prints_the_configured_range() {
     let home = Home::sealed();
@@ -641,6 +650,8 @@ fn shard_download_reports_an_unreachable_hub() {
     );
 }
 
+/// Pinned, not endorsed: the block count is the configured model's (32), not the
+/// requested model's, which is never asked for its size.
 #[test]
 fn shard_download_of_a_block_range_names_the_range_first() {
     let home = Home::sealed();
@@ -743,7 +754,6 @@ fn storage_commands_before_init() {
 }
 
 /// A port nothing listens on: bound, then released.
-#[cfg(feature = "storage")]
 fn closed_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -874,11 +884,20 @@ fn vpk_status_follows_enable_and_disable() {
         .ok()
         .stdout_has("VPK:      Disabled")
         .stdout_has("Enable with: kwaainet vpk enable --mode both");
-    home.run(&["vpk", "enable", "--mode", "both", "--port", "7502"])
+    let port = closed_port().to_string();
+    home.run(&["vpk", "enable", "--mode", "both", "--port", &port])
         .ok();
-    let out = home.run(&["vpk", "status"]).ok();
-    assert!(!out.stdout.contains("Disabled"), "{}", out.stdout);
-    assert!(out.stdout.contains("both"), "{}", out.stdout);
+    home.run(&["vpk", "status"])
+        .ok()
+        .stdout_has("VPK:      Enabled")
+        .stdout_has("Mode:     both")
+        .stdout_has(&format!("Port:     {port} (local health check)"))
+        .stdout_has("Local VPK: 🔴 unreachable")
+        .stdout_has(&format!("VPK not responding on port {port}"));
+    home.run(&["vpk", "disable"]).ok();
+    home.run(&["vpk", "status"])
+        .ok()
+        .stdout_has("VPK:      Disabled");
 }
 
 #[test]
@@ -959,6 +978,9 @@ fn reputation_list_matches_the_golden_file() {
 
 // ── identity ─────────────────────────────────────────────────────────────────
 
+/// Unix only: the credential store is under the profile directory, which Windows
+/// finds without reading HOME, so this would open the developer's real one.
+#[cfg(unix)]
 #[test]
 fn identity_show_text_and_json_agree() {
     let home = Home::sealed();
@@ -995,6 +1017,9 @@ fn identity_vc_commands_report_a_missing_file() {
         .stderr_has("reading VC file");
 }
 
+/// Unix only: the credential store is under the profile directory, which Windows
+/// finds without reading HOME, so this would open the developer's real one.
+#[cfg(unix)]
 #[test]
 fn identity_vc_commands_reject_a_file_that_is_not_a_credential() {
     let home = Home::sealed();
@@ -1022,6 +1047,9 @@ fn identity_sign_binding_needs_an_existing_key() {
     assert!(!home.file("identity.key").exists());
 }
 
+/// Unix only: the credential store is under the profile directory, which Windows
+/// finds without reading HOME, so this would open the developer's real one.
+#[cfg(unix)]
 #[test]
 fn identity_sign_binding_signs_a_summit_request() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -1082,7 +1110,9 @@ fn identity_credential_store_ignores_kwaainet_home() {
     assert!(!user.join(".kwaainet/identity.key").exists());
 }
 
-/// Pinned, not endorsed: `--json` is accepted for every subcommand but only `show` uses it.
+/// Pinned, not endorsed: `--json` is accepted for every subcommand but only `show`
+/// uses it. Unix only, as the credential-store tests above.
+#[cfg(unix)]
 #[test]
 fn identity_list_vcs_ignores_json() {
     let home = Home::sealed();
