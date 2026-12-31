@@ -16,7 +16,14 @@ pub trait ServiceManager {
     fn install(&self) -> Result<()>;
     fn uninstall(&self) -> Result<()>;
     fn status(&self) -> ServiceStatus;
+    /// Also starts a service that was stopped.
     fn restart(&self) -> Result<()>;
+
+    /// Stop the node and keep it stopped until the next login or
+    /// [`Self::restart`]. Returns once it is gone.
+    fn stop(&self) -> Result<()> {
+        anyhow::bail!("Service management not supported on this platform")
+    }
 
     /// Is process `pid` the node this service runs?
     fn manages(&self, _pid: u32) -> bool {
@@ -41,10 +48,46 @@ pub trait ServiceManager {
     }
 }
 
-/// Is the node this service's to restart? Either it runs it (`node`), or it
-/// would start one the moment that node stopped.
-pub fn owns_node(svc: &dyn ServiceManager, node: Option<u32>) -> bool {
-    node.is_some_and(|pid| svc.manages(pid)) || svc.is_waiting()
+/// Is this home's node the service's to stop and restart? `node` is the PID in
+/// its PID file, if alive; `home_in_use` says whether anything holds its lock.
+pub fn owns_node(
+    svc: &dyn ServiceManager,
+    node: Option<u32>,
+    home_in_use: impl FnOnce() -> bool,
+) -> bool {
+    // Longer than a node takes to start and be refused the instance lock.
+    const REFUSAL: Duration = Duration::from_secs(2);
+
+    // It would start one the moment the node there is stopped.
+    if svc.is_waiting() {
+        return true;
+    }
+    match node {
+        Some(pid) if svc.manages(pid) => true,
+        // Its process is another home's node, or one about to be refused here.
+        Some(_) if svc.status().running => {
+            std::thread::sleep(REFUSAL);
+            svc.is_waiting()
+        }
+        Some(_) => false,
+        // A node that lost its PID file. The lock tells it from another home's.
+        None => svc.status().running && home_in_use(),
+    }
+}
+
+/// Why the plain daemon `node` can't be handed to the service, if it can't:
+/// it has flags of its own, `--no-contribute` perhaps, and the service has none.
+pub fn flags_in_the_way(svc: &dyn ServiceManager, node: Option<u32>) -> Option<String> {
+    node.filter(|&pid| !svc.manages(pid))?;
+    let flags = crate::daemon::DaemonManager::read_start_args().to_argv();
+    (!flags.is_empty()).then(|| {
+        format!(
+            "the node was started with `{0}`, which the auto-start service waiting to run it \
+             would ignore. It was left running. To restart it, run `kwaainet stop`, then \
+             `kwaainet start --daemon {0}`",
+            flags.join(" ")
+        )
+    })
 }
 
 /// After an update: point the service at the binary that was installed, if it
@@ -79,46 +122,76 @@ pub fn follow_update(
     Ok(false)
 }
 
+/// Stop the node of a service that [`owns_node`], and the service with it:
+/// signalled directly, the node would be started again.
+pub fn stop_node(svc: &dyn ServiceManager) -> Result<()> {
+    svc.stop()?;
+    let node = crate::daemon::DaemonManager::new();
+    // The service may only have been waiting for a plain daemon to go.
+    if node.is_running() {
+        node.stop_process()?;
+    }
+    node.remove_pid(); // left behind by a node that had to be killed
+    Ok(())
+}
+
 /// Restart the node through the service that owns it, and wait until the
-/// service's node is up and is the installed binary.
-pub async fn restart_updated_node(
+/// service's node is up. Returns its PID. If it does not come up, a plain
+/// daemon it was to replace is started again, from `binary`.
+pub async fn restart_node(
     svc: &dyn ServiceManager,
     old_node: Option<u32>,
-    installed: &Path,
-) -> Result<()> {
+    binary: &Path,
+) -> Result<u32> {
     const START_TIMEOUT: Duration = Duration::from_secs(60);
     const SETTLE: Duration = Duration::from_secs(2);
 
     let node = crate::daemon::DaemonManager::new();
     // A plain daemon would keep the service's node out.
     let plain_daemon = old_node.is_some_and(|pid| !svc.manages(pid));
+    if let Some(why) = flags_in_the_way(svc, old_node) {
+        anyhow::bail!(why);
+    }
     if plain_daemon {
         node.stop_process()?;
     }
-    svc.restart()?;
+    let started = svc.restart();
     // The PID file is written only once the instance lock is held.
     let new_node = || {
         node.read_pid()
             .filter(|&pid| Some(pid) != old_node && svc.manages(pid))
     };
     let deadline = std::time::Instant::now() + START_TIMEOUT;
-    while std::time::Instant::now() < deadline {
+    while started.is_ok() && std::time::Instant::now() < deadline {
         if let Some(pid) = new_node() {
             // One that dies at start-up is not a restart.
             tokio::time::sleep(SETTLE).await;
             if new_node() == Some(pid) {
-                return check_binary(pid, installed);
+                return Ok(pid);
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    let failure = started
+        .err()
+        .unwrap_or_else(|| anyhow::anyhow!("its node did not come up within {START_TIMEOUT:?}"));
     // A service that cannot run a node must not cost the user the one they had.
     if plain_daemon {
-        crate::updater::relaunch(installed, &crate::daemon::DaemonManager::relaunch_args())
-            .context("the service's node did not come up, nor did the daemon it replaced")?;
-        anyhow::bail!("its node did not come up within {START_TIMEOUT:?}, so the daemon that was running was started again");
+        crate::updater::relaunch(binary, &crate::daemon::DaemonManager::relaunch_args())
+            .with_context(|| format!("{failure:#}, nor could the daemon it replaced be started"))?;
+        return Err(failure.context("the daemon that was running was started again"));
     }
-    anyhow::bail!("the node did not come up within {START_TIMEOUT:?}")
+    Err(failure)
+}
+
+/// [`restart_node`] after an update: the new node must be the `installed` binary.
+pub async fn restart_updated_node(
+    svc: &dyn ServiceManager,
+    old_node: Option<u32>,
+    installed: &Path,
+) -> Result<()> {
+    let pid = restart_node(svc, old_node, installed).await?;
+    check_binary(pid, installed)
 }
 
 /// Fails unless process `pid` runs `installed`.
@@ -226,6 +299,14 @@ struct LaunchdManager;
 
 #[cfg(target_os = "macos")]
 impl LaunchdManager {
+    /// `launchctl load` or `unload` of our plist.
+    fn launchctl(verb: &str) -> Result<std::process::Output> {
+        std::process::Command::new("launchctl")
+            .args([verb, &Self::plist_path().to_string_lossy()])
+            .output()
+            .with_context(|| format!("launchctl {verb}"))
+    }
+
     /// `launchctl list` for our label, or `None` when it is not loaded.
     fn listing() -> Option<String> {
         let out = std::process::Command::new("launchctl")
@@ -331,29 +412,35 @@ impl ServiceManager for LaunchdManager {
     }
 
     fn restart(&self) -> Result<()> {
-        // Longer than launchd gives a job to exit before killing it.
-        const UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+        // `load` is refused while the old job is still on its way out.
+        self.stop()?;
         let path = Self::plist_path();
-        let launchctl = |verb: &str| {
-            std::process::Command::new("launchctl")
-                .args([verb, &path.to_string_lossy()])
-                .output()
-                .with_context(|| format!("launchctl {verb}"))
-        };
-        launchctl("unload")?;
-        // `load` is refused while the old job is still on its way out, and
+        let out = Self::launchctl("load")?;
         // launchctl exits 0 either way: look instead.
-        let deadline = std::time::Instant::now() + UNLOAD_TIMEOUT;
-        while Self::listing().is_some() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        let out = launchctl("load")?;
         if Self::listing().is_none() {
             anyhow::bail!(
                 "launchd did not load {}: {}",
                 path.display(),
                 String::from_utf8_lossy(&out.stderr).trim()
             );
+        }
+        Ok(())
+    }
+
+    /// Unloaded, not disabled: launchd loads it again at the next login.
+    fn stop(&self) -> Result<()> {
+        // Longer than launchd gives a job to exit before killing it.
+        const UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+        let out = Self::launchctl("unload")?;
+        let deadline = std::time::Instant::now() + UNLOAD_TIMEOUT;
+        while Self::listing().is_some() {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "launchd did not unload {}: {}",
+                Self::plist_path().display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            std::thread::sleep(Duration::from_millis(200));
         }
         Ok(())
     }
@@ -384,6 +471,17 @@ struct SystemdManager;
 
 #[cfg(target_os = "linux")]
 impl SystemdManager {
+    fn systemctl(args: &[&str]) -> Result<()> {
+        let command = format!("systemctl --user {}", args.join(" "));
+        let status = std::process::Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .status()
+            .with_context(|| command.clone())?;
+        anyhow::ensure!(status.success(), "{command}: {status}");
+        Ok(())
+    }
+
     fn unit_path() -> PathBuf {
         let home = std::env::var("HOME").unwrap_or_default();
         PathBuf::from(home).join(".config/systemd/user/kwaainet.service")
@@ -449,15 +547,11 @@ impl ServiceManager for SystemdManager {
     }
 
     fn restart(&self) -> Result<()> {
-        let status = std::process::Command::new("systemctl")
-            .args(["--user", "restart", "kwaainet"])
-            .status()
-            .context("systemctl --user restart kwaainet")?;
-        anyhow::ensure!(
-            status.success(),
-            "systemctl --user restart kwaainet: {status}"
-        );
-        Ok(())
+        Self::systemctl(&["restart", "kwaainet"])
+    }
+
+    fn stop(&self) -> Result<()> {
+        Self::systemctl(&["stop", "kwaainet"])
     }
 
     fn manages(&self, pid: u32) -> bool {
@@ -480,12 +574,7 @@ impl ServiceManager for SystemdManager {
     /// The reload is what makes `Restart=always` use the new path.
     fn set_program(&self, program: &Path) -> Result<()> {
         write_program(&Self::unit_path(), unit_program, program)?;
-        let status = std::process::Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .status()
-            .context("systemctl --user daemon-reload")?;
-        anyhow::ensure!(status.success(), "systemctl --user daemon-reload: {status}");
-        Ok(())
+        Self::systemctl(&["daemon-reload"])
     }
 }
 
@@ -520,15 +609,18 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// A service file naming this binary, running node 7 unless `waiting`.
+    /// A service file naming this binary, running node 7 unless `waiting` or
+    /// `stopped`.
     struct Fake {
         program: RefCell<Option<PathBuf>>,
         waiting: bool,
+        stopped: bool,
     }
     fn fake(program: Option<&str>) -> Fake {
         Fake {
             program: RefCell::new(program.map(PathBuf::from)),
             waiting: false,
+            stopped: false,
         }
     }
     impl ServiceManager for Fake {
@@ -539,7 +631,12 @@ mod tests {
             unreachable!()
         }
         fn status(&self) -> ServiceStatus {
-            unreachable!()
+            ServiceStatus {
+                installed: true,
+                loaded: !self.stopped,
+                running: !self.stopped,
+                pid: None,
+            }
         }
         fn restart(&self) -> Result<()> {
             unreachable!()
@@ -552,7 +649,7 @@ mod tests {
             Ok(())
         }
         fn manages(&self, pid: u32) -> bool {
-            !self.waiting && pid == 7
+            !self.waiting && !self.stopped && pid == 7
         }
         fn is_waiting(&self) -> bool {
             self.waiting
@@ -591,14 +688,31 @@ mod tests {
     }
 
     #[test]
-    fn a_service_waiting_for_the_lock_owns_the_next_node() {
-        let mut svc = fake(None);
-        assert!(owns_node(&svc, Some(7)));
-        assert!(!owns_node(&svc, Some(8)));
-        assert!(!owns_node(&svc, None));
-        svc.waiting = true;
-        assert!(owns_node(&svc, Some(8)));
-        assert!(owns_node(&svc, None));
+    fn which_nodes_are_the_services() {
+        let (running, mut waiting, mut stopped) = (fake(None), fake(None), fake(None));
+        waiting.waiting = true;
+        stopped.stopped = true;
+        // the PID file's node, is this home's lock held => the service's?
+        for (svc, node, home_in_use, ours) in [
+            (&running, Some(7), true, true),
+            (&running, Some(8), true, false),
+            // #414: its PID file was removed.
+            (&running, None, true, true),
+            // The service runs another home's node, and none runs here.
+            (&running, None, false, false),
+            (&waiting, Some(8), true, true),
+            (&waiting, None, false, true),
+            (&stopped, Some(8), true, false),
+            (&stopped, None, true, false),
+        ] {
+            assert_eq!(
+                owns_node(svc, node, || home_in_use),
+                ours,
+                "waiting {} stopped {} {node:?} {home_in_use}",
+                svc.waiting,
+                svc.stopped
+            );
+        }
     }
 
     #[test]

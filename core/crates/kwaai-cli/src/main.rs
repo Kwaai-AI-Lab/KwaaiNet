@@ -147,6 +147,25 @@ async fn launch_daemon(
     Ok(())
 }
 
+/// Restart the node through launchd or systemd if a service there owns it: a
+/// daemon of our own would lose the instance lock to the service's node.
+/// Returns false, having done nothing, if none does.
+async fn restart_through_service(old_node: Option<u32>) -> Result<bool> {
+    let svc = service::get_service_manager();
+    if !service::owns_node(&*svc, old_node, || DaemonManager::new().home_in_use()) {
+        return Ok(false);
+    }
+    let binary = std::env::current_exe().context("finding own executable")?;
+    let pid = service::restart_node(&*svc, old_node, &binary)
+        .await
+        .context("restarting through the auto-start service")?;
+    print_success(&format!(
+        "Node restarted by its auto-start service (PID {pid})"
+    ));
+    print_separator();
+    Ok(true)
+}
+
 /// Children a pre-supervision binary spawned detached, or that outlived a
 /// SIGKILLed daemon before the parent watch noticed. Normally there are none.
 /// Returns whether it stopped any.
@@ -371,10 +390,20 @@ async fn main() -> Result<()> {
             print_box_header("🛑 Stopping KwaaiNet Node");
             // The daemon stops its own children on the way down. Stopping
             // them first would only have the supervisor restart them.
-            let daemon = mgr.stop_process();
-            if daemon.is_ok() {
-                print_success("KwaaiNet daemon stopped");
-            }
+            let svc = service::get_service_manager();
+            let daemon = if service::owns_node(&*svc, mgr.running_pid(), || mgr.home_in_use()) {
+                service::stop_node(&*svc)?;
+                print_success("KwaaiNet and its auto-start service stopped");
+                print_info("The service starts again at your next login.");
+                print_info("Start it now: kwaainet service restart");
+                Ok(())
+            } else {
+                let daemon = mgr.stop_process();
+                if daemon.is_ok() {
+                    print_success("KwaaiNet daemon stopped");
+                }
+                daemon
+            };
             DaemonManager::remove_start_args();
             // Orphans can outlive the daemon's PID file, so "no daemon" is
             // an error only when there was nothing else to stop either.
@@ -394,11 +423,14 @@ async fn main() -> Result<()> {
             // Daemon first (it takes its children with it), then any orphans
             // an older binary left behind, so the new daemon's children do
             // not hit port-in-use guards.
-            let was_running = mgr.is_running();
-            if was_running {
+            let old_node = mgr.running_pid();
+            if restart_through_service(old_node).await? {
+                return Ok(());
+            }
+            if old_node.is_some() {
                 mgr.stop_process()?;
             }
-            stop_orphaned_children(was_running);
+            stop_orphaned_children(old_node.is_some());
 
             // The same instance: config.yaml plus the flags it was started with.
             let overrides = DaemonManager::read_start_args();
@@ -486,7 +518,7 @@ async fn main() -> Result<()> {
                         println!("  🟢 Storage: Running (PID {}, port {})", storage_pid, port);
                     } else {
                         println!("  🔴 Storage: Not running");
-                        print_info("Restart node: kwaainet stop && kwaainet start --daemon");
+                        print_info("Restart node: kwaainet restart");
                     }
                 }
 
@@ -754,7 +786,11 @@ async fn main() -> Result<()> {
         Command::Reconnect => {
             print_box_header("🔄 P2P Network Reconnection");
             let mgr = DaemonManager::new();
-            if mgr.is_running() {
+            let old_node = mgr.running_pid();
+            if restart_through_service(old_node).await? {
+                return Ok(());
+            }
+            if old_node.is_some() {
                 mgr.stop_process()?;
                 let pid =
                     DaemonManager::spawn_daemon_child(&DaemonManager::read_start_args().to_argv())?;
@@ -890,8 +926,8 @@ async fn main() -> Result<()> {
                         // runs on instead, and the service restarts it after.
                         let svc = service::get_service_manager();
                         let node = DaemonManager::new();
-                        let old_node = node.read_pid().filter(|_| node.is_running());
-                        let by_service = service::owns_node(&*svc, old_node);
+                        let old_node = node.running_pid();
+                        let by_service = service::owns_node(&*svc, old_node, || node.home_in_use());
 
                         // Gracefully stop tracked services so the daemon can
                         // unannounce from DHT before the binary swap.
@@ -949,6 +985,7 @@ async fn main() -> Result<()> {
                         match outcome {
                             Ok(installed) => {
                                 let stale = updater::stale_binary_warning(&current_bin, &installed);
+                                let flags = service::flags_in_the_way(&*svc, old_node);
                                 // A bare `kwaainet` can still be the old copy.
                                 let command = match stale {
                                     Some(_) => installed.display().to_string(),
@@ -959,6 +996,13 @@ async fn main() -> Result<()> {
                                         print_warning(&format!(
                                             "v{} is installed, but the node was not restarted.",
                                             info.version
+                                        ))
+                                    }
+                                    None if by_service && flags.is_some() => {
+                                        print_warning(&format!(
+                                            "v{} is installed, but the running node is still the old version: {}.",
+                                            info.version,
+                                            flags.unwrap_or_default()
                                         ))
                                     }
                                     None if by_service => {
