@@ -169,7 +169,11 @@ impl UpdateChecker {
     /// Download and install the update for this platform.
     /// `version` is the target version string (e.g. "0.4.13"), used to build
     /// version-specific archive URLs so we don't have to re-resolve "latest".
-    pub async fn install_update(&self, version: &str) -> Result<()> {
+    ///
+    /// Returns the binary it installed. Restart exactly that one: it is not
+    /// always `current_exe()` (see the fallback in [`choose_install_dir`]), nor
+    /// the first `kwaainet` on `PATH`.
+    pub async fn install_update(&self, version: &str) -> Result<PathBuf> {
         #[cfg(unix)]
         {
             // On Linux, prefer the CUDA-enabled binary for NVIDIA GPU machines,
@@ -184,7 +188,7 @@ impl UpdateChecker {
                 return self.install_cuda_linux(version).await;
             }
 
-            self.install_cpu_linux(version).await?;
+            self.install_cpu_linux(version).await
         }
 
         #[cfg(windows)]
@@ -338,12 +342,11 @@ impl UpdateChecker {
             let _ = std::fs::remove_dir_all(&tmp);
             installed?;
             // kwaainet.exe.old intentionally kept for manual rollback.
+            Ok(kwaainet_exe)
         }
 
         #[cfg(not(any(unix, windows)))]
         anyhow::bail!("Self-update is not supported on this platform");
-
-        Ok(())
     }
 
     /// Install the CPU build for this exact target from the versioned
@@ -351,7 +354,7 @@ impl UpdateChecker {
     /// the archive is extracted in-process and only the `kwaainet` binary
     /// is kept).
     #[cfg(unix)]
-    async fn install_cpu_linux(&self, version: &str) -> Result<()> {
+    async fn install_cpu_linux(&self, version: &str) -> Result<PathBuf> {
         let install_dir = linux_install_dir()?;
         let triple = current_target_triple();
         println!("  Downloading kwaainet v{version} ({triple})…");
@@ -371,23 +374,21 @@ impl UpdateChecker {
         drop(work);
         installed?;
 
+        let path = install_dir.join("kwaainet");
         // macOS 26+ kills unsigned binaries even after quarantine removal.
         #[cfg(target_os = "macos")]
-        {
-            let path = install_dir.join("kwaainet");
-            if path.exists() {
-                let _ = std::process::Command::new("xattr")
-                    .args(["-d", "com.apple.quarantine"])
-                    .arg(&path)
-                    .output();
-                let _ = std::process::Command::new("codesign")
-                    .args(["-s", "-", "--force"])
-                    .arg(&path)
-                    .output();
-            }
+        if path.exists() {
+            let _ = std::process::Command::new("xattr")
+                .args(["-d", "com.apple.quarantine"])
+                .arg(&path)
+                .output();
+            let _ = std::process::Command::new("codesign")
+                .args(["-s", "-", "--force"])
+                .arg(&path)
+                .output();
         }
 
-        Ok(())
+        Ok(path)
     }
 
     /// Download and install the CUDA-enabled Linux binary directly.
@@ -399,7 +400,7 @@ impl UpdateChecker {
     /// started: before #240 the archive had no libraries, and a host without a
     /// system CUDA 12 toolkit was updated into a binary that could not run.
     #[cfg(all(unix, not(target_os = "macos")))]
-    async fn install_cuda_linux(&self, version: &str) -> Result<()> {
+    async fn install_cuda_linux(&self, version: &str) -> Result<PathBuf> {
         let install_dir = linux_install_dir()?;
         debug!("CUDA install dir: {}", install_dir.display());
 
@@ -411,7 +412,6 @@ impl UpdateChecker {
             .iter()
             .all(|lib| install_dir.join(lib).exists());
         let archives = linux_cuda_archives(version, runtime_beside);
-        let mut published = false;
         let mut failures: Vec<String> = Vec::new();
         for (i, archive_url) in archives.iter().enumerate() {
             let available = client
@@ -423,12 +423,11 @@ impl UpdateChecker {
             if !available {
                 continue;
             }
-            published = true;
             match self
                 .fetch_cuda_linux(version, archive_url, &install_dir)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(install_dir.join("kwaainet")),
                 Err(e) => {
                     if ensure_not_cancelled(&CANCEL_UPDATE).is_err() {
                         return Err(e);
@@ -447,15 +446,14 @@ impl UpdateChecker {
              unchanged: {}",
             failures.join("; then ")
         );
-        anyhow::ensure!(
-            published,
+        // Every published archive either installed or left a failure above.
+        anyhow::bail!(
             "NVIDIA GPU detected but the CUDA build for v{version} isn't published yet \
              (CI takes ~90 min after release).\n\
              Update skipped — your current GPU-enabled binary is unchanged.\n\
              Try again in ~1 hour or watch: \
              https://github.com/Kwaai-AI-Lab/KwaaiNet/releases/tag/v{version}"
-        );
-        Ok(())
+        )
     }
 
     /// Download one Linux CUDA archive, check that its binary starts, and only
@@ -739,16 +737,22 @@ pub(crate) fn current_target_triple() -> String {
 /// which could leave the running binary stale in front of it on `PATH`.
 #[cfg(unix)]
 fn linux_install_dir() -> Result<std::path::PathBuf> {
-    let candidate = current_exe_path()
+    choose_install_dir(current_exe_path(), dirs::home_dir())
+}
+
+/// [`linux_install_dir`] with its inputs passed in, so tests can drive the
+/// fallback.
+#[cfg(unix)]
+fn choose_install_dir(exe: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf> {
+    let cargo_bin = home.map(|h| h.join(".cargo/bin"));
+    let candidate = exe
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cargo/bin")))
+        .or_else(|| cargo_bin.clone())
         .context("Cannot determine install directory")?;
     if dir_is_writable(&candidate) {
         return Ok(candidate);
     }
-    let fallback = dirs::home_dir()
-        .map(|h| h.join(".cargo/bin"))
-        .context("Cannot determine fallback install directory")?;
+    let fallback = cargo_bin.context("Cannot determine fallback install directory")?;
     if candidate != fallback {
         println!(
             "  ⚠  {} is not writable — installing to {} instead.",
@@ -1139,6 +1143,60 @@ fn backup_path(install_dir: &std::path::Path) -> Result<std::path::PathBuf> {
         install_dir.display(),
         canonical.display()
     )
+}
+
+/// An update that is on disk and waiting for the node to restart into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledUpdate {
+    pub version: String,
+    /// The binary [`UpdateChecker::install_update`] installed.
+    pub bin: PathBuf,
+}
+
+/// Start `bin` detached from this process's terminal. The restart after an
+/// update, manual or automatic, on every platform.
+pub fn relaunch(bin: &std::path::Path, args: &[String]) -> std::io::Result<std::process::Child> {
+    std::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+}
+
+/// Restart the node after `kwaainet update`: from the binary that was
+/// installed, or from the running one when nothing was.
+pub fn relaunch_after_update(
+    outcome: &Result<PathBuf>,
+    running: &std::path::Path,
+    args: &[String],
+) -> std::io::Result<std::process::Child> {
+    relaunch(outcome.as_deref().unwrap_or(running), args)
+}
+
+/// The same file, whatever name reached it: `current_exe()` keeps a symlink's
+/// path on macOS, and Windows paths ignore case.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// What to say when the update went somewhere other than the binary that was
+/// running: that one is still the old version. Call after the install.
+pub fn stale_binary_warning(
+    running: &std::path::Path,
+    installed: &std::path::Path,
+) -> Option<String> {
+    (!same_file(running, installed)).then(|| {
+        format!(
+            "The new version is at {}.\n  {} is still the old one: remove it, or put {} first on your PATH.",
+            installed.display(),
+            running.display(),
+            installed.parent().unwrap_or(installed).display()
+        )
+    })
 }
 
 /// `current_exe()` minus the " (deleted)" Linux appends to /proc/self/exe once
@@ -2506,6 +2564,97 @@ mod tests {
         std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o755)).unwrap();
         let left: Vec<_> = std::fs::read_dir(&writable).unwrap().collect();
         assert!(left.is_empty(), "the probe file was left behind");
+    }
+
+    /// Where an update goes, for each state of the running binary's directory.
+    #[cfg(unix)]
+    #[test]
+    fn choose_install_dir_table() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home");
+        let cargo_bin = home.join(".cargo/bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let writable = base.path().join("writable");
+        std::fs::create_dir(&writable).unwrap();
+        let read_only = base.path().join("read-only");
+        std::fs::create_dir(&read_only).unwrap();
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let choose =
+            |exe: Option<&PathBuf>| choose_install_dir(exe.cloned(), Some(home.clone())).unwrap();
+        assert_eq!(choose(Some(&writable.join("kwaainet"))), writable);
+        assert_eq!(choose(None), cargo_bin, "no known binary");
+        if !is_root() {
+            let exe = read_only.join("kwaainet");
+            assert_eq!(choose(Some(&exe)), cargo_bin, "read-only directory");
+            assert!(
+                choose_install_dir(Some(exe), None).is_err(),
+                "read-only directory and no home to fall back to"
+            );
+        }
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// #333: with the running binary in a read-only directory the update lands
+    /// in `~/.cargo/bin`, and the restart must run that one. It used to run
+    /// `current_exe()`, the old version, and report success.
+    #[cfg(unix)]
+    #[test]
+    fn the_restart_runs_the_binary_that_was_installed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if is_root() {
+            return; // root can write anywhere, so nothing falls back
+        }
+        let base = tempfile::tempdir().unwrap();
+        let ran = base.path().join("ran");
+        let says = |version: &str| format!("echo {version} \"$@\" > '{}'", ran.display());
+        let old_dir = base.path().join("old");
+        std::fs::create_dir(&old_dir).unwrap();
+        let running = script(&old_dir, "kwaainet", &says("old"));
+        std::fs::set_permissions(&old_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let extracted = base.path().join("x");
+        std::fs::create_dir(&extracted).unwrap();
+        script(&extracted, "kwaainet", &says("new"));
+
+        let dir = choose_install_dir(Some(running.clone()), Some(base.path().join("home")));
+        std::fs::set_permissions(&old_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = dir.unwrap();
+        install_extracted(&extracted, &dir).unwrap();
+        let installed = dir.join("kwaainet");
+        let args = ["start".to_string(), "--daemon".to_string()];
+        let restart = |outcome: Result<PathBuf>| {
+            let mut child = relaunch_after_update(&outcome, &running, &args).unwrap();
+            assert!(child.wait().unwrap().success());
+            std::fs::read_to_string(&ran).unwrap().trim().to_string()
+        };
+        assert_eq!(restart(Ok(installed.clone())), "new start --daemon");
+        let failed = Err(anyhow::anyhow!("nothing was installed"));
+        assert_eq!(restart(failed), "old start --daemon");
+
+        let warning = stale_binary_warning(&running, &installed).expect("the old copy remains");
+        assert!(warning.contains(&*running.to_string_lossy()), "{warning}");
+        assert!(warning.contains(&*installed.to_string_lossy()), "{warning}");
+    }
+
+    #[test]
+    fn no_stale_binary_warning_when_the_running_one_was_replaced() {
+        let bin = std::path::Path::new("/opt/kwaai/kwaainet");
+        assert_eq!(stale_binary_warning(bin, bin), None);
+    }
+
+    /// The warning says to remove the old copy, so it must never name the new
+    /// binary by another route to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_the_installed_binary_is_not_a_stale_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = script(dir.path(), "kwaainet", "exit 0");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&installed, &link).unwrap();
+        assert_eq!(stale_binary_warning(&link, &installed), None);
+        let copy = script(dir.path(), "copy", "exit 0");
+        assert!(stale_binary_warning(&copy, &installed).is_some());
     }
 
     #[test]

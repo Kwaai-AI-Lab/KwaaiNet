@@ -525,7 +525,7 @@ pub async fn run_native_node(
     trust_attestations: Vec<String>,
     sighup: &mut SigHup,
     grpc: &crate::grpc_server::GrpcServerHandle,
-) -> Result<Option<String>> {
+) -> Result<Option<crate::updater::InstalledUpdate>> {
     info!("[1/4] Starting the native p2p stack...");
     let mut node = NativeNode::start(config, bootstrap_peers).await?;
     let peer_id = node.peer_id;
@@ -652,12 +652,13 @@ pub async fn run_native_node(
     if config.announce_self {
         ollama_recovery_rx = crate::node::spawn_ollama_watcher(&config);
     }
-    let mut pending_update_version: Option<String> = None;
+    let mut pending_update: Option<crate::updater::InstalledUpdate> = None;
     // Say once why this node will never update itself. The gates are all
     // silent returns, which leaves a node that cannot update looking exactly
     // like one already on the latest release.
     crate::node::log_auto_update_off();
-    let (update_tx, mut update_done) = tokio::sync::mpsc::channel::<String>(1);
+    let (update_tx, mut update_done) =
+        tokio::sync::mpsc::channel::<crate::updater::InstalledUpdate>(1);
     let mut update_thread: Option<std::thread::JoinHandle<()>> = None;
     // Deadline for the reachability-change settle window; None = no change pending.
     let mut announce_settle: Option<tokio::time::Instant> = None;
@@ -686,8 +687,8 @@ pub async fn run_native_node(
             }
 
             // The background auto-update installed a new binary.
-            Some(version) = update_done.recv() => {
-                pending_update_version = Some(version);
+            Some(update) = update_done.recv() => {
+                pending_update = Some(update);
                 break;
             }
 
@@ -862,7 +863,7 @@ pub async fn run_native_node(
         }
     }
 
-    Ok(pending_update_version)
+    Ok(pending_update)
 }
 
 /// Fold the peers we can currently see into the on-disk peer cache and write
