@@ -87,6 +87,8 @@ axum = { version = "0.7", features = ["json", "multipart"] }
 candle-core = { workspace = true }
 
 # KwaaiNet crates
+# config.yaml: read, checked and edited only through this crate.
+kwaai-config = { workspace = true }
 # No default features from either (set at the workspace level): our own `ipv6`
 # feature is the only thing that turns kwaai-p2p's on.
 kwaai-p2p = { workspace = true, features = ["tcp"] }
@@ -125,6 +127,8 @@ kwaai-inference = { workspace = true, features = ["metal"] }
 # HOME/KWAAINET_HOME so they don't touch the developer's real
 # `~/.kwaainet/run/kwaai.sock`.
 [dev-dependencies]
+# Tests here must never resolve ~/.kwaainet to the developer's real one.
+kwaai-config = { workspace = true, features = ["test-sandbox"] }
 tempfile = "3"
 # `start_paused` for the lease-expiry tests: makes tokio's timer virtual so
 # they assert on exact boundaries instead of racing the wall clock. See the
@@ -161,6 +165,6 @@ rag = ["kwaai-rag", "uuid"]
 kad-multi-protocol = ["kwaai-p2p/kad-multi-protocol"]
 # Synthetic shards: weightless block servers whose payloads every hop and the
 # originator validate. For routing tests on the bed; never in a release build.
-synthetic = []
+synthetic = ["kwaai-config/synthetic"]
 
 

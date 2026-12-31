@@ -7,6 +7,7 @@ members = [
     "crates/kwaai-hivemind-dht",
     "crates/kwaai-p2p-daemon",
     "crates/kwaai-cli",
+    "crates/kwaai-config",
     "crates/kwaainet",
     "crates/kwaai-trust",
     "crates/kwaai-storage",
@@ -59,6 +60,8 @@ kwaai-wasm         = { path = "crates/kwaai-wasm",         version = "0.7.4" }
 kwaai-storage      = { path = "crates/kwaai-storage",      version = "0.7.4" }
 kwaai-rag          = { path = "crates/kwaai-rag",          version = "0.7.4" }
 kwaai-rpc          = { path = "crates/kwaai-rpc",          version = "0.7.4" }
+# Unpublished, like kwaai-cli and kwaainet, its only users.
+kwaai-config       = { path = "crates/kwaai-config" }
 
 # Async runtime
 tokio = { version = "1.35", features = ["full"] }

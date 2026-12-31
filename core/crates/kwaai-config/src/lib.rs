@@ -29,18 +29,18 @@ pub fn kwaainet_dir() -> PathBuf {
     // test has to remember is a guard that eventually gets forgotten, and the
     // failure is silent and off-target. `KWAAINET_HOME` still wins, so
     // integration tests that want a specific directory keep working.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-sandbox"))]
     {
         test_sandbox_dir()
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-sandbox")))]
     {
         dirs_home().join(".kwaainet")
     }
 }
 
 /// Per-process temp directory standing in for `~/.kwaainet` under `cargo test`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-sandbox"))]
 fn test_sandbox_dir() -> PathBuf {
     use std::sync::OnceLock;
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -68,6 +68,7 @@ pub fn log_file() -> PathBuf {
     log_dir().join("kwaainet.log")
 }
 
+#[cfg_attr(feature = "test-sandbox", allow(dead_code))]
 fn dirs_home() -> PathBuf {
     dirs_sys::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
@@ -1676,8 +1677,8 @@ mod native_p2p_tombstone {
 /// directory — or none at all — and sees the wrong config back. One lock for
 /// the whole crate, not one per module: the racing tests live in different
 /// files (`config`, `daemon`), and per-module mutexes never serialise those.
-#[cfg(test)]
-pub(crate) static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(any(test, feature = "test-sandbox"))]
+pub static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
