@@ -327,6 +327,7 @@ fn sighup_rereads_the_block_range_and_the_node_stays_up() {
         child: Some(spawn_run_node(&home)),
         pids: vec![],
         detached: false,
+        reaped: None,
     };
     let pid = reaper.child.as_ref().unwrap().id();
     wait_until_running(&home, pid, 1);
@@ -350,6 +351,7 @@ fn sighup_rereads_the_block_range_and_the_node_stays_up() {
         .ok()
         .flatten()
         .is_some()));
+    reaper.reaped = Some(pid);
     assert!(child.wait().unwrap().success());
 }
 
@@ -374,6 +376,7 @@ fn a_corrupt_config_does_not_reach_a_running_node() {
         child: Some(spawn_run_node(&home)),
         pids: vec![],
         detached: false,
+        reaped: None,
     };
     let pid = reaper.child.as_ref().unwrap().id();
     wait_until_running(&home, pid, 1);
@@ -406,6 +409,7 @@ fn a_corrupt_config_does_not_reach_a_running_node() {
         wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
         "stop needs no config, yet the node outlived it"
     );
+    reaper.reaped = Some(pid);
     assert!(child.wait().unwrap().success());
 }
 
@@ -419,6 +423,7 @@ fn restart_with_a_corrupt_config_stops_the_node_and_starts_none() {
         child: Some(spawn_run_node(&home)),
         pids: vec![],
         detached: true,
+        reaped: None,
     };
     let pid = reaper.child.as_ref().unwrap().id();
     wait_until_running(&home, pid, 1);
@@ -436,5 +441,6 @@ fn restart_with_a_corrupt_config_stops_the_node_and_starts_none() {
         wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
         "restart no longer stops the node first: update this pin"
     );
+    reaper.reaped = Some(pid);
     assert!(!home.pid_file().exists(), "and no new node took its place");
 }
