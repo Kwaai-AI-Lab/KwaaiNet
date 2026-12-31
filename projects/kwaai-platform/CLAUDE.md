@@ -10,11 +10,17 @@ subcommands — it does not implement domain logic, only wires crates together.
 
 | Crate | Path | Description |
 |-------|------|-------------|
-| `kwaai-cli` | `core/crates/kwaai-cli/` | Binary: all command dispatch |
+| `kwaainet` | `core/crates/kwaainet/` | Binary: starts the right program, and creates and connects the domains |
+| `kwaai-cli` | `core/crates/kwaai-cli/` | Library: turns a typed command into calls and prints the result |
 | `summit-server` | `core/crates/summit-server/` | Summit coordination server |
 
+Start-up in `core/crates/kwaainet/src/`:
+- `main.rs` — runtime, logging, and which program runs: `run-node` runs the node here, every other command goes to `kwaai_cli::commands::run`
+- `node.rs`, `node_native.rs` — the node itself (`run_node()`)
+
 Primary CLI files in `core/crates/kwaai-cli/src/`:
-- `main.rs` — top-level dispatch, `mod` declarations
+- `lib.rs` — `mod` declarations
+- `commands.rs` — the body of each command; `start` in the foreground calls the `RunNode` start-up passes in
 - `cli.rs` — clap `Command` enum + `Args` structs for all subcommands
 - `config.rs` — `KwaaiNetConfig` (YAML at `~/.kwaainet/config.yaml`)
 - `display.rs` — `print_box_header`, `print_success`, `print_error`, `print_info`, `print_warning`, `print_separator`
@@ -55,15 +61,16 @@ silent tag-event failures. Always write python3 patches as one-liners in release
 
 1. Add `XArgs` + `XAction` to `cli.rs`
 2. Create handler module `x_cmd.rs` with `pub async fn run(args: XArgs) -> Result<()>`
-3. Add `mod x_cmd;` to `main.rs`
-4. Add dispatch arm in `main.rs` `match` block
+3. Add `pub mod x_cmd;` to `kwaai-cli/src/lib.rs`
+4. Add dispatch arm in the `match` in `commands.rs` → `run`
 5. Follow the `identity.rs` pattern for module structure
 
 ## Key source files
 
 | File | Description |
 |------|-------------|
-| `kwaai-cli/src/main.rs` | Top-level dispatch |
+| `kwaainet/src/main.rs` | Start-up: runtime, logging, which program runs |
+| `kwaai-cli/src/commands.rs` | Each command's body |
 | `kwaai-cli/src/cli.rs` | All clap Args/Command structs |
 | `kwaai-cli/src/config.rs` | `KwaaiNetConfig`, YAML persistence |
 | `kwaai-cli/src/display.rs` | All terminal output helpers |

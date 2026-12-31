@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - "core/crates/kwaai-cli/**"
+      - "core/crates/kwaainet/**"
       - "core/crates/summit-server/**"
       - "projects/kwaai-platform/**"
   pull_request:
     branches: [main]
     paths:
       - "core/crates/kwaai-cli/**"
+      - "core/crates/kwaainet/**"
       - "core/crates/summit-server/**"
       - "projects/kwaai-platform/**"
 
@@ -35,13 +37,14 @@ jobs:
           # Save from main only: a PR's cache is invisible to every other ref.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: fmt
-        run: cargo fmt --check -p kwaainet
+        run: cargo fmt --check -p kwaainet -p kwaai-cli
       - name: clippy
-        run: cargo clippy -p kwaainet -- -D warnings
+        run: cargo clippy -p kwaainet -p kwaai-cli -- -D warnings
       - name: test
-        run: cargo test -p kwaainet
+        run: cargo test -p kwaainet -p kwaai-cli
       # Bed-only code that a default build never compiles.
       - name: clippy (synthetic)
-        run: cargo clippy -p kwaainet --features synthetic --all-targets -- -D warnings
+        run: cargo clippy -p kwaainet -p kwaai-cli --features synthetic --all-targets -- -D warnings
       - name: test (synthetic)
-        run: cargo test -p kwaainet --features synthetic --bin kwaainet synthetic
+        # The synthetic code and its tests live in the kwaai-cli library.
+        run: cargo test -p kwaai-cli --features synthetic --lib synthetic

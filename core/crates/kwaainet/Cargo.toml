@@ -16,6 +16,10 @@ categories = ["command-line-utilities", "network-programming"]
 name = "kwaainet"
 path = "src/main.rs"
 
+[package.metadata.dist]
+dist = true
+features = ["storage", "mlx"]
+
 [dependencies]
 # The commands. No default features: ours below decide them, so that
 # `--no-default-features` on this package really turns them off.
