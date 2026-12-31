@@ -190,10 +190,34 @@ fn respawn_after_update(
     let Some(InstalledUpdate { version, bin }) = pending_update else {
         return;
     };
-    if let Some(stale) = crate::updater::current_exe_path()
-        .and_then(|running| crate::updater::stale_binary_warning(&running, &bin))
-    {
-        warn!("Auto-update: {stale}");
+    let svc = crate::service::get_service_manager();
+    let managed = svc.manages(std::process::id());
+    if let Some(running) = crate::updater::current_exe_path() {
+        match crate::service::follow_update(&*svc, managed, &running, &bin) {
+            Ok(false) => {}
+            Ok(true) => info!("Auto-update: the service file now names {}.", bin.display()),
+            Err(e) => warn!("Auto-update: {e:#}"),
+        }
+        if let Some(stale) = crate::updater::stale_binary_warning(&running, &bin) {
+            warn!("Auto-update: {stale}");
+        }
+    }
+    // Under launchd or systemd, become the new binary: same process, so the
+    // service still has its node. Exiting instead would have launchd start the
+    // binary it loaded, which after a fallback install is the old one, to
+    // download the same update again.
+    #[cfg(unix)]
+    if managed {
+        use std::os::unix::process::CommandExt as _;
+        info!(
+            "Auto-update: v{version} installed — continuing as {}.",
+            bin.display()
+        );
+        let e = std::process::Command::new(&bin)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        warn!("Auto-update: could not run it ({e}); the service restarts the node.");
+        return;
     }
     let mut args = vec!["start".to_string(), "--daemon".to_string()];
     args.extend(overrides.to_argv());

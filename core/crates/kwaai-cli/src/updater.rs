@@ -1176,7 +1176,7 @@ pub fn relaunch_after_update(
 
 /// The same file, whatever name reached it: `current_exe()` keeps a symlink's
 /// path on macOS, and Windows paths ignore case.
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
