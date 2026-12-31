@@ -3,8 +3,6 @@ resolver = "2"
 members = [
     "crates/kwaai-p2p",
     "crates/kwaai-inference",
-    "crates/kwaai-distributed",
-    "crates/kwaai-compression",
     "crates/kwaai-wasm",
     "crates/kwaai-hivemind-dht",
     "crates/kwaai-p2p-daemon",
@@ -33,85 +31,6 @@ libp2p-kad = { path = "patches/libp2p-kad" }
 # Behaves exactly as upstream unless CUDARC_DISABLE_ASYNC_ALLOC is set; see patches/README.md.
 cudarc = { path = "patches/cudarc" }
 
-# Root package for examples
-[package]
-name = "kwaai-core"
-version = "0.7.7"
-edition = "2021"
-publish = false
-
-[features]
-cuda = []
-metal = []
-
-[dependencies]
-kwaai-p2p = { path = "crates/kwaai-p2p" }
-kwaai-inference = { path = "crates/kwaai-inference" }
-kwaai-distributed = { path = "crates/kwaai-distributed" }
-kwaai-compression = { path = "crates/kwaai-compression" }
-kwaai-hivemind-dht = { path = "crates/kwaai-hivemind-dht" }
-tokio = { version = "1.35", features = ["full"] }
-libp2p = { version = "0.56", features = ["tokio", "kad", "identify", "noise", "tcp", "quic", "yamux", "macros", "request-response", "rsa", "relay", "autonat", "dcutr", "upnp"] }
-futures = "0.3"
-candle-core = "0.10"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-bincode = "1.3"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-prost = "0.12"
-async-trait = "0.1"
-chrono = "0.4"
-hex = "0.4"
-sha1 = "0.10"
-reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
-rmp-serde = "1.1"
-rmpv = "1.0"
-
-[[example]]
-name = "p2p_node"
-path = "examples/p2p_node.rs"
-
-[[example]]
-name = "dht_node"
-path = "examples/dht_node.rs"
-
-[[example]]
-name = "peer_discovery"
-path = "examples/peer_discovery.rs"
-
-[[example]]
-name = "tensor_ops"
-path = "examples/tensor_ops.rs"
-
-[[example]]
-name = "forward_pass"
-path = "examples/forward_pass.rs"
-
-[[example]]
-name = "quantization"
-path = "examples/quantization.rs"
-
-[[example]]
-name = "sparse_gradients"
-path = "examples/sparse_gradients.rs"
-
-[[example]]
-name = "expert_registry"
-path = "examples/expert_registry.rs"
-
-[[example]]
-name = "local_averaging"
-path = "examples/local_averaging.rs"
-
-[[example]]
-name = "tensor_exchange"
-path = "examples/tensor_exchange.rs"
-
-[[example]]
-name = "petals_dht"
-path = "examples/petals_dht.rs"
-
 [workspace.package]
 version = "0.7.7"
 
@@ -124,14 +43,12 @@ keywords = ["ai", "decentralized", "p2p", "wasm", "inference"]
 categories = ["network-programming", "wasm", "science"]
 
 [workspace.dependencies]
-kwaai-compression  = { path = "crates/kwaai-compression",  version = "0.7.4" }
 kwaai-trust        = { path = "crates/kwaai-trust",        version = "0.7.4" }
 # `default-features = false` here, or a member cannot turn them off: cargo
 # ignores a member's `default-features = false` unless the workspace entry
 # already says so. Members that want the defaults say `default-features = true`.
 kwaai-p2p          = { path = "crates/kwaai-p2p",          version = "0.7.4", default-features = false }
 kwaai-hivemind-dht = { path = "crates/kwaai-hivemind-dht", version = "0.7.4" }
-kwaai-distributed  = { path = "crates/kwaai-distributed",  version = "0.7.4" }
 kwaai-inference    = { path = "crates/kwaai-inference",    version = "0.7.4" }
 kwaai-cli          = { path = "crates/kwaai-cli",          version = "0.7.4" }
 kwaai-p2p-daemon   = { path = "crates/kwaai-p2p-daemon",   version = "0.7.4", default-features = false }

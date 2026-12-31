@@ -43,13 +43,11 @@ jobs:
           # listed: kwaai-rag holds private material, and kwaainet ships through
           # the installers and Homebrew. Do not add either back.
           for crate in \
-            kwaai-compression \
             kwaai-inference \
             kwaai-hivemind-dht \
             kwaai-p2p \
             kwaai-trust \
             kwaai-p2p-daemon \
-            kwaai-distributed \
             kwaai-wasm \
             kwaai-rpc \
             kwaai-storage; do
