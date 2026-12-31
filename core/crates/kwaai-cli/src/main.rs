@@ -391,6 +391,12 @@ async fn main() -> Result<()> {
             let mgr = DaemonManager::new();
             print_box_header("🔄 Restarting KwaaiNet Node");
 
+            // The same instance: config.yaml plus the flags it was started with.
+            // Read before stopping, so a broken file leaves the running node up.
+            let overrides = DaemonManager::read_start_args();
+            let mut cfg = KwaaiNetConfig::load_or_create()?;
+            overrides.apply_to(&mut cfg);
+
             // Daemon first (it takes its children with it), then any orphans
             // an older binary left behind, so the new daemon's children do
             // not hit port-in-use guards.
@@ -400,10 +406,6 @@ async fn main() -> Result<()> {
             }
             stop_orphaned_children(was_running);
 
-            // The same instance: config.yaml plus the flags it was started with.
-            let overrides = DaemonManager::read_start_args();
-            let mut cfg = KwaaiNetConfig::load_or_create()?;
-            overrides.apply_to(&mut cfg);
             launch_daemon(&cfg, &overrides, "restarted").await?;
         }
 

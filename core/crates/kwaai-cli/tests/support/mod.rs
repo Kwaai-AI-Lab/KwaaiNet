@@ -166,11 +166,16 @@ impl Home {
             serde_yaml::Value::Bool(false),
             "unsealed: enable_upnp"
         );
-        // `start` reads the map unless given `--model`; keep both lookups dead.
-        assert_eq!(
-            get("ollama_port"),
-            serde_yaml::Value::from(1),
-            "unsealed: ollama_port"
+        // `start` reads the map unless given `--model`; both must stay on this machine.
+        let map = cfg["health_monitoring"]["api_endpoint"]
+            .as_str()
+            .unwrap_or("");
+        let url = reqwest::Url::parse(map).expect("map endpoint is a URL");
+        assert!(
+            url.host_str() == Some("127.0.0.1")
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "unsealed: map endpoint {map:?}"
         );
         assert_eq!(get("port"), serde_yaml::Value::from(0), "unsealed: port");
         assert_eq!(
@@ -189,8 +194,29 @@ impl Home {
             serde_yaml::Value::Bool(false),
             "unsealed: decentralized_dht"
         );
-        let map = cfg["health_monitoring"]["api_endpoint"].as_str();
-        assert_eq!(map, Some("http://127.0.0.1:1/"), "unsealed: map endpoint");
+        let ollama = get("ollama_port").as_u64();
+        assert!(
+            ollama.is_some_and(|p| p != 11434),
+            "unsealed: ollama_port {ollama:?} would reach the developer's Ollama"
+        );
+    }
+
+    /// Point Ollama and the map at `http`, keeping the rest of the sealed config.
+    pub fn sealed_with(http: &FakeHttp, extra: &str) -> Self {
+        let swap = |cfg: String, from: &str, to: &str| {
+            assert!(cfg.contains(from), "SEALED_CONFIG lost {from:?}");
+            cfg.replace(from, to)
+        };
+        let cfg = swap(
+            SEALED_CONFIG.into(),
+            "ollama_port: 1\n",
+            &format!("ollama_port: {}\n", http.port),
+        );
+        let cfg = swap(cfg, "http://127.0.0.1:1/", &http.url("/api/v1/state"));
+        let home = Self::fresh();
+        std::fs::write(home.file("config.yaml"), cfg + extra).expect("write config");
+        home.assert_sealed();
+        home
     }
 
     pub fn cmd(&self, args: &[&str]) -> Command {
@@ -229,8 +255,12 @@ impl Home {
 
     /// Run to completion, killing it after [`COMMAND_TIMEOUT`].
     pub fn run(&self, args: &[&str]) -> Output {
-        let mut child = self
-            .cmd(args)
+        self.run_cmd(self.cmd(args), args)
+    }
+
+    /// [`Home::run`] for a command from [`Home::cmd`] whose environment the test adjusted.
+    pub fn run_cmd(&self, mut cmd: Command, args: &[&str]) -> Output {
+        let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -279,4 +309,75 @@ pub fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     cond()
+}
+
+/// A loopback HTTP server answering fixed JSON per path, recording every path asked for.
+pub struct FakeHttp {
+    pub port: u16,
+    hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl FakeHttp {
+    pub fn serve(routes: Vec<(&'static str, String)>) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(&stream);
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                // Recorded before replying: the client may exit the moment it has the bytes.
+                log.lock().unwrap().push(path.clone());
+                let body = routes.iter().find(|(p, _)| *p == path).map(|(_, b)| b);
+                let reply = match body {
+                    Some(b) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                        b.len()
+                    ),
+                    None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                };
+                let _ = (&stream).write_all(reply.as_bytes());
+            }
+        });
+        Self { port, hits }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    pub fn hit(&self, path: &str) -> bool {
+        self.hits.lock().unwrap().iter().any(|p| p == path)
+    }
+}
+
+/// Compare `actual` with `tests/golden/<name>`, ignoring CRLF. After an intended
+/// change: `KWAAINET_BLESS=1 cargo test -p kwaainet --test <file>`.
+pub fn assert_golden(name: &str, actual: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    let actual = actual.replace("\r\n", "\n");
+    if std::env::var_os("KWAAINET_BLESS").is_some_and(|v| !v.is_empty()) {
+        std::fs::write(&path, &actual).expect("bless golden file");
+        return;
+    }
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("golden file {} unreadable: {e}", path.display()))
+        .replace("\r\n", "\n");
+    assert!(
+        actual == want,
+        "output differs from {}\n--- want ---\n{want}\n--- got ---\n{actual}\n\
+         If intended: KWAAINET_BLESS=1 cargo test -p kwaainet",
+        path.display()
+    );
 }
