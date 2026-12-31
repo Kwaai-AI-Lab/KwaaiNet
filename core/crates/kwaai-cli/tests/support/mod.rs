@@ -255,8 +255,12 @@ impl Home {
 
     /// Run to completion, killing it after [`COMMAND_TIMEOUT`].
     pub fn run(&self, args: &[&str]) -> Output {
-        let mut child = self
-            .cmd(args)
+        self.run_cmd(self.cmd(args), args)
+    }
+
+    /// [`Home::run`] for a command from [`Home::cmd`] whose environment the test adjusted.
+    pub fn run_cmd(&self, mut cmd: Command, args: &[&str]) -> Output {
+        let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -354,4 +358,26 @@ impl FakeHttp {
     pub fn hit(&self, path: &str) -> bool {
         self.hits.lock().unwrap().iter().any(|p| p == path)
     }
+}
+
+/// Compare `actual` with `tests/golden/<name>`, ignoring CRLF. After an intended
+/// change: `KWAAINET_BLESS=1 cargo test -p kwaainet --test <file>`.
+pub fn assert_golden(name: &str, actual: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    let actual = actual.replace("\r\n", "\n");
+    if std::env::var_os("KWAAINET_BLESS").is_some_and(|v| !v.is_empty()) {
+        std::fs::write(&path, &actual).expect("bless golden file");
+        return;
+    }
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("golden file {} unreadable: {e}", path.display()))
+        .replace("\r\n", "\n");
+    assert!(
+        actual == want,
+        "output differs from {}\n--- want ---\n{want}\n--- got ---\n{actual}\n\
+         If intended: KWAAINET_BLESS=1 cargo test -p kwaainet",
+        path.display()
+    );
 }
