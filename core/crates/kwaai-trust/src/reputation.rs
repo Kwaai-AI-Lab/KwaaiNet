@@ -10,7 +10,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
-use crate::config::kwaainet_dir;
+// Moved from kwaai-cli, which took this from kwaai-config; kwaai-trust depends
+// on no KwaaiNet crate, so it resolves the same directory itself for now.
+fn kwaainet_dir() -> PathBuf {
+    match std::env::var("KWAAINET_HOME") {
+        Ok(home) => PathBuf::from(home),
+        Err(_) => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".kwaainet"),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Path helpers
