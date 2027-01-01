@@ -163,7 +163,8 @@ pub struct DHTServerInfo {
     /// A signed RFC 0003 peer record naming the multiaddrs a peer can dial us
     /// on, protobuf-encoded as a `SignedEnvelope`. Empty for a node with no
     /// reachable address yet, and for every path that does not fill it in —
-    /// see [`crate::node_native::NativeNode::announce`], which populates it.
+    /// see `NativeNode::announce` in the node start-up code (the `kwaainet`
+    /// package), which populates it.
     ///
     /// # Why the record has to carry this
     ///

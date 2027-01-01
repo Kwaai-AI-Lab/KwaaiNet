@@ -129,7 +129,7 @@ fi
 step "Version consistency"
 
 V1=$("$KWAAINET" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "")
-V2=$(grep '^version' ./core/crates/kwaai-cli/Cargo.toml 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "")
+V2=$(grep '^version' ./core/crates/kwaainet/Cargo.toml 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "")
 
 if [[ -n "$V1" && -n "$V2" ]]; then
     if [[ "$V1" == "$V2" ]]; then

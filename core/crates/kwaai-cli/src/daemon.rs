@@ -42,7 +42,7 @@ pub struct DaemonManager {
 
 /// How long `kwaainet stop` waits after SIGTERM before it kills the node.
 /// The node's own shutdown budgets (`node_native`) are asserted to fit in it.
-pub(crate) const NODE_STOP_GRACE: Duration = Duration::from_secs(10);
+pub const NODE_STOP_GRACE: Duration = Duration::from_secs(10);
 
 impl DaemonManager {
     pub fn new() -> Self {

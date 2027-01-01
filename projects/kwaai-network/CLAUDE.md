@@ -18,7 +18,9 @@ logic, storage, or identity — it uses them.
 
 CLI entry points in `core/crates/kwaai-cli/src/`:
 - `p2p_cmd.rs` — `kwaainet p2p` subcommands
-- `node.rs` — `DHTServerInfo`, DHT announcement, `run_node()`, `VpkInfo`
+
+Node start-up in `core/crates/kwaainet/src/`:
+- `node.rs` — DHT announcement, `run_node()`, `VpkInfo`
 
 ## Infrastructure
 
@@ -75,7 +77,7 @@ cargo test -p kwaai-p2p
 | `kwaai-p2p/src/unary.rs` | Hivemind unary RPC as a `NetworkBehaviour` |
 | `kwaai-p2p/src/transport.rs` | Transport stack, relay, Yamux |
 | `kwaai-hivemind-dht/src/protocol.rs` | Hivemind wire format (Ext64 msgpack) and RPC definitions |
-| `kwaai-cli/src/node.rs` | DHT announcement, `DHTServerInfo::to_msgpack()` |
+| `kwaainet/src/node.rs` | DHT announcement, `DHTServerInfo::to_msgpack()` |
 | `kwaai-cli/src/p2p_cmd.rs` | `kwaainet p2p` command handlers |
 
 ## DHT wire format

@@ -274,7 +274,7 @@ jobs:
       # dependency turns kwaai-p2p's default features back on.
       - name: Test kwaainet without ipv6
         working-directory: core
-        run: cargo test -p kwaainet --no-default-features --features storage,rag --bin kwaainet -- ipv6
+        run: cargo test -p kwaai-cli --no-default-features --features storage,rag --lib -- ipv6
 
       # Same trap for cudarc, which no CI job compiles (CUDA is release-only):
       # `[patch.crates-io]` only applies when the patched version satisfies
@@ -357,7 +357,7 @@ jobs:
           restore-keys: |
             cargo-windows-check-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
 
-      # --workspace: `default-members` is only kwaai-cli, so a bare check leaves
+      # --workspace: `default-members` is only kwaainet and kwaai-cli, so a bare check leaves
       # every other crate's Windows build unguarded — the same blind spot that
       # let this through. --all-targets so test-only code is compiled too:
       # Windows-gated tests sit behind cfg(test) + cfg(windows) and would
