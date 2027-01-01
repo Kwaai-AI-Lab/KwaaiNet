@@ -818,7 +818,6 @@ jobs:
           # internal graph is small — everything else is a leaf:
           #   kwaai-p2p          -> kwaai-hivemind-dht
           #   kwaai-p2p-daemon   -> kwaai-p2p
-          #   kwaai-distributed  -> kwaai-compression, kwaai-inference, kwaai-p2p
           #   kwaainet           -> all of the above
           # Order matters strictly now. It did not before v0.6.0, because the
           # internal version constraints said `0.5.0` while crates.io already
@@ -827,15 +826,14 @@ jobs:
           # nothing is published yet, so a dependency must go up first.
           # kwaai-rag and kwaainet are `publish = false` and deliberately not
           # listed: kwaai-rag holds private material, and kwaainet ships through
-          # the installers and Homebrew. Do not add either back.
+          # the installers and Homebrew. Do not add either back. kwaai-cli is
+          # `publish = false` too: only kwaainet uses it.
           for crate in \
-            kwaai-compression \
             kwaai-inference \
             kwaai-hivemind-dht \
             kwaai-p2p \
             kwaai-trust \
             kwaai-p2p-daemon \
-            kwaai-distributed \
             kwaai-wasm \
             kwaai-rpc \
             kwaai-storage; do

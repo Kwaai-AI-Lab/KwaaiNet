@@ -1,0 +1,70 @@
+[package]
+name = "kwaainet"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository = "https://github.com/Kwaai-AI-Lab/KwaaiNet"
+homepage = "https://kwaai.org"
+description = "Starts the right program, and creates and connects the domains."
+default-run = "kwaainet"
+publish = false
+keywords = ["ai", "p2p", "decentralized", "inference", "kwaainet"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "kwaainet"
+path = "src/main.rs"
+
+[package.metadata.dist]
+dist = true
+features = ["storage", "mlx"]
+
+[dependencies]
+# The commands. No default features: ours below decide them, so that
+# `--no-default-features` on this package really turns them off.
+kwaai-cli = { workspace = true }
+
+clap = { version = "4", features = ["derive", "env"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+libp2p = { workspace = true }
+dirs = { workspace = true }
+candle-core = { workspace = true }
+
+kwaai-p2p = { workspace = true, features = ["tcp"] }
+kwaai-hivemind-dht = { workspace = true }
+kwaai-p2p-daemon = { workspace = true }
+kwaai-inference = { workspace = true }
+kwaai-trust = { workspace = true }
+
+# The CLI tests in tests/ run this package's binary in a private
+# KWAAINET_HOME; node.rs's tests decode announce records.
+[dev-dependencies]
+tempfile = "3"
+rmpv = "1.0"
+base64 = "0.22"
+serde_yaml = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.27", features = ["signal", "process", "fs"] }
+
+[features]
+# Every feature forwards to kwaai-cli, which forwards it on as before.
+default = ["storage", "rag", "ipv6"]
+cuda = ["kwaai-cli/cuda"]
+cuda-no-flash = ["kwaai-cli/cuda-no-flash"]
+cuda-windows = ["kwaai-cli/cuda-windows"]
+llama-cpp = ["kwaai-cli/llama-cpp"]
+mlx = ["kwaai-cli/mlx"]
+storage = ["kwaai-cli/storage"]
+ipv6 = ["kwaai-cli/ipv6"]
+rag = ["kwaai-cli/rag"]
+kad-multi-protocol = ["kwaai-cli/kad-multi-protocol"]
+synthetic = ["kwaai-cli/synthetic"]

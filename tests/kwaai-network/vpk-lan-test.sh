@@ -10,7 +10,7 @@
 #   Machine B (Bob role)     — the second LAN machine
 #
 # RUN ON BOTH MACHINES FIRST
-#   cargo build --release -p kwaai-cli   (or use an installed kwaainet binary)
+#   cargo build --release -p kwaainet   (or use an installed kwaainet binary)
 #
 # USAGE
 #   # On Machine A:
@@ -51,7 +51,7 @@ check_binary() {
     if ! command -v "$KWAAINET" &>/dev/null; then
         # Try cargo-built binary
         KWAAINET="$SCRIPT_DIR/../core/target/release/kwaainet"
-        [[ -x "$KWAAINET" ]] || fail "kwaainet not found. Build with: cargo build --release -p kwaai-cli"
+        [[ -x "$KWAAINET" ]] || fail "kwaainet not found. Build with: cargo build --release -p kwaainet"
     fi
     VERSION=$("$KWAAINET" --version 2>&1 | head -1)
     pass "Found: $VERSION"

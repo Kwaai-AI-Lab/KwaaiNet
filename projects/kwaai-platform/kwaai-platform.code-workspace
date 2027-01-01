@@ -1,5 +1,6 @@
 {
   "folders": [
+    { "path": "../../core/crates/kwaainet", "name": "kwaainet (crate)" },
     { "path": "../../core/crates/kwaai-cli", "name": "kwaai-cli (crate)" },
     { "path": "../../core/crates/summit-server", "name": "summit-server (crate)" },
     { "path": "../../.github/workflows", "name": "CI workflows" },

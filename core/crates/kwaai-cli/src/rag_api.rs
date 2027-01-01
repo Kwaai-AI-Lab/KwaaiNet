@@ -1,3 +1,4 @@
+use crate::config_ext::NodeConfigExt as _;
 use std::pin::Pin;
 use std::sync::Arc;
 

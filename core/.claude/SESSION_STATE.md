@@ -127,6 +127,11 @@ cargo run --release --example petals_visible -- \
 ```
 
 ### Check Other Examples
+
+> **2026-12-30:** these root examples were removed with the root package. The
+> one that survives is `cargo run -p kwaai-p2p --example petals_dht`. The block
+> below is kept as a record of this session.
+
 ```bash
 # P2P networking
 cargo run --example p2p_node

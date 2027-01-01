@@ -59,7 +59,7 @@ it is a bigger change than packaging and is deliberately deferred:
 
 - it needs a `kwaainet` system user, state under `/var/lib/kwaainet` and
   configuration under `/etc/kwaainet`;
-- `kwaainet_dir()` in `core/crates/kwaai-cli/src/config.rs` is a *single* root —
+- `kwaainet_dir()` in `core/crates/kwaai-config/src/lib.rs` is a *single* root —
   `config_file()`, `run_dir()`, `log_dir()`, `identity.key`, `rag/` and
   `storage/` all hang off it, so there is no config/state split to package
   against;

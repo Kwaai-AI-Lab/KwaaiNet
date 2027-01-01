@@ -7,6 +7,7 @@
 //!   POST /v1/chat/completions   (per-token SSE streaming + non-streaming)
 //!   POST /v1/completions        (per-token SSE streaming + non-streaming)
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::State,

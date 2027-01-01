@@ -2,6 +2,7 @@
 //!
 //! Uses an embedded hnsw_rs + redb backend — no PostgreSQL or Docker required.
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
