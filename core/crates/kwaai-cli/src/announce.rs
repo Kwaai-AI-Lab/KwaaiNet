@@ -29,8 +29,6 @@ use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use tracing::{info, warn};
 
-use crate::config::KwaaiNetConfig;
-
 /// TTL applied to every announced record, in seconds.
 ///
 /// Hivemind bootstraps reject a store whose expiration is not **strictly
@@ -163,7 +161,8 @@ pub struct DHTServerInfo {
     /// A signed RFC 0003 peer record naming the multiaddrs a peer can dial us
     /// on, protobuf-encoded as a `SignedEnvelope`. Empty for a node with no
     /// reachable address yet, and for every path that does not fill it in —
-    /// see [`crate::node_native::NativeNode::announce`], which populates it.
+    /// see `NativeNode::announce` in the node start-up code (the `kwaainet`
+    /// package), which populates it.
     ///
     /// # Why the record has to carry this
     ///
@@ -234,7 +233,7 @@ impl DHTServerInfo {
         peer_id_b58: String,
     ) -> Self {
         Self {
-            state: KwaaiNetConfig::announce_state(),
+            state: crate::config_ext::announce_state(),
             throughput,
             start_block: start,
             end_block: end,
@@ -249,7 +248,7 @@ impl DHTServerInfo {
             vpk_info,
             peer_id_b58,
             lease_v1: true,
-            shard_loading: KwaaiNetConfig::announce_shard_loading(),
+            shard_loading: crate::config_ext::announce_shard_loading(),
             // Filled in per-announce from the live swarm rather than here: the
             // set changes as reservations rotate, and a value captured at
             // startup would be wrong by the first re-announce.

@@ -382,8 +382,9 @@ pub struct StatusArgs {
 
 #[derive(Args)]
 pub struct ConfigArgs {
-    /// Output machine-readable JSON (with config show)
-    #[arg(long)]
+    /// Output machine-readable JSON (config show and config set; get, check
+    /// and replace always print JSON)
+    #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
     pub action: Option<ConfigAction>,
@@ -393,29 +394,100 @@ pub struct ConfigArgs {
 pub enum ConfigAction {
     /// Show current configuration (default when no subcommand given)
     Show,
-    /// Set a config value.
+    /// Set config values, in one write that keeps the file's comments.
+    ///
+    /// Either one `KEY VALUE` pair, or any number of `KEY=VALUE`. Only those
+    /// keys change in config.yaml; nothing else is written. `--unset KEY`
+    /// removes a key so its default applies. All or nothing: with any error,
+    /// nothing is written. `--json` prints what changed, what needs a
+    /// restart, and the errors.
     ///
     /// Valid keys:
     ///   model, blocks, start_block, port, grpc_port, use_gpu, log_level,
     ///   shard.backend (auto | candle | mlx),
     ///   shard.local_route (never | neutral | prefer | only),
     ///   shard.forward_chain.serve, shard.forward_chain.originate,
+    ///   shard.max_tokens, shard.kv_idle_secs, shard.kv_max_sessions,
     ///   contribute.storage, contribute.shards, contribute.auto_update,
-    ///   public_name, public_ip, announce_addr, no_relay,
+    ///   public_name, public_ip, public_port, announce_addr, no_relay,
     ///   announce_self, enable_upnp, enable_mdns, enable_quic, ipv6, only_global_ips,
     ///   max_connections,
     ///   announce_online_without_shard,
     ///   decentralized_dht, dht_replication,
-    ///   vpk_enabled, vpk_mode, vpk_local_port,
+    ///   identify_min_confirmations, identify_timeout_secs, inference_url,
     ///   auto_rebalance, rebalance_interval_secs, rebalance_min_redundancy
     ///
     /// Example: kwaainet config set public_name "alice-m4"
+    /// Example: kwaainet config set --json port=9000 shard.max_tokens=256 --unset public_ip
     Set {
-        /// Config key to set
-        key: String,
-        /// New value
-        value: String,
+        /// `KEY VALUE`, or one or more `KEY=VALUE`
+        #[arg(value_name = "KEY=VALUE", required_unless_present = "unset")]
+        args: Vec<String>,
+        /// Remove KEY from config.yaml so its default applies (repeatable)
+        #[arg(long = "unset", value_name = "KEY")]
+        unset: Vec<String>,
     },
+    /// Print keys as JSON: each one's value in config.yaml, or that it is
+    /// not set, and its default. Every settable key when none are named.
+    Get {
+        /// Keys to print, e.g. `port shard.max_tokens`
+        keys: Vec<String>,
+    },
+    /// Check a whole config file and print the result as JSON; changes nothing.
+    Check {
+        /// The file to check: a path, or `-` for stdin (default: config.yaml)
+        file: Option<String>,
+    },
+    /// Check a whole file and, if it passes, make it config.yaml (atomically).
+    Replace {
+        /// The new contents: a path, or `-` for stdin
+        file: String,
+    },
+    /// Move state the node produced out of config.yaml, after a backup.
+    ///
+    /// `kwaainet start` runs this first. Safe to run more than once.
+    Migrate,
+}
+
+/// The `config set` arguments as a request: one `KEY VALUE` pair, or any
+/// number of `KEY=VALUE`. A usage error otherwise, which exits with code 2
+/// like every other one.
+pub fn config_set_request(
+    args: &[String],
+    unset: &[String],
+) -> Result<kwaai_config::ops::SetRequest, clap::Error> {
+    // A raw error, not one built from `Cli::command()`: the whole command tree
+    // is deep enough to overflow a 2 MB thread stack in a debug build.
+    let usage = |msg: &str| {
+        clap::Error::raw(
+            clap::error::ErrorKind::WrongNumberOfValues,
+            format!(
+                "{msg}\n\nUsage: kwaainet config set KEY VALUE\n       kwaainet config set KEY=VALUE... [--unset KEY]...\n"
+            ),
+        )
+    };
+    let entries = match args {
+        [] => Vec::new(),
+        [key, value] if !key.contains('=') => vec![(key.clone(), value.clone())],
+        _ => {
+            let mut out = Vec::new();
+            for a in args {
+                match a.split_once('=') {
+                    Some((k, v)) if !k.is_empty() => out.push((k.to_string(), v.to_string())),
+                    _ => {
+                        return Err(usage(&format!(
+                            "expected `KEY VALUE` or `KEY=VALUE`..., got `{a}`"
+                        )))
+                    }
+                }
+            }
+            out
+        }
+    };
+    Ok(kwaai_config::ops::SetRequest {
+        entries,
+        unset: unset.to_vec(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3404,11 +3476,105 @@ mod cli_surface {
         ));
         match parse(&["config", "set", "public_name", "alice-m4"]) {
             Command::Config(ConfigArgs {
-                action: Some(ConfigAction::Set { key, value }),
+                action: Some(ConfigAction::Set { args, unset }),
                 ..
-            }) => assert_eq!((key.as_str(), value.as_str()), ("public_name", "alice-m4")),
+            }) => {
+                let req = config_set_request(&args, &unset).expect("a pair");
+                assert_eq!(
+                    req.entries,
+                    vec![("public_name".to_string(), "alice-m4".to_string())]
+                );
+            }
             _ => panic!("config set must parse to ConfigAction::Set"),
         }
+    }
+
+    #[test]
+    fn config_set_takes_pairs_or_assignments_and_unsets() {
+        let req = |argv: &[&str]| match parse(argv) {
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Set { args, unset }),
+                ..
+            }) => config_set_request(&args, &unset),
+            _ => panic!("{argv:?} must parse to ConfigAction::Set"),
+        };
+        let r = req(&[
+            "config",
+            "set",
+            "port=1",
+            "shard.max_tokens=2",
+            "--unset",
+            "public_ip",
+        ])
+        .unwrap();
+        assert_eq!(
+            r.entries,
+            vec![
+                ("port".to_string(), "1".to_string()),
+                ("shard.max_tokens".to_string(), "2".to_string())
+            ]
+        );
+        assert_eq!(r.unset, vec!["public_ip".to_string()]);
+        // A value may itself hold `=` in the pair form.
+        let r = req(&["config", "set", "announce_addr", "a=b"]).unwrap();
+        assert_eq!(
+            r.entries,
+            vec![("announce_addr".to_string(), "a=b".to_string())]
+        );
+        let r = req(&["config", "set", "--json", "--unset", "port"]).unwrap();
+        assert!(r.entries.is_empty());
+        // A lone key, or a pair mixed with an assignment, is a usage error.
+        for bad in [
+            &["config", "set", "public_name"][..],
+            &["config", "set", "a=1", "b"],
+        ] {
+            let e = req(bad).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{bad:?}");
+        }
+        assert!(try_parse(&["config", "set"]).is_err(), "nothing to set");
+    }
+
+    #[test]
+    fn config_get_check_replace_and_migrate_parse() {
+        assert!(matches!(
+            parse(&["config", "get"]),
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Get { .. }),
+                ..
+            })
+        ));
+        match parse(&["config", "get", "port", "shard.max_tokens"]) {
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Get { keys }),
+                ..
+            }) => assert_eq!(keys, vec!["port", "shard.max_tokens"]),
+            _ => panic!("config get"),
+        }
+        assert!(matches!(
+            parse(&["config", "check", "-"]),
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Check { file: Some(_) }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["config", "replace", "new.yaml"]),
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Replace { .. }),
+                ..
+            })
+        ));
+        assert!(
+            try_parse(&["config", "replace"]).is_err(),
+            "replace needs a file"
+        );
+        assert!(matches!(
+            parse(&["config", "migrate", "--json"]),
+            Command::Config(ConfigArgs {
+                json: true,
+                action: Some(ConfigAction::Migrate)
+            })
+        ));
     }
 
     #[test]

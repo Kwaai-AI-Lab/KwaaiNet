@@ -13,7 +13,6 @@ use anyhow::{bail, ensure, Context, Result};
 use kwaai_inference::kv::{
     plan_step, KvLedger, KvLimits, KvPlan, KvRefusal, KvSession, KvState, KvStep, KvTable,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::block_rpc::{bytes_to_token_ids, InferenceRequest, PayloadType};
 
@@ -33,41 +32,7 @@ const PROMPT_LEN_UNKNOWN: u32 = u32::MAX;
 
 /// `shard.synthetic` in config.yaml: present means `shard serve` serves
 /// synthetic blocks of this model shape.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SyntheticConfig {
-    pub total_blocks: u32,
-    pub hidden_dim: u32,
-    pub vocab: u32,
-    /// Simulated compute per block, so timing comparisons mean something.
-    pub delay_ms_per_block: u32,
-}
-
-impl Default for SyntheticConfig {
-    fn default() -> Self {
-        Self {
-            total_blocks: 32,
-            hidden_dim: 4096,
-            vocab: 32000,
-            delay_ms_per_block: 0,
-        }
-    }
-}
-
-impl SyntheticConfig {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.total_blocks > 0,
-            "shard.synthetic.total_blocks must be > 0"
-        );
-        ensure!(
-            self.hidden_dim >= 1024,
-            "shard.synthetic.hidden_dim must be >= 1024 so the packet fits a one-token tensor"
-        );
-        ensure!(self.vocab >= 1024, "shard.synthetic.vocab must be >= 1024");
-        Ok(())
-    }
-}
+pub use crate::config::SyntheticConfig;
 
 pub fn is_synthetic_model(model: &str) -> bool {
     model.starts_with(MODEL_PREFIX)

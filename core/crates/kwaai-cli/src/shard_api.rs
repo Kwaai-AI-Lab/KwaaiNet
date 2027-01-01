@@ -7,6 +7,7 @@
 //!   POST /v1/chat/completions   (per-token SSE streaming + non-streaming)
 //!   POST /v1/completions        (per-token SSE streaming + non-streaming)
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::State,
@@ -793,7 +794,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     use kwaai_inference::tokenizer::Tokenizer as _;
 
     // Guard before any expensive work (DHT discovery, tokenizer load)
-    if crate::daemon::port_in_use(args.port, crate::net::configured_ipv6_mode()) {
+    if crate::daemon::port_in_use(args.port, crate::config_ext::configured_ipv6_mode()) {
         print_warning(&format!(
             "Port {} is already in use — shard API may already be running.",
             args.port
@@ -1012,9 +1013,9 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         .route("/v1/completions", post(completions))
         .with_state(state);
 
-    let ipv6 = crate::net::configured_ipv6_mode();
-    let listeners =
-        crate::net::bind_dual_stack(crate::net::Scope::Any, args.port, ipv6)?.into_tokio()?;
+    let ipv6 = crate::config_ext::configured_ipv6_mode();
+    let listeners = kwaai_rpc::net::bind_dual_stack(kwaai_rpc::net::Scope::Any, args.port, ipv6)?
+        .into_tokio()?;
 
     // Advertise our port so the shard-proxy P2P handler can find us.
     let _ = std::fs::create_dir_all(crate::config::run_dir());
@@ -1044,7 +1045,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     println!();
     print_separator();
 
-    crate::api::serve_all(listeners, app).await?;
+    kwaai_rpc::net::serve_all(listeners, app).await?;
     let _ = std::fs::remove_file(crate::shard_cmd::shard_api_port_file());
     Ok(())
 }

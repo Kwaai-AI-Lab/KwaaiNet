@@ -1,0 +1,18 @@
+# KwaaiNet node config — edited by hand.
+# Keys are in the order this operator likes, not the order kwaainet writes.
+
+public_name: "garage-box"   # shown on the map
+port: 9000
+
+# Networking
+initial_peers:
+  - /ip4/10.0.0.2/tcp/8080/p2p/12D3KooWExample   # lab peer
+
+shard:
+  # How long answers may run.
+  max_tokens: 2048
+  local_route: prefer
+
+model: unsloth/Llama-3.1-8B-Instruct
+log_level: info # keep quiet
+public_ip: 203.0.113.7

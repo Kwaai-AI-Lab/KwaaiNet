@@ -266,7 +266,7 @@ echo ""
 
 if [ "$CHECK" -eq 1 ]; then
     echo "   would run: cargo build --release -p kwaainet --manifest-path $CORE_DIR/Cargo.toml $CARGO_FEATURES"
-    echo "   would run: cargo install --path $CORE_DIR/crates/kwaai-cli $CARGO_FEATURES --force"
+    echo "   would run: cargo install --path $CORE_DIR/crates/kwaainet $CARGO_FEATURES --force"
     echo ""
     echo "=========================================="
     echo "✅ CHECK complete — nothing was installed."
@@ -281,7 +281,7 @@ cargo build --release -p kwaainet --manifest-path "$CORE_DIR/Cargo.toml" $CARGO_
 
 echo ""
 echo "📦 Installing kwaainet..."
-cargo install --path "$CORE_DIR/crates/kwaai-cli" $CARGO_FEATURES --force
+cargo install --path "$CORE_DIR/crates/kwaainet" $CARGO_FEATURES --force
 
 echo ""
 echo "=========================================="

@@ -84,7 +84,7 @@ cargo build $RELEASE -p kwaainet $CARGO_FEATURES
 if [ "$INSTALL" = true ]; then
     echo ""
     echo "Installing kwaainet…"
-    cargo install --path crates/kwaai-cli $CARGO_FEATURES --force
+    cargo install --path crates/kwaainet $CARGO_FEATURES --force
 fi
 
 echo ""

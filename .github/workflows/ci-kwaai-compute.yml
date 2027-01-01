@@ -5,15 +5,11 @@ on:
     branches: [main]
     paths:
       - "core/crates/kwaai-inference/**"
-      - "core/crates/kwaai-compression/**"
-      - "core/crates/kwaai-distributed/**"
       - "projects/kwaai-compute/**"
   pull_request:
     branches: [main]
     paths:
       - "core/crates/kwaai-inference/**"
-      - "core/crates/kwaai-compression/**"
-      - "core/crates/kwaai-distributed/**"
       - "projects/kwaai-compute/**"
 
 jobs:
