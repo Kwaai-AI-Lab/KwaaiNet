@@ -158,6 +158,14 @@ fn run_node_holds_the_home_until_stop() {
     let mut child = reaper.child.take().unwrap();
     let exited = wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some());
     assert!(exited, "run-node outlived stop");
+    // The signal fallback prints the same "stopped"; only the node's log says
+    // it was asked over the `Daemon` service.
+    assert!(
+        home.read("logs/kwaainet.log")
+            .contains("Shutdown requested over the Daemon service"),
+        "stop did not go through Daemon.Shutdown; log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
     reaper.reaped = Some(pid);
     assert!(child.wait().unwrap().success(), "SIGTERM is a clean exit");
     assert!(!home.pid_file().exists());

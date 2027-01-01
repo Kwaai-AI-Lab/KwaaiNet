@@ -18,6 +18,9 @@ const SHUTDOWN: Duration = Duration::from_secs(20);
 const WORKER: &str = "storage serve";
 const RUNNING: &str = "KwaaiNet node running";
 const RUN_FILES: [&str; 3] = ["run/kwaainet.grpc", "run/kwaai.sock", "ctl.sock"];
+/// What the node logs when `stop` reaches it through `Daemon.Shutdown`; the
+/// signal fallback prints the same "stopped" line, so only this tells them apart.
+const SHUTDOWN_LOGGED: &str = "Shutdown requested over the Daemon service";
 
 /// As the product decides it: an unreaped zombie is not alive.
 fn alive(pid: u32) -> bool {
@@ -153,6 +156,25 @@ fn node_pid(reaper: &Reaper) -> u32 {
     reaper.node.as_ref().unwrap().id()
 }
 
+/// `kwaainet stop`, asserting the node went and was asked over the `Daemon`
+/// service rather than signalled.
+fn stop_over_the_daemon_service(home: &Home, reaper: &mut Reaper) {
+    home.run(&["stop"])
+        .ok()
+        .stdout_has("KwaaiNet daemon stopped");
+    let mut child = reaper.node.take().unwrap();
+    assert!(
+        wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
+        "the node outlived stop; log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
+    assert!(
+        home.read("logs/kwaainet.log").contains(SHUTDOWN_LOGGED),
+        "stop did not go through Daemon.Shutdown; log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
+}
+
 #[test]
 fn contribute_storage_on_and_off_starts_and_stops_the_worker_without_a_restart() {
     let home = Home::sealed();
@@ -205,15 +227,7 @@ fn contribute_storage_on_and_off_starts_and_stops_the_worker_without_a_restart()
         "flags stay out of config"
     );
 
-    home.run(&["stop"])
-        .ok()
-        .stdout_has("KwaaiNet daemon stopped");
-    let mut child = reaper.node.take().unwrap();
-    assert!(wait_for(SHUTDOWN, || child
-        .try_wait()
-        .ok()
-        .flatten()
-        .is_some()));
+    stop_over_the_daemon_service(&home, &mut reaper);
 }
 
 #[test]
@@ -256,15 +270,7 @@ fn a_worker_whose_port_is_taken_is_retried_and_the_node_stays_up() {
     reaper.workers.push(w["pid"].as_u64().unwrap() as u32);
     assert_eq!(home.recorded_pid(), Some(node), "the same node throughout");
 
-    home.run(&["stop"])
-        .ok()
-        .stdout_has("KwaaiNet daemon stopped");
-    let mut child = reaper.node.take().unwrap();
-    assert!(wait_for(SHUTDOWN, || child
-        .try_wait()
-        .ok()
-        .flatten()
-        .is_some()));
+    stop_over_the_daemon_service(&home, &mut reaper);
 }
 
 #[test]
