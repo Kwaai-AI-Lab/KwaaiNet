@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use crate::announce::{DHTServerInfo, VpkInfo};
 use crate::config::KwaaiNetConfig;
 use crate::daemon::DaemonManager;
-use crate::identity::NodeIdentity;
+use crate::identity::{NodeDid as _, NodeIdentity};
 use crate::updater::InstalledUpdate;
 
 // ---------------------------------------------------------------------------
