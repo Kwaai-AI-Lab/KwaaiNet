@@ -38,9 +38,10 @@ assert lib.assertMsg (
 ) "crane.nix: cudaFeature requires cudaDriverLibPath (the host's NVIDIA driver library directory)";
 
 let
-  # Read version from Cargo.toml so it stays in sync automatically.
+  # Read version from Cargo.toml so it stays in sync automatically. core/Cargo.toml
+  # is a virtual workspace (no [package]), so the version is [workspace.package]'s.
   cargoToml = builtins.fromTOML (builtins.readFile (./../.. + "/core/Cargo.toml"));
-  version = cargoToml.package.version;
+  version = cargoToml.workspace.package.version;
   # For sed patterns: `.` is the only BRE metacharacter a version can contain.
   versionBre = builtins.replaceStrings [ "." ] [ "\\." ] version;
 

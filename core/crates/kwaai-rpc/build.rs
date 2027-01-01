@@ -1,7 +1,6 @@
 //! Compile kwaai.proto into both server and client stubs via tonic-build.
 //!
-//! Mirrors the protoc-bootstrap approach used by kwaai-p2p-daemon's build.rs
-//! so a developer without a system protoc still gets a working build: if
+//! A developer without a system protoc still gets a working build: if
 //! protoc isn't on PATH, we download a pinned release into OUT_DIR/protoc and
 //! point tonic-build at that binary via $PROTOC.
 

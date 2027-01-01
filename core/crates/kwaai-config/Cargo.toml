@@ -1,0 +1,33 @@
+[package]
+name = "kwaai-config"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository = "https://github.com/Kwaai-AI-Lab/KwaaiNet"
+homepage = "https://kwaai.org"
+description = "Reads, checks and edits `config.yaml`."
+publish = false
+
+# No other KwaaiNet crate: what a setting does belongs to the crate that acts
+# on it, and a guard test in kwaai-cli holds this list to that.
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+dirs = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+# `shard.synthetic`, for the bed's routing tests. kwaai-cli's own `synthetic`
+# feature turns it on; never in a release build.
+synthetic = []
+# Under `cargo test` of a crate that uses this one, resolve `~/.kwaainet` to a
+# per-process temp directory, as this crate's own tests do. kwaai-cli turns it
+# on from its dev-dependencies, so it never reaches a release build.
+test-sandbox = []
