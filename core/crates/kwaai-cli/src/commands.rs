@@ -714,17 +714,17 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                 }
             );
 
-            // p2p node — try to connect and identify
+            // p2p node — ask its Network service who it is and who it sees
             let p2p_status = async {
-                use kwaai_p2p_daemon::P2PClient;
-                let addr = match std::env::var("KWAAINET_SOCKET") {
-                    Ok(sock) if !sock.is_empty() => format!("/unix/{sock}"),
-                    _ => kwaai_p2p_daemon::default_socket_addr(),
-                };
-                let mut c = P2PClient::connect(&addr).await?;
-                let peer_id = c.identify().await?;
-                let peers = c.list_peers().await.unwrap_or_default();
-                anyhow::Ok((peer_id, peers.len()))
+                use kwaai_p2p::network::grpc::{pb, NetworkClient};
+                let conn = kwaai_rpc::connect(&kwaai_config::run_dir()).await?;
+                let reply = NetworkClient::new(conn)
+                    .peers(pb::PeersRequest {})
+                    .await
+                    .map_err(kwaai_rpc::Error::from)?
+                    .into_inner();
+                let peer_id = reply.self_status.unwrap_or_default().peer_id;
+                anyhow::Ok((peer_id, reply.connected.len()))
             }
             .await;
             match p2p_status {

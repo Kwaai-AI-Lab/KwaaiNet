@@ -48,7 +48,7 @@
 
 use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
-use kwaai_hivemind_dht::DHTStorage;
+use kwaai_p2p::hivemind::DHTStorage;
 use kwaai_p2p::{NetworkConfig, NetworkHandle, NetworkService};
 use kwaai_p2p_daemon::ControlServer;
 use libp2p::PeerId;
@@ -341,7 +341,7 @@ impl NativeNode {
     /// by any of this.
     async fn deliver(
         &self,
-        records: &[kwaai_hivemind_dht::protocol::StoreRequest],
+        records: &[kwaai_p2p::hivemind::protocol::StoreRequest],
         bootstrap_peers: &[String],
     ) -> (bool, Vec<StoreTiming>) {
         if !self.decentralized {
@@ -485,7 +485,7 @@ async fn unannounce_within(
 /// signatures are enforced these were stored anyway; the counts are what
 /// decides when enforcing is safe.
 fn validation_report(
-    counts: kwaai_hivemind_dht::ValidationCounts,
+    counts: kwaai_p2p::hivemind::ValidationCounts,
     last_total: u64,
 ) -> Option<String> {
     if counts.total() <= last_total {
@@ -526,10 +526,13 @@ pub async fn run_native_node(
     trust_attestations: Vec<String>,
     sighup: &mut SigHup,
     grpc: &crate::grpc_server::GrpcServerHandle,
+    control_ready: &tokio::sync::watch::Sender<bool>,
 ) -> Result<Option<crate::updater::InstalledUpdate>> {
     info!("[1/4] Starting the native p2p stack...");
     let mut node = NativeNode::start(config, bootstrap_peers).await?;
     let peer_id = node.peer_id;
+    // `start` binds the control socket last; the workers may now register.
+    let _ = control_ready.send(true);
 
     // Hand the swarm to the gRPC surface, which bound before the node existed
     // so that ping/status/generate would answer during startup. Until now its
@@ -1111,7 +1114,7 @@ async fn register_node_handlers(
 mod tests {
     use super::*;
     use crate::announce::dht_id;
-    use kwaai_hivemind_dht::protocol::{FindRequest, RequestAuthInfo, ResultType};
+    use kwaai_p2p::hivemind::protocol::{FindRequest, RequestAuthInfo, ResultType};
 
     /// Build a node on an ephemeral loopback port with the given
     /// `announce_self`, and a config that touches nothing outside the tempdir.
@@ -1334,7 +1337,7 @@ mod tests {
 
     #[test]
     fn validation_report_table() {
-        use kwaai_hivemind_dht::ValidationCounts;
+        use kwaai_p2p::hivemind::ValidationCounts;
         struct Case {
             description: &'static str,
             counts: ValidationCounts,

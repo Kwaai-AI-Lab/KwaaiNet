@@ -93,7 +93,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     let mut healthy_shards: Vec<EveShard> = Vec::new();
     for shard in shards {
         let client_guard = shard.client.lock().await;
-        let probe = rpc_health(&client_guard, &shard.peer_id).await;
+        let probe = rpc_health(&*client_guard, &shard.peer_id).await;
         drop(client_guard);
         if let Err(e) = probe {
             println!(
@@ -107,7 +107,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         let client_guard = shard.client.lock().await;
         for _ in 0..19 {
             let t0 = Instant::now();
-            let _ = rpc_health(&client_guard, &shard.peer_id).await;
+            let _ = rpc_health(&*client_guard, &shard.peer_id).await;
             samples.push(t0.elapsed());
         }
         drop(client_guard);

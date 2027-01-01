@@ -5,7 +5,7 @@
 //! crashed shard stayed crashed, and a killed daemon left them serving into a
 //! socket that no longer existed. Here the node is their parent: it decides
 //! from the contribution policy which to run ([`plan`]), spawns them once the
-//! control socket answers, restarts them with backoff when they exit, and
+//! node reports its control socket bound, restarts them with backoff when they exit, and
 //! terminates them on shutdown. A child's stdin is a lifeline pipe held by
 //! the daemon; it exits on EOF ([`stop_requested`]), so a SIGKILLed daemon
 //! leaves no orphans either. Same mechanism on every platform; no PID
@@ -168,12 +168,19 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    pub fn start(plan: &ChildPlan) -> Self {
+    /// `control_ready` turns true once the node has bound its control socket,
+    /// which the children register their handlers on. The node says so; the
+    /// daemon never dials its own socket to find out.
+    pub fn start(plan: &ChildPlan, control_ready: watch::Receiver<bool>) -> Self {
         let (stop, rx) = watch::channel(false);
         let mut tasks = Vec::new();
         for (decision, spec) in [(&plan.shard, &SHARD), (&plan.storage, &STORAGE)] {
             match decision {
-                Decision::Start => tasks.push(tokio::spawn(supervise(spec, rx.clone()))),
+                Decision::Start => tasks.push(tokio::spawn(supervise(
+                    spec,
+                    rx.clone(),
+                    control_ready.clone(),
+                ))),
                 Decision::Skip(why) => {
                     info!("{}: {why}", spec.name);
                     // Not ours to run, but an older daemon's may still be up.
@@ -226,7 +233,11 @@ async fn stopping(mut rx: watch::Receiver<bool>) {
     }
 }
 
-async fn supervise(spec: &'static ChildSpec, stop: watch::Receiver<bool>) {
+async fn supervise(
+    spec: &'static ChildSpec,
+    stop: watch::Receiver<bool>,
+    control_ready: watch::Receiver<bool>,
+) {
     // One future for the whole task: a signal listener made afresh per
     // `select!` would miss a signal delivered between two of them.
     let stopping = stopping(stop);
@@ -234,7 +245,7 @@ async fn supervise(spec: &'static ChildSpec, stop: watch::Receiver<bool>) {
 
     sweep_orphan(spec).await;
     tokio::select! {
-        _ = wait_for_control_socket() => {}
+        _ = wait_for_control_socket(control_ready) => {}
         _ = &mut stopping => return,
     }
 
@@ -328,51 +339,15 @@ async fn terminate(
     info!("{name} killed");
 }
 
-/// The children register handlers over the control socket, so it must answer
-/// first. Gives up after [`SOCKET_WAIT`] and lets the spawn/backoff loop cope.
-async fn wait_for_control_socket() {
-    let addr = crate::shard_cmd::daemon_socket();
-    let deadline = Instant::now() + SOCKET_WAIT;
-    loop {
-        if socket_answers(&addr).await {
-            return;
-        }
-        if Instant::now() >= deadline {
-            warn!("control socket {addr} not answering after {SOCKET_WAIT:?}; spawning anyway");
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+/// The children register handlers over the control socket, so it must be
+/// bound first. Gives up after [`SOCKET_WAIT`] and lets the spawn/backoff loop
+/// cope, as it does if the node stops before binding it.
+async fn wait_for_control_socket(mut ready: watch::Receiver<bool>) {
+    match tokio::time::timeout(SOCKET_WAIT, ready.wait_for(|bound| *bound)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => warn!("the node stopped before binding its control socket"),
+        Err(_) => warn!("control socket not bound after {SOCKET_WAIT:?}; spawning anyway"),
     }
-}
-
-/// A bare connect with a short timeout. `P2PClient::connect` retries eleven
-/// times, and on Windows each refused loopback connect costs ~2 s, so a
-/// probe through it lagged readiness by ~23 s.
-async fn socket_answers(addr: &str) -> bool {
-    let probe = Duration::from_secs(1);
-    if let Some(path) = addr.strip_prefix("/unix/") {
-        #[cfg(unix)]
-        return tokio::time::timeout(probe, tokio::net::UnixStream::connect(path))
-            .await
-            .is_ok_and(|r| r.is_ok());
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            return false;
-        }
-    }
-    let mut parts = addr.split('/').filter(|s| !s.is_empty());
-    let (Some(_ip4), Some(host), Some(_tcp), Some(port)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    tokio::time::timeout(
-        probe,
-        tokio::net::TcpStream::connect((host, port.parse().unwrap_or(0))),
-    )
-    .await
-    .is_ok_and(|r| r.is_ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -603,7 +578,8 @@ mod tests {
                 shard: Decision::Skip("no".into()),
                 storage: Decision::Skip("no".into()),
             };
-            let s = Supervisor::start(&plan);
+            let (_ready, ready_rx) = watch::channel(false);
+            let s = Supervisor::start(&plan, ready_rx);
             assert!(s.tasks.is_empty());
             s.shutdown().await;
         });

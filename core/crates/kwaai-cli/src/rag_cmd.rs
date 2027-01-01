@@ -1774,7 +1774,7 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                 let total = global.model_total_blocks() as usize;
                 // Open a second client connection for the DHT discovery RPC — P2PClient
                 // is not Clone and the Arc<P2PClient> used for the proxy is shared.
-                let mut disc_client = P2PClient::connect(&addr)
+                let mut disc_client = crate::socket_peer_rpc::SocketPeerRpc::connect(&addr)
                     .await
                     .context("connecting to p2pd for p2p://auto discovery")?;
                 match crate::shard_cmd::discover_inference_peer(
@@ -8883,7 +8883,7 @@ async fn cmd_eval(
                 let bootstrap_peers = global.initial_peers.clone();
                 let dht_prefix = global.effective_dht_prefix();
                 let total = global.model_total_blocks() as usize;
-                let mut disc_client = P2PClient::connect(&addr)
+                let mut disc_client = crate::socket_peer_rpc::SocketPeerRpc::connect(&addr)
                     .await
                     .context("connecting to p2pd for p2p://auto discovery")?;
                 match crate::shard_cmd::discover_inference_peer(
