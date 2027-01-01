@@ -380,9 +380,7 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
             // an error only when there was nothing else to stop either. While
             // a node still holds the home its children are its own, not
             // orphans: stopping them only has its supervisor restart them.
-            if mgr.home_in_use() {
-                daemon?;
-            } else if !stop_orphaned_children(daemon.is_ok()) {
+            if mgr.home_in_use() || !stop_orphaned_children(daemon.is_ok()) {
                 daemon?;
             }
             print_separator();
