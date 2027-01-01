@@ -7,7 +7,7 @@ mod hop;
 mod star;
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use kwaai_inference::kv::{KvExpect, KvState};
@@ -18,8 +18,8 @@ use self::forward_chain::ChainOriginator;
 use crate::block_rpc::{InferenceRequest, InferenceResponse, PayloadType};
 use crate::config::KwaaiNetConfig;
 use crate::display::print_warning;
-use crate::reputation::ReputationStore;
 use crate::shard_cmd::{BlockServerEntry, ProgressSink, TokenContext};
+use kwaai_trust::service::LocalTrust;
 
 #[cfg(test)]
 pub use hop::{classify_hop_failure, hop_candidates};
@@ -93,7 +93,7 @@ impl Router {
         failed_peers: &mut HashSet<PeerId>,
         unreached: &HashSet<PeerId>,
         sink: Option<&dyn ProgressSink>,
-        reputation: Option<Arc<Mutex<ReputationStore>>>,
+        reputation: Option<Arc<LocalTrust>>,
         token_ctx: TokenContext,
     ) -> Result<InferenceResponse> {
         self.forward_kv(
@@ -129,7 +129,7 @@ impl Router {
         failed_peers: &mut HashSet<PeerId>,
         unreached: &HashSet<PeerId>,
         sink: Option<&dyn ProgressSink>,
-        reputation: Option<Arc<Mutex<ReputationStore>>>,
+        reputation: Option<Arc<LocalTrust>>,
         token_ctx: TokenContext,
         kv: &mut StepKv,
     ) -> Result<InferenceResponse> {

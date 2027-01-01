@@ -1,0 +1,78 @@
+// kwaai-trust — the running node's peer reputation.
+//
+// Served by `kwaainet run-node` alongside the other domains' services, on the
+// same socket and token (kwaai-rpc). A node older than this file answers
+// UNIMPLEMENTED, which a client reports as "update and restart the node".
+//
+// Errors are standard gRPC status codes, with a google.rpc.ErrorInfo detail
+// whose `domain` is "trust.kwaai" and whose `reason` is one of:
+//
+//   INVALID_ARGUMENT   INVALID_ARGUMENT    no selector, or an empty peer id
+
+syntax = "proto3";
+
+package kwaai.trust.v1;
+
+service Trust {
+    // The peers the node holds observations of, with their scores.
+    rpc ListReputation(ListReputationRequest) returns (ListReputationReply);
+
+    // Forget the observations of one peer, or of all of them. Takes effect
+    // at once, and is saved at once.
+    rpc ResetReputation(ResetReputationRequest) returns (ResetReputationReply);
+}
+
+// Which peers a request is about. Exactly one must be set.
+message PeerSelector {
+    oneof target {
+        // Every peer.
+        bool all = 1;
+        // One peer, by its full base58 peer id. Not a prefix.
+        string peer_id = 2;
+    }
+}
+
+message ListReputationRequest {
+    PeerSelector peers = 1;
+}
+
+message ListReputationReply {
+    // All peers: by score, highest first, then by peer id. One peer: that
+    // peer, or nothing if the node holds no observations of it.
+    repeated PeerReputation peers = 1;
+}
+
+message PeerReputation {
+    string peer_id = 1;
+    string public_name = 2;
+    // 0.0 to 1.0.
+    double score = 3;
+    TrustTier tier = 4;
+    uint32 sample_count = 5;
+    double avg_latency_ms = 6;
+    // Share of observations that succeeded, 0.0 to 1.0.
+    double availability = 7;
+    // Observed over claimed tokens per second, 0.0 to 1.0; absent when no
+    // observation carried both.
+    optional double throughput_ratio = 8;
+    // Unix seconds.
+    uint64 first_seen_secs = 9;
+    uint64 last_seen_secs = 10;
+}
+
+enum TrustTier {
+    // Fewer than 5 observations.
+    TRUST_TIER_UNKNOWN = 0;
+    TRUST_TIER_KNOWN = 1;
+    TRUST_TIER_VERIFIED = 2;
+    TRUST_TIER_TRUSTED = 3;
+}
+
+message ResetReputationRequest {
+    PeerSelector peers = 1;
+}
+
+message ResetReputationReply {
+    // The peer ids forgotten, sorted. Empty when the node held none of them.
+    repeated string removed = 1;
+}

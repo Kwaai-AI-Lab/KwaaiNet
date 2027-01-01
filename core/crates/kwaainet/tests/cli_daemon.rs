@@ -999,6 +999,101 @@ fn p2p_commands_against_a_sealed_node() {
     reaper.reaped = Some(pid);
 }
 
+/// A reputation.json in today's format, one peer per `(id, name)`.
+fn reputation_file(peers: &[(&str, &str)]) -> String {
+    let obs: Vec<_> = (0..6)
+        .map(|i| serde_json::json!({"timestamp_secs": 1_700_000_000 + i, "latency_ms": 40.0, "success": true}))
+        .collect();
+    let peers: serde_json::Map<_, _> = peers
+        .iter()
+        .map(|(id, name)| {
+            (
+                id.to_string(),
+                serde_json::json!({"peer_id_b58": id, "public_name": name, "observations": obs,
+                    "first_seen_secs": 1_700_000_000u64, "last_seen_secs": 1_700_000_005u64}),
+            )
+        })
+        .collect();
+    serde_json::json!({"peers": peers, "max_observations": 100}).to_string()
+}
+
+/// `reputation` asks the running node, which holds the store in memory: what
+/// it lists is the node's copy, not the file, and a reset changes that copy
+/// at once and saves it. Stopped, list and show read what it saved.
+#[test]
+fn reputation_commands_use_the_running_node() {
+    const CAROL: &str = "12D3KooWQn6BV54Gb5jRXCG9iSBFKKPAsATTcGnmY368RkFb2ZNk";
+    const DAVE: &str = "12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3";
+    let home = Home::sealed();
+    std::fs::write(
+        home.file("reputation.json"),
+        reputation_file(&[(CAROL, "carol-orin"), (DAVE, "dave-jetson")]),
+    )
+    .unwrap();
+    let mut reaper = Reaper {
+        home: &home,
+        child: Some(spawn_run_node(&home)),
+        pids: vec![],
+        detached: false,
+        reaped: None,
+    };
+    let pid = reaper.child.as_ref().unwrap().id();
+    wait_until_running(&home, pid, 1);
+
+    // The file now disagrees with the node: it names a peer the node never
+    // loaded and lacks both it did. The commands must show the node's copy.
+    std::fs::write(
+        home.file("reputation.json"),
+        reputation_file(&[("12D3KooWfileonlyfileonlyfileonly", "file-only")]),
+    )
+    .unwrap();
+    home.run(&["reputation", "list"])
+        .ok()
+        .stdout_has("carol-orin")
+        .stdout_has("dave-jetson")
+        .stdout_has("2 peer(s) observed.");
+    let listed = home.run(&["reputation", "list"]).ok().stdout;
+    assert!(!listed.contains("file-only"), "read the file: {listed}");
+    home.run(&["reputation", "show", &CAROL[..16]])
+        .ok()
+        .stdout_has(&format!("ID:           {CAROL}"))
+        .stdout_has("Samples:      6");
+
+    home.run(&["reputation", "reset", &CAROL[..16]])
+        .ok()
+        .stdout_has(&format!("Cleared reputation data for: {CAROL}"));
+    // At once, in the node, and saved: the file is the node's copy again.
+    let after = home.run(&["reputation", "list"]).ok().stdout;
+    assert!(!after.contains("carol-orin"), "still listed: {after}");
+    assert!(after.contains("dave-jetson"), "{after}");
+    let saved = home.read("reputation.json");
+    assert!(!saved.contains(CAROL) && saved.contains(DAVE) && !saved.contains("file-only"));
+    home.run(&["reputation", "reset", "12D3KooWnobody"])
+        .ok()
+        .stdout_has("No reputation data for peer: 12D3KooWnobody");
+
+    home.run(&["stop"]).ok();
+    let mut child = reaper.child.take().unwrap();
+    assert!(wait_for(SHUTDOWN, || child
+        .try_wait()
+        .ok()
+        .flatten()
+        .is_some()));
+    reaper.reaped = Some(pid);
+
+    // Stopped: list and show read what the node saved; reset says what to do.
+    home.run(&["reputation", "list"])
+        .ok()
+        .stdout_has("dave-jetson")
+        .stdout_has("1 peer(s) observed.");
+    home.run(&["reputation", "show", DAVE])
+        .ok()
+        .stdout_has(&format!("ID:           {DAVE}"));
+    home.run(&["reputation", "reset", DAVE])
+        .fails()
+        .stderr_has("no node is running");
+}
+
 /// Stands in for the node's control socket: counts every connection made to
 /// it and drops each at once, so a client that dials it fails.
 struct SocketSpy {
@@ -1150,6 +1245,13 @@ fn the_node_and_the_moved_commands_never_dial_the_control_socket() {
     home.run(&["health-status"])
         .ok()
         .stdout_has("Health Monitoring Status");
+    // The Trust service's commands ask the node over gRPC, never the socket.
+    home.run(&["reputation", "list"])
+        .ok()
+        .stdout_has("No peer observations recorded yet.");
+    home.run(&["reputation", "reset", ALPHA])
+        .ok()
+        .stdout_has("No reputation data for peer");
 
     // The node's own requests that used to dial it: each must answer.
     let ops = [

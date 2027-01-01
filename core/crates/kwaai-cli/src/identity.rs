@@ -13,13 +13,13 @@
 //! `PeerId`. Any Verifiable Credentials issued to the previous PeerId become
 //! orphaned — their subject DID no longer matches the node's current identity.
 
-use anyhow::{Context, Result};
-use libp2p::identity::Keypair;
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 use crate::cli::{IdentityAction, IdentityArgs};
 use crate::display::*;
-use kwaai_trust::{verify, CredentialStore, TrustScore, VerifiableCredential};
+use kwaai_trust::wallet::{self, Checked, CredentialList};
+use kwaai_trust::{CredentialStore, TrustScore, VerifiableCredential};
 
 // ---------------------------------------------------------------------------
 // NodeIdentity — the persistent cryptographic identity, kept by kwaai-p2p
@@ -75,7 +75,7 @@ async fn sign_binding(request_b64: &str) -> Result<()> {
         );
     }
     let identity = NodeIdentity::load_from(&path)?;
-    let (request, signature) = binding_signature(&identity.keypair, request_b64)?;
+    let (request, signature) = kwaai_trust::wallet::sign_binding(&identity.keypair, request_b64)?;
 
     print_box_header("Node Binding Signature");
     println!("  Node DID:   {}", identity.did());
@@ -93,27 +93,6 @@ async fn sign_binding(request_b64: &str) -> Result<()> {
     print_separator();
 
     Ok(())
-}
-
-/// Parse a binding request (URL-safe base64, as the summit page shows it) and
-/// sign its message with `keypair`.
-fn binding_signature(
-    keypair: &Keypair,
-    request_b64: &str,
-) -> Result<(kwaai_trust::node_binding::BindingRequest, Vec<u8>)> {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-
-    let bytes = URL_SAFE_NO_PAD
-        .decode(request_b64.trim())
-        .context("The binding request must be the exact string the summit web UI displays")?;
-    let request = kwaai_trust::node_binding::BindingRequest::from_bytes(&bytes)
-        .map_err(|e| anyhow::anyhow!("Not a summit binding request: {e}"))?;
-    let signature = keypair
-        .clone()
-        .try_into_ed25519()
-        .context("Node identity key is not Ed25519")?
-        .sign(&request.message());
-    Ok((request, signature))
 }
 
 // ---------------------------------------------------------------------------
@@ -201,9 +180,10 @@ async fn show_identity(json: bool) -> Result<()> {
 
 async fn import_vc(path: &Path) -> Result<()> {
     let store = CredentialStore::open_default()?;
-    let vc = store.import_file(path)?;
-
-    let result = verify(&vc);
+    let Checked {
+        credential: vc,
+        verification: result,
+    } = wallet::import_credential(&store, path)?;
     let vc_type = vc.kwaai_type().map(|t| t.as_str()).unwrap_or("Unknown");
 
     print_box_header("Import Verifiable Credential");
@@ -241,11 +221,7 @@ async fn import_vc(path: &Path) -> Result<()> {
 async fn list_vcs() -> Result<()> {
     let identity = load_or_create()?;
     let store = CredentialStore::open_default()?;
-    let all_vcs = store.load_all();
-
-    let (mine, others): (Vec<_>, Vec<_>) = all_vcs
-        .into_iter()
-        .partition(|vc| vc.subject_did() == identity.did());
+    let CredentialList { mine, others } = wallet::list_credentials(&store, &identity.did());
 
     print_box_header("Verifiable Credentials");
     println!("  Node DID:   {}", identity.did());
@@ -291,12 +267,10 @@ fn print_vc_table(vcs: &[VerifiableCredential]) {
 // ---------------------------------------------------------------------------
 
 async fn verify_vc_cmd(path: &Path) -> Result<()> {
-    let json = std::fs::read_to_string(path)
-        .with_context(|| format!("reading VC file: {}", path.display()))?;
-    let vc: VerifiableCredential =
-        serde_json::from_str(&json).context("parsing credential JSON")?;
-
-    let result = verify(&vc);
+    let Checked {
+        credential: vc,
+        verification: result,
+    } = wallet::verify_credential_file(path)?;
 
     print_box_header("Verify Verifiable Credential");
     println!("  File:    {}", path.display());
@@ -335,87 +309,5 @@ fn abbreviate_did(did: &str, max_len: usize) -> String {
         did.to_string()
     } else {
         format!("{}…", &did[..max_len])
-    }
-}
-
-#[cfg(test)]
-mod sign_binding_tests {
-    use super::*;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use kwaai_trust::node_binding::{self, BindingRequest};
-
-    const ACCOUNT: &str = "did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169";
-
-    struct Case {
-        description: &'static str,
-        request_b64: String,
-        /// Ok(()) — signed, and the server accepts it; Err(fragment) — refused.
-        expected: Result<(), &'static str>,
-    }
-
-    #[test]
-    fn binding_signature_table() {
-        let node = Keypair::generate_ed25519();
-        let node_did = kwaai_trust::peer_id_to_did(&node.public().to_peer_id());
-        let request = BindingRequest::new([7; node_binding::CHALLENGE_LEN], ACCOUNT).unwrap();
-        let good = URL_SAFE_NO_PAD.encode(request.to_bytes());
-        let mut noise = b"noise-libp2p-static-key:".to_vec();
-        noise.extend_from_slice(&[0x5a; 32]);
-
-        let cases = vec![
-            Case {
-                description: "a request the server issues",
-                request_b64: good.clone(),
-                expected: Ok(()),
-            },
-            Case {
-                description: "the same, with the whitespace a paste brings",
-                request_b64: format!("  {good}\n"),
-                expected: Ok(()),
-            },
-            Case {
-                description: "a libp2p-noise identity message (the reported attack)",
-                request_b64: URL_SAFE_NO_PAD.encode(&noise),
-                expected: Err("Not a summit binding request"),
-            },
-            Case {
-                description: "a bare 32-byte challenge",
-                request_b64: URL_SAFE_NO_PAD.encode([7u8; 32]),
-                expected: Err("Not a summit binding request"),
-            },
-            Case {
-                description: "not base64",
-                request_b64: "not base64!".to_string(),
-                expected: Err("exact string"),
-            },
-            Case {
-                description: "empty",
-                request_b64: String::new(),
-                expected: Err("Not a summit binding request"),
-            },
-        ];
-        for case in cases {
-            let label = case.description;
-            let got = binding_signature(&node, &case.request_b64);
-            match case.expected {
-                Ok(()) => {
-                    let (parsed, signature) =
-                        got.unwrap_or_else(|e| panic!("{label}: refused: {e:#}"));
-                    assert_eq!(parsed, request, "{label}");
-                    node_binding::verify(&node_did, &request, &signature)
-                        .unwrap_or_else(|e| panic!("{label}: the server would refuse it: {e}"));
-                }
-                Err(fragment) => {
-                    let err = format!(
-                        "{:#}",
-                        got.err().unwrap_or_else(|| panic!("{label}: was signed"))
-                    );
-                    assert!(
-                        err.contains(fragment),
-                        "{label}: {err:?} lacks {fragment:?}"
-                    );
-                }
-            }
-        }
     }
 }

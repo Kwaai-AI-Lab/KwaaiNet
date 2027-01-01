@@ -643,7 +643,6 @@ pub async fn run_native_node(
     // Same 300 s ± 30 s jittered cadence as the p2pd path: the DHT TTL is 360 s,
     // so every record keeps at least 30 s of headroom, and the jitter stops a
     // mass restart from thundering-herding the bootstraps.
-    let mut rep_store = crate::reputation::ReputationStore::load();
     let mut next_announce = Box::pin(tokio::time::sleep(Duration::from_secs(
         crate::node::jitter_secs(300, 30),
     )));
@@ -756,7 +755,7 @@ pub async fn run_native_node(
                     );
                     match node.announce(&ctx, &mut server_info, bootstrap_peers).await {
                         Ok(timings) => {
-                            record_reputation(&mut rep_store, timings);
+                            record_reputation(grpc.trust(), timings);
                             if tick_state.announceable {
                                 last_announced_epoch = tick_state.epoch;
                             }
@@ -1023,7 +1022,10 @@ async fn refresh_server_info(server_info: &mut DHTServerInfo, config: &KwaaiNetC
 /// The announce doubles as the reputation probe on both paths — no extra RPCs.
 /// The display name is the `/dns/` hostname from the bootstrap multiaddr when
 /// there is one, else a truncated peer ID.
-fn record_reputation(rep: &mut crate::reputation::ReputationStore, timings: Vec<StoreTiming>) {
+///
+/// Into the node's store in memory: the Trust service lists it at once, and
+/// start-up saves it on a timer and at shutdown.
+fn record_reputation(rep: &kwaai_trust::service::LocalTrust, timings: Vec<StoreTiming>) {
     use crate::reputation::{now_secs, PeerObservation};
     for (peer_id_str, addr, latency_ms, success) in timings {
         let name = addr

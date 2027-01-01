@@ -54,6 +54,8 @@ use kwaai_rpc::v1::{
     RagIngestRequest, RagInitReply, RagInitRequest, RagKb, RagProgress, RagQueryReply,
     RagQueryRequest, RagStatusUpdate,
 };
+use kwaai_trust::reputation::{PeerSelector, TrustTier};
+use kwaai_trust::service::{LocalTrust, Trust};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -105,6 +107,10 @@ pub struct KwaaiNetService {
     /// connect and DHT-record requests call it, and start-up serves it as
     /// gRPC, so the two surfaces run one piece of code.
     network: Arc<LocalNetwork>,
+    /// The node's one reputation store, which start-up also serves as the
+    /// `Trust` service. `Session`'s coverage and storage feeds read scores
+    /// through the same [`Trust`] trait, and a shard run records its hops here.
+    trust: Arc<LocalTrust>,
     /// Captured at service construction so StatusReply.uptime_secs can
     /// report a process-level uptime without a separate clock.
     started_at: Instant,
@@ -149,7 +155,7 @@ struct RagShared {
 }
 
 impl KwaaiNetService {
-    pub fn new(config: KwaaiNetConfig) -> Self {
+    pub fn new(config: KwaaiNetConfig, trust: Arc<LocalTrust>) -> Self {
         let config = Arc::new(config);
         let net: Arc<RwLock<Option<NetworkHandle>>> = Arc::new(RwLock::new(None));
         let dht: Arc<RwLock<Option<DHTStorage>>> = Arc::new(RwLock::new(None));
@@ -165,6 +171,7 @@ impl KwaaiNetService {
             net,
             dht,
             network,
+            trust,
             started_at: Instant::now(),
             conversations: Arc::default(),
             #[cfg(feature = "rag")]
@@ -267,6 +274,7 @@ impl KwaaiNet for KwaaiNetService {
         let network = self.network.clone();
         let started_at = self.started_at;
         let conversations = self.conversations.clone();
+        let trust = self.trust.clone();
         #[cfg(feature = "rag")]
         let rag = self.rag.clone();
         #[cfg(feature = "rag")]
@@ -373,6 +381,7 @@ impl KwaaiNet for KwaaiNetService {
                             req,
                             net_slot.clone(),
                             conversations.clone(),
+                            trust.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -385,6 +394,7 @@ impl KwaaiNet for KwaaiNetService {
                             req,
                             cfg.clone(),
                             net_slot.clone(),
+                            trust.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -397,6 +407,7 @@ impl KwaaiNet for KwaaiNetService {
                             req,
                             cfg.clone(),
                             net_slot.clone(),
+                            trust.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -2078,6 +2089,7 @@ async fn spawn_session_shard_run(
     req: ShardRunRequest,
     net: Arc<RwLock<Option<NetworkHandle>>>,
     conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
+    trust: Arc<LocalTrust>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2112,6 +2124,8 @@ async fn spawn_session_shard_run(
         events: req.events,
         conversation_id: req.conversation_id.filter(|c| !c.is_empty()),
         conversations: Some(conversations),
+        // Hops score against, and record into, the node's one store.
+        reputation: Some(trust),
     };
 
     let cancels_for_cleanup = cancels.clone();
@@ -2295,6 +2309,7 @@ async fn spawn_session_block_coverage(
     req: BlockCoverageRequest,
     cfg: Arc<KwaaiNetConfig>,
     net: Arc<RwLock<Option<NetworkHandle>>>,
+    trust: Arc<LocalTrust>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2362,8 +2377,14 @@ async fn spawn_session_block_coverage(
                 )
                 .await;
 
-                let update =
-                    build_coverage_update(&cfg, &dht_prefix, total_blocks, &chain, our_peer_id);
+                let update = build_coverage_update(
+                    &cfg,
+                    &*trust,
+                    &dht_prefix,
+                    total_blocks,
+                    &chain,
+                    our_peer_id,
+                );
 
                 // Suppress updates that would tell the client nothing new.
                 //
@@ -2422,20 +2443,52 @@ async fn spawn_session_block_coverage(
     });
 }
 
+/// Every peer's score and tier from the node's store, through the `Trust`
+/// trait the gRPC service serves; `None` while `reputation.enabled` is off.
+fn reputation_scores(
+    cfg: &KwaaiNetConfig,
+    trust: &dyn Trust,
+) -> Option<HashMap<String, (f64, TrustTier)>> {
+    if !cfg.reputation.enabled {
+        return None;
+    }
+    // `All` is never refused; an error would be a bug, and reads as no data.
+    let rows = trust
+        .list_reputation(&PeerSelector::All)
+        .unwrap_or_default();
+    Some(
+        rows.into_iter()
+            .map(|r| (r.peer_id, (r.score, r.tier)))
+            .collect(),
+    )
+}
+
+/// A feed row's `trust_score` and `trust_tier`: a peer with no observations
+/// scores 0 and `UNKNOWN`, and both are empty while reputation is off.
+fn score_of(scores: Option<&HashMap<String, (f64, TrustTier)>>, peer_id: &str) -> (f64, String) {
+    match scores {
+        Some(scores) => {
+            let (score, tier) = scores
+                .get(peer_id)
+                .copied()
+                .unwrap_or((0.0, TrustTier::Unknown));
+            (score, tier.as_str().to_string())
+        }
+        None => (0.0, String::new()),
+    }
+}
+
 /// Assemble a [`BlockCoverageUpdate`] from a discovered chain, enriching
 /// each peer with its local reputation score/tier when enabled.
 fn build_coverage_update(
     cfg: &KwaaiNetConfig,
+    trust: &dyn Trust,
     dht_prefix: &str,
     total_blocks: usize,
     chain: &[crate::shard_cmd::BlockServerEntry],
     our_peer_id: &libp2p::PeerId,
 ) -> BlockCoverageUpdate {
-    let rep_store = if cfg.reputation.enabled {
-        Some(crate::reputation::ReputationStore::load())
-    } else {
-        None
-    };
+    let scores = reputation_scores(cfg, trust);
 
     let mut covered = vec![false; total_blocks];
     let peers: Vec<BlockPeer> = chain
@@ -2447,13 +2500,7 @@ fn build_coverage_update(
                 covered[start..end].fill(true);
             }
             let peer_b58 = e.peer_id.to_base58();
-            let (trust_score, trust_tier) = match rep_store.as_ref() {
-                Some(store) => {
-                    let s = store.score(&peer_b58);
-                    (s.score, s.tier.as_str().to_string())
-                }
-                None => (0.0, String::new()),
-            };
+            let (trust_score, trust_tier) = score_of(scores.as_ref(), &peer_b58);
             BlockPeer {
                 peer_id: peer_b58,
                 start_block: e.start_block as u32,
@@ -2553,6 +2600,7 @@ async fn spawn_session_storage_discovery(
     req: StorageDiscoveryRequest,
     cfg: Arc<KwaaiNetConfig>,
     net: Arc<RwLock<Option<NetworkHandle>>>,
+    trust: Arc<LocalTrust>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2608,7 +2656,7 @@ async fn spawn_session_storage_discovery(
             if let Some((client, our_peer_id, bootstrap_peers)) = discovery.as_mut() {
                 match crate::vpk::discover_nodes(client, our_peer_id, bootstrap_peers).await {
                     Ok(entries) => {
-                        let mut peers = build_storage_peers(&cfg, &entries);
+                        let mut peers = build_storage_peers(&cfg, &*trust, &entries);
 
                         // Phase 1 — the registry, as advertised, before
                         // anything has been probed.
@@ -2736,24 +2784,15 @@ async fn spawn_session_storage_discovery(
 /// answered in.
 fn build_storage_peers(
     cfg: &KwaaiNetConfig,
+    trust: &dyn Trust,
     entries: &[crate::vpk::VpkNodeEntry],
 ) -> Vec<StoragePeer> {
-    let rep_store = if cfg.reputation.enabled {
-        Some(crate::reputation::ReputationStore::load())
-    } else {
-        None
-    };
+    let scores = reputation_scores(cfg, trust);
 
     let mut peers: Vec<StoragePeer> = entries
         .iter()
         .map(|e| {
-            let (trust_score, trust_tier) = match rep_store.as_ref() {
-                Some(store) => {
-                    let s = store.score(&e.peer_id);
-                    (s.score, s.tier.as_str().to_string())
-                }
-                None => (0.0, String::new()),
-            };
+            let (trust_score, trust_tier) = score_of(scores.as_ref(), &e.peer_id);
             StoragePeer {
                 peer_id: e.peer_id.clone(),
                 public_name: e.public_name.clone(),
@@ -3517,6 +3556,7 @@ fn grpc_token_file() -> PathBuf {
 pub fn spawn(
     config: KwaaiNetConfig,
     requested_port: Option<u16>,
+    trust: Arc<LocalTrust>,
     daemon: Option<Arc<kwaai_daemon::Control>>,
 ) -> Result<GrpcServerHandle> {
     #[cfg(feature = "rag")]
@@ -3527,7 +3567,7 @@ pub fn spawn(
         }
     });
     let (tcp_port, explicit) = kwaai_rpc::resolve_tcp_port(requested_port, config.grpc_port);
-    spawn_bound(config, tcp_port, explicit, daemon)
+    spawn_bound(config, tcp_port, explicit, trust, daemon)
 }
 
 /// Bind on an explicit port. Tests take an ephemeral one rather than the
@@ -3538,7 +3578,22 @@ pub fn spawn(
 /// nothing left to assert.
 #[cfg(test)]
 pub(crate) fn spawn_on_tcp_port(config: KwaaiNetConfig, tcp_port: u16) -> GrpcServerHandle {
-    spawn_bound(config, tcp_port, true, None).expect("test gRPC server binds")
+    // An empty store that nothing in these tests records into or flushes.
+    let trust = Arc::new(LocalTrust::with_store(
+        kwaai_trust::reputation::reputation_file(&crate::config::kwaainet_dir()),
+        Default::default(),
+    ));
+    spawn_on_tcp_port_with(config, tcp_port, trust)
+}
+
+/// As [`spawn_on_tcp_port`], serving `trust`.
+#[cfg(test)]
+pub(crate) fn spawn_on_tcp_port_with(
+    config: KwaaiNetConfig,
+    tcp_port: u16,
+    trust: Arc<LocalTrust>,
+) -> GrpcServerHandle {
+    spawn_bound(config, tcp_port, true, trust, None).expect("test gRPC server binds")
 }
 
 /// As [`spawn`], but with the port already resolved. `explicit` says it was
@@ -3548,18 +3603,21 @@ fn spawn_bound(
     config: KwaaiNetConfig,
     tcp_port: u16,
     explicit: bool,
+    trust: Arc<LocalTrust>,
     daemon: Option<Arc<kwaai_daemon::Control>>,
 ) -> Result<GrpcServerHandle> {
     let ipv6 = crate::config_ext::listener_ipv6(config.ipv6());
-    let service = KwaaiNetService::new(config);
+    let service = KwaaiNetService::new(config, trust.clone());
     let net = service.net.clone();
     let dht = service.dht.clone();
     let network: Arc<dyn Network> = service.network.clone();
+    let served = trust.clone();
     let mut server = kwaai_rpc::Server::new(crate::config::run_dir())
         .tcp_port(tcp_port, explicit)
         .ipv6(ipv6)
         .add_service(KwaaiNetServer::new(service))
-        .add_service(kwaai_p2p::network::grpc::service(network));
+        .add_service(kwaai_p2p::network::grpc::service(network))
+        .add_service(kwaai_trust::grpc::service(served));
     if let Some(control) = daemon {
         server = server.add_service(kwaai_daemon::grpc::service(control));
     }
@@ -3568,6 +3626,7 @@ fn spawn_bound(
         _server: server,
         net,
         dht,
+        trust,
     })
 }
 
@@ -3580,9 +3639,17 @@ pub struct GrpcServerHandle {
     net: Arc<RwLock<Option<NetworkHandle>>>,
     /// The service's DHT-store slot; see [`GrpcServerHandle::attach_dht_storage`].
     dht: Arc<RwLock<Option<DHTStorage>>>,
+    /// The node's one reputation store, which the service serves.
+    trust: Arc<LocalTrust>,
 }
 
 impl GrpcServerHandle {
+    /// The reputation store the `Trust` service serves, for the node to
+    /// record its observations into.
+    pub fn trust(&self) -> &LocalTrust {
+        &self.trust
+    }
+
     /// Hand the running swarm to the gRPC service.
     ///
     /// Until this is called the Network op reports that it has nothing to
@@ -3771,11 +3838,11 @@ mod tests {
         let taken = squatter.local_addr().expect("squatter addr").port();
 
         assert!(
-            spawn_bound(KwaaiNetConfig::default(), taken, true, None).is_err(),
+            spawn_bound(KwaaiNetConfig::default(), taken, true, empty_trust(), None).is_err(),
             "explicit port clash must abort"
         );
 
-        let lenient = spawn_bound(KwaaiNetConfig::default(), taken, false, None)
+        let lenient = spawn_bound(KwaaiNetConfig::default(), taken, false, empty_trust(), None)
             .expect("default-port clash must still come up");
         // No listener means no port file to mislead a client into dialling.
         assert!(!grpc_port_file().exists());
@@ -3791,7 +3858,8 @@ mod tests {
         let _env = EnvGuard::set(tmp.path());
 
         // Port 0 exercises the ephemeral path the GUI's retry falls back on.
-        let handle = spawn_bound(KwaaiNetConfig::default(), 0, true, None).expect("ephemeral bind");
+        let handle = spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust(), None)
+            .expect("ephemeral bind");
 
         let recorded = std::fs::read_to_string(grpc_port_file()).expect("port file written");
         let port: u16 = recorded.trim().parse().expect("port file holds a number");
@@ -3816,12 +3884,14 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create tempdir for fake HOME");
         let _env = EnvGuard::set(tmp.path());
 
-        let first = spawn_bound(KwaaiNetConfig::default(), 0, true, None).expect("bind");
+        let first =
+            spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust(), None).expect("bind");
         let a = kwaai_rpc::auth::read_token_file(&grpc_token_file()).expect("token written");
         drop(first);
         assert!(!grpc_token_file().exists(), "token removed on shutdown");
 
-        let second = spawn_bound(KwaaiNetConfig::default(), 0, true, None).expect("bind");
+        let second =
+            spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust(), None).expect("bind");
         let b = kwaai_rpc::auth::read_token_file(&grpc_token_file()).expect("token written");
         assert_ne!(a, b, "each start draws a new token");
         drop(second);
@@ -3839,7 +3909,7 @@ mod tests {
         let port = squatter.local_addr().unwrap().port();
         kwaai_rpc::auth::write_token_file(&grpc_token_file(), "live").unwrap();
 
-        assert!(spawn_bound(KwaaiNetConfig::default(), port, true, None).is_err());
+        assert!(spawn_bound(KwaaiNetConfig::default(), port, true, empty_trust(), None).is_err());
         assert_eq!(
             kwaai_rpc::auth::read_token_file(&grpc_token_file()).unwrap(),
             "live"
@@ -3853,7 +3923,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create tempdir for fake HOME");
         let _env = EnvGuard::set(tmp.path());
 
-        let handle = spawn_bound(KwaaiNetConfig::default(), 0, true, None).expect("bind");
+        let handle =
+            spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust(), None).expect("bind");
         kwaai_rpc::auth::write_token_file(&grpc_token_file(), "other").unwrap();
         drop(handle);
         assert_eq!(
@@ -4180,12 +4251,175 @@ mod tests {
         });
     }
 
+    /// A store that is never saved: nothing in these tests flushes it.
+    fn empty_trust() -> Arc<LocalTrust> {
+        Arc::new(LocalTrust::with_store(
+            std::path::PathBuf::from("/nonexistent/reputation.json"),
+            Default::default(),
+        ))
+    }
+
+    fn observation(success: bool) -> kwaai_trust::reputation::PeerObservation {
+        kwaai_trust::reputation::PeerObservation {
+            timestamp_secs: 1_700_000_000,
+            latency_ms: 42.0,
+            success,
+            observed_tps: None,
+            claimed_tps: None,
+            lease_outcome: None,
+        }
+    }
+
+    /// The `Trust` service start-up serves answers from the node's live
+    /// store: an observation not yet saved is listed, and a reset changes the
+    /// scores at once — on the store every other caller in the node uses.
+    #[tokio::test]
+    async fn the_served_trust_service_is_the_live_store() {
+        use kwaai_trust::grpc::{pb, peers, TrustClient};
+
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _env = EnvGuard::set(tmp.path());
+
+        let file = kwaai_trust::reputation::reputation_file(tmp.path());
+        let trust = Arc::new(LocalTrust::open(file.clone()));
+        let port = ephemeral_port();
+        let handle = spawn_on_tcp_port_with(KwaaiNetConfig::default(), port, trust.clone());
+        assert!(
+            wait_for(Duration::from_secs(2), || tcp_accepting(port)).await,
+            "gRPC TCP listener never came up"
+        );
+        let token = kwaai_rpc::auth::read_token_file(&grpc_token_file()).expect("token file");
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+            .expect("valid endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        let mut client = TrustClient::with_interceptor(
+            channel,
+            kwaai_rpc::auth::BearerAuth::new(&token).expect("token is a header value"),
+        );
+        let list = |peers| pb::ListReputationRequest { peers };
+
+        trust.record("12D3KooWpeerA", "alpha", observation(true));
+        trust.record("12D3KooWpeerB", "beta", observation(false));
+        assert!(!file.exists(), "positive control: nothing saved yet");
+
+        let listed = client
+            .list_reputation(list(peers(&PeerSelector::All)))
+            .await
+            .expect("list")
+            .into_inner()
+            .peers;
+        let ids: Vec<&str> = listed.iter().map(|p| p.peer_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["12D3KooWpeerA", "12D3KooWpeerB"],
+            "the unsaved observations"
+        );
+        assert!(!file.exists(), "listing does not save");
+
+        let removed = client
+            .reset_reputation(pb::ResetReputationRequest {
+                peers: peers(&PeerSelector::Peer("12D3KooWpeerA".into())),
+            })
+            .await
+            .expect("reset")
+            .into_inner()
+            .removed;
+        assert_eq!(removed, ["12D3KooWpeerA"]);
+        // At once, for the node's own callers as much as for the client.
+        assert_eq!(trust.score("12D3KooWpeerA").sample_count, 0);
+        let left = client
+            .list_reputation(list(peers(&PeerSelector::All)))
+            .await
+            .expect("list")
+            .into_inner()
+            .peers;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].peer_id, "12D3KooWpeerB");
+
+        // A request naming no peers is refused with the typed reason.
+        let refused = client.list_reputation(list(None)).await.unwrap_err();
+        assert_eq!(
+            kwaai_trust::grpc::reason(&refused),
+            Some(kwaai_trust::service::Reason::InvalidArgument)
+        );
+        drop(handle);
+    }
+
+    /// `Session`'s coverage and storage feeds read scores through the same
+    /// `Trust` trait the gRPC service serves, and give the same answer.
+    #[test]
+    fn session_feeds_and_the_trust_service_agree() {
+        let mut cfg = KwaaiNetConfig::default();
+        cfg.reputation.enabled = true;
+        let trust = empty_trust();
+        let known = libp2p::PeerId::random();
+        let stranger = libp2p::PeerId::random();
+        for i in 0..6 {
+            trust.record(&known.to_base58(), "known", observation(i % 3 != 0));
+        }
+        let listed = trust
+            .list_reputation(&PeerSelector::Peer(known.to_base58()))
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        let want = (listed[0].score, listed[0].tier.as_str().to_string());
+        assert!(want.0 > 0.0, "positive control: the peer has a score");
+
+        let entry = |peer_id| crate::shard_cmd::BlockServerEntry {
+            peer_id,
+            start_block: 0,
+            end_block: 4,
+            public_name: "peer".into(),
+            throughput: 1.0,
+            trust_score: None,
+            lease_v1: false,
+            dial_addrs: Vec::new(),
+        };
+        let update = build_coverage_update(
+            &cfg,
+            &*trust,
+            "Model-X",
+            4,
+            &[entry(known), entry(stranger)],
+            &libp2p::PeerId::random(),
+        );
+        let row = |id: libp2p::PeerId| {
+            let p = update
+                .peers
+                .iter()
+                .find(|p| p.peer_id == id.to_base58())
+                .unwrap();
+            (p.trust_score, p.trust_tier.clone())
+        };
+        assert_eq!(row(known), want);
+        assert_eq!(row(stranger), (0.0, "UNKNOWN".to_string()));
+
+        let storage = build_storage_peers(
+            &cfg,
+            &*trust,
+            &[crate::vpk::VpkNodeEntry {
+                peer_id: known.to_base58(),
+                mode: "eve".into(),
+                capacity_gb: 1.0,
+                tenant_count: 0,
+                vpk_version: "0.5.0".into(),
+                public_name: "known".into(),
+            }],
+        );
+        assert_eq!(
+            (storage[0].trust_score, storage[0].trust_tier.clone()),
+            want
+        );
+    }
+
     #[test]
     fn coverage_update_counts_blocks_and_clamps_ranges() {
         let mut cfg = KwaaiNetConfig::default();
-        // Keep the test hermetic: enabled reputation would read the real
-        // user's on-disk ReputationStore.
+        // Reputation off: the rows carry no trust at all.
         cfg.reputation.enabled = false;
+        let trust = empty_trust();
 
         let entry = |start, end| crate::shard_cmd::BlockServerEntry {
             peer_id: libp2p::PeerId::random(),
@@ -4202,7 +4436,7 @@ mod tests {
         let us = libp2p::PeerId::random();
         let mut ours = entry(0, 3);
         ours.peer_id = us;
-        let update = build_coverage_update(&cfg, "Model-X", 8, &[ours, entry(4, 8)], &us);
+        let update = build_coverage_update(&cfg, &*trust, "Model-X", 8, &[ours, entry(4, 8)], &us);
         assert_eq!(update.dht_prefix, "Model-X");
         assert_eq!(update.total_blocks, 8);
         assert_eq!(update.covered_blocks, 7);
@@ -4213,7 +4447,14 @@ mod tests {
 
         // Overlapping ranges cover fully, and an end past total_blocks
         // must clamp for the bitmap while surviving verbatim on the peer.
-        let update = build_coverage_update(&cfg, "Model-X", 8, &[entry(0, 5), entry(3, 12)], &us);
+        let update = build_coverage_update(
+            &cfg,
+            &*trust,
+            "Model-X",
+            8,
+            &[entry(0, 5), entry(3, 12)],
+            &us,
+        );
         assert_eq!(update.covered_blocks, 8);
         assert!(update.full_coverage);
         assert_eq!(update.peers[1].end_block, 12);
@@ -4222,9 +4463,9 @@ mod tests {
     #[test]
     fn storage_peers_start_unprobed_and_sort_stably() {
         let mut cfg = KwaaiNetConfig::default();
-        // Keep the test hermetic: enabled reputation would read the real
-        // user's on-disk ReputationStore.
+        // Reputation off: the rows carry no trust at all.
         cfg.reputation.enabled = false;
+        let trust = empty_trust();
 
         let entry = |name: &str, peer: &str, cap: f64| crate::vpk::VpkNodeEntry {
             peer_id: peer.into(),
@@ -4239,6 +4480,7 @@ mod tests {
         // order responders answered in.
         let peers = build_storage_peers(
             &cfg,
+            &*trust,
             &[
                 entry("metro", "12D3KooWZ", 48.3),
                 entry("arach", "12D3KooWA", 34.5),

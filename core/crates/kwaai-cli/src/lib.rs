@@ -41,7 +41,7 @@ pub mod rag_api;
 #[cfg(feature = "rag")]
 pub mod rag_cmd;
 pub mod rebalancer;
-pub mod reputation;
+pub use kwaai_trust::reputation;
 pub mod reputation_cmd;
 pub mod routing;
 pub mod run_cmd;

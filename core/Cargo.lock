@@ -3264,9 +3264,15 @@ dependencies = [
  "dirs",
  "ed25519-dalek",
  "libp2p",
+ "prost 0.13.5",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
+ "tonic",
+ "tonic-build",
+ "tonic-types",
  "tracing",
 ]
 

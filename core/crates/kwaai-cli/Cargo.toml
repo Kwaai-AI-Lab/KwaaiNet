@@ -87,7 +87,7 @@ kwaai-daemon = { workspace = true }
 kwaai-p2p = { workspace = true, features = ["tcp", "grpc"] }
 kwaai-p2p-daemon = { workspace = true }
 kwaai-inference = { workspace = true }
-kwaai-trust = { workspace = true }
+kwaai-trust = { workspace = true, features = ["grpc"] }  # grpc: the Trust service client
 kwaai-storage = { workspace = true, optional = true }
 kwaai-rag = { workspace = true, optional = true, features = ["pdf"] }
 uuid = { workspace = true, optional = true }

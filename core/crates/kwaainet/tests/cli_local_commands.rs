@@ -964,9 +964,12 @@ fn reputation_with_no_file() {
     home.run(&["reputation", "show", PEER])
         .ok()
         .stderr_has(&format!("No reputation data for peer: {PEER}"));
+    // The running node holds the store, so with none running reset says to
+    // start it, and writes nothing.
     home.run(&["reputation", "reset", PEER])
-        .ok()
-        .stdout_has(&format!("No reputation data for peer: {PEER}"));
+        .fails()
+        .stderr_has("no node is running")
+        .stderr_has("kwaainet start --daemon");
     assert!(!home.file("reputation.json").exists());
 }
 

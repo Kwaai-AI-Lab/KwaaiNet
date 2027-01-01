@@ -3,21 +3,26 @@
 //! Each node maintains its own view of peer reliability: latency, availability,
 //! and observed vs. claimed throughput.  No global scores, no central authority.
 //!
-//! Persisted to `~/.kwaainet/reputation.json`.
+//! Persisted to `reputation.json` in the node's home directory, whose path the
+//! caller passes in: this crate knows no KwaaiNet configuration. The running
+//! node keeps the one live copy ([`crate::service::LocalTrust`]); everyone
+//! else asks it, or reads the file while the node is stopped.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-
-use crate::config::kwaainet_dir;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
 
-pub fn reputation_file() -> PathBuf {
-    kwaainet_dir().join("reputation.json")
+/// The store's file name inside the node's home directory.
+pub const REPUTATION_FILE: &str = "reputation.json";
+
+/// The store's path inside the node's home directory `home`.
+pub fn reputation_file(home: &Path) -> PathBuf {
+    home.join(REPUTATION_FILE)
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +122,53 @@ pub struct TrustScore {
 }
 
 // ---------------------------------------------------------------------------
+// What a caller asks for, and what it gets back
+// ---------------------------------------------------------------------------
+
+/// Which peers a request is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerSelector {
+    /// Every peer the store holds.
+    All,
+    /// The peer with exactly this base58 peer id. Prefixes are the command
+    /// line's convenience, resolved there against the full list.
+    Peer(String),
+}
+
+/// One peer's record and its score, as a plain value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerReputation {
+    pub peer_id: String,
+    pub public_name: String,
+    pub score: f64,
+    pub tier: TrustTier,
+    pub sample_count: usize,
+    pub avg_latency_ms: f64,
+    pub availability: f64,
+    pub throughput_ratio: Option<f64>,
+    pub first_seen_secs: u64,
+    pub last_seen_secs: u64,
+}
+
+impl PeerReputation {
+    /// `peer_id` is the store's key, which is what reset and lookups use.
+    fn new(peer_id: &str, record: &PeerRecord, score: TrustScore) -> Self {
+        Self {
+            peer_id: peer_id.to_string(),
+            public_name: record.public_name.clone(),
+            score: score.score,
+            tier: score.tier,
+            sample_count: score.sample_count,
+            avg_latency_ms: score.avg_latency_ms,
+            availability: score.availability,
+            throughput_ratio: score.throughput_ratio,
+            first_seen_secs: record.first_seen_secs,
+            last_seen_secs: record.last_seen_secs,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ReputationStore
 // ---------------------------------------------------------------------------
 
@@ -151,12 +203,13 @@ impl ReputationStore {
 
     // ── Persistence ──────────────────────────────────────────────────────────
 
-    pub fn load() -> Self {
-        let path = reputation_file();
+    /// The store at `path`: empty when there is no file, and empty (with a
+    /// warning) when the file does not parse.
+    pub fn load(path: &Path) -> Self {
         if !path.exists() {
             return Self::default();
         }
-        match std::fs::read_to_string(&path)
+        match std::fs::read_to_string(path)
             .context("read reputation file")
             .and_then(|s| serde_json::from_str(&s).context("parse reputation json"))
         {
@@ -168,23 +221,25 @@ impl ReputationStore {
         }
     }
 
-    pub fn save(&self) -> Result<()> {
-        let path = reputation_file();
+    /// Write the store to `path`, in the format [`load`](Self::load) reads.
+    ///
+    /// Written to a temporary file beside it and renamed into place, so a
+    /// reader never sees half a file. The temporary name carries the process
+    /// id: the node and `shard run` (until R14) may save at the same moment.
+    pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, json).context("write reputation file")
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, json).context("write reputation file")?;
+        std::fs::rename(&tmp, path).context("replace reputation file")
     }
 
     // ── Mutation ─────────────────────────────────────────────────────────────
 
+    /// Add one observation of a peer. In memory only: the owner saves.
     pub fn record(&mut self, peer_id_b58: &str, public_name: &str, obs: PeerObservation) {
-        self.record_no_save(peer_id_b58, public_name, obs);
-        let _ = self.save();
-    }
-
-    fn record_no_save(&mut self, peer_id_b58: &str, public_name: &str, obs: PeerObservation) {
         let now = obs.timestamp_secs;
         let record = self
             .peers
@@ -204,12 +259,16 @@ impl ReputationStore {
         record.observations.push_back(obs);
     }
 
+    /// Forget a peer. In memory only: the owner saves. Whether it was known.
     pub fn reset(&mut self, peer_id_b58: &str) -> bool {
-        let removed = self.peers.remove(peer_id_b58).is_some();
-        if removed {
-            let _ = self.save();
-        }
-        removed
+        self.peers.remove(peer_id_b58).is_some()
+    }
+
+    /// Forget every peer; the ids forgotten, sorted.
+    pub fn reset_all(&mut self) -> Vec<String> {
+        let mut ids: Vec<String> = self.peers.drain().map(|(id, _)| id).collect();
+        ids.sort();
+        ids
     }
 
     // ── Scoring ──────────────────────────────────────────────────────────────
@@ -307,12 +366,31 @@ impl ReputationStore {
             b.1.score
                 .partial_cmp(&a.1.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
         });
         scored
     }
 
     pub fn peer_record(&self, peer_id_b58: &str) -> Option<&PeerRecord> {
         self.peers.get(peer_id_b58)
+    }
+
+    /// The peers `selector` names, each with its score: all of them sorted
+    /// by score descending (then peer id), or the one peer, exactly, if known.
+    pub fn list(&self, selector: &PeerSelector) -> Vec<PeerReputation> {
+        let row = |id: &str| {
+            self.peers
+                .get(id)
+                .map(|record| PeerReputation::new(id, record, self.score(id)))
+        };
+        match selector {
+            PeerSelector::All => self
+                .all_scored()
+                .into_iter()
+                .filter_map(|(id, _)| row(&id))
+                .collect(),
+            PeerSelector::Peer(id) => row(id).into_iter().collect(),
+        }
     }
 }
 
@@ -358,7 +436,7 @@ mod tests {
     fn unknown_with_few_samples() {
         let mut store = ReputationStore::default();
         for _ in 0..4 {
-            store.record_no_save("peer1", "Alice", obs(10.0, true));
+            store.record("peer1", "Alice", obs(10.0, true));
         }
         let s = store.score("peer1");
         assert_eq!(s.tier, TrustTier::Unknown);
@@ -369,7 +447,7 @@ mod tests {
     fn trusted_with_good_data() {
         let mut store = ReputationStore::default();
         for _ in 0..10 {
-            store.record_no_save("peer2", "Bob", obs(50.0, true));
+            store.record("peer2", "Bob", obs(50.0, true));
         }
         let s = store.score("peer2");
         // availability=1.0, latency=exp(-0.1)≈0.905, tput=0 → score≈0.5+0+0.181≈0.681
@@ -381,7 +459,7 @@ mod tests {
     fn known_with_high_latency_and_failures() {
         let mut store = ReputationStore::default();
         for i in 0..10 {
-            store.record_no_save("peer3", "Eve", obs(2000.0, i % 2 == 0));
+            store.record("peer3", "Eve", obs(2000.0, i % 2 == 0));
         }
         let s = store.score("peer3");
         // availability≈0.5, latency=exp(-4)≈0.018, tput=0 → score≈0.25+0+0.0036≈0.25
@@ -393,7 +471,7 @@ mod tests {
     fn throughput_ratio_recorded() {
         let mut store = ReputationStore::default();
         for _ in 0..10 {
-            store.record_no_save(
+            store.record(
                 "peer4",
                 "Test",
                 PeerObservation {
@@ -414,7 +492,7 @@ mod tests {
     fn ring_buffer_capped() {
         let mut store = ReputationStore::with_max_observations(5);
         for i in 0..10u64 {
-            store.record_no_save(
+            store.record(
                 "peer5",
                 "Capped",
                 PeerObservation {
@@ -436,9 +514,80 @@ mod tests {
     #[test]
     fn reset_clears_peer() {
         let mut store = ReputationStore::default();
-        store.record_no_save("peer6", "Clear", obs(10.0, true));
+        store.record("peer6", "Clear", obs(10.0, true));
         assert!(store.peer_record("peer6").is_some());
         store.reset("peer6");
         assert!(store.peer_record("peer6").is_none());
+    }
+}
+
+/// `reputation.json` as `main` writes it today loads unchanged, and writes
+/// back in the same shape.
+#[cfg(test)]
+mod file_format {
+    use super::*;
+
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/reputation-main.json"
+    );
+    const ALPHA: &str = "12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3";
+    const EMPTY: &str = "12D3KooWQYhTNQdmr3ArTeUHRYzFg94BKyTkoWBDWez9kSCVe2Xo";
+
+    #[test]
+    fn todays_file_loads_unchanged() {
+        let store = ReputationStore::load(Path::new(FIXTURE));
+        let rows = store.list(&PeerSelector::All);
+        let ids: Vec<&str> = rows.iter().map(|r| r.peer_id.as_str()).collect();
+        assert_eq!(ids, vec![ALPHA, EMPTY], "every peer, by score");
+
+        let alpha = &rows[0];
+        assert_eq!(alpha.public_name, "bootstrap-1.example.org");
+        assert_eq!(alpha.sample_count, 3);
+        assert!((alpha.availability - 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(alpha.throughput_ratio, Some(0.4775));
+        assert_eq!(
+            (alpha.first_seen_secs, alpha.last_seen_secs),
+            (1_700_000_000, 1_700_000_600)
+        );
+        let record = store.peer_record(ALPHA).unwrap();
+        let outcomes: Vec<_> = record
+            .observations
+            .iter()
+            .map(|o| o.lease_outcome)
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                None,
+                Some(LeaseOutcome::BrokenPromise),
+                Some(LeaseOutcome::DeniedHonest)
+            ]
+        );
+        assert_eq!(rows[1].sample_count, 0);
+    }
+
+    #[test]
+    fn a_save_writes_the_same_document() {
+        let original: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(FIXTURE).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = reputation_file(dir.path());
+        ReputationStore::load(Path::new(FIXTURE))
+            .save(&path)
+            .unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written, original);
+    }
+
+    #[test]
+    fn a_file_without_max_observations_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = reputation_file(dir.path());
+        std::fs::write(&path, r#"{"peers":{}}"#).unwrap();
+        let store = ReputationStore::load(&path);
+        assert!(store.list(&PeerSelector::All).is_empty());
+        assert_eq!(store.max_observations, 100);
     }
 }

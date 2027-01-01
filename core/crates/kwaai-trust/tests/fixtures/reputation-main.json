@@ -1,0 +1,39 @@
+{
+  "peers": {
+    "12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3": {
+      "peer_id_b58": "12D3KooWH3uVF6wv47WnArKHk5p6cvgCJEb74UTmxztmQDc298L3",
+      "public_name": "bootstrap-1.example.org",
+      "observations": [
+        {
+          "timestamp_secs": 1700000000,
+          "latency_ms": 85.0,
+          "success": true,
+          "observed_tps": 47.75,
+          "claimed_tps": 100.0
+        },
+        {
+          "timestamp_secs": 1700000300,
+          "latency_ms": 91.5,
+          "success": false,
+          "lease_outcome": "BrokenPromise"
+        },
+        {
+          "timestamp_secs": 1700000600,
+          "latency_ms": 80.0,
+          "success": true,
+          "lease_outcome": "DeniedHonest"
+        }
+      ],
+      "first_seen_secs": 1700000000,
+      "last_seen_secs": 1700000600
+    },
+    "12D3KooWQYhTNQdmr3ArTeUHRYzFg94BKyTkoWBDWez9kSCVe2Xo": {
+      "peer_id_b58": "12D3KooWQYhTNQdmr3ArTeUHRYzFg94BKyTkoWBDWez9kSCVe2Xo",
+      "public_name": "12D3KooWQYhT",
+      "observations": [],
+      "first_seen_secs": 1700000000,
+      "last_seen_secs": 1700000000
+    }
+  },
+  "max_observations": 100
+}
