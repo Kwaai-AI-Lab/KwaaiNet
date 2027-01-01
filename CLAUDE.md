@@ -229,7 +229,7 @@ Full playbook: [docs/PORTABILITY.md](docs/PORTABILITY.md). Tooling:
 
 | Project | Crates | CLI files | Docs |
 |---------|--------|-----------|------|
-| **kwaai-trust** | kwaai-trust, kwaai-wasm | identity.rs, reputation.rs, reputation_cmd.rs | `projects/kwaai-trust/` |
+| **kwaai-trust** | kwaai-trust, kwaai-wasm | identity.rs, reputation_cmd.rs | `projects/kwaai-trust/` |
 | **kwaai-network** | kwaai-p2p, kwaai-p2p-daemon (control-socket protocol), kwaai-hivemind-dht, kwaai-rpc | p2p_cmd.rs, node.rs | `projects/kwaai-network/` |
 | **kwaai-compute** | kwaai-inference | shard_cmd.rs, block_rpc.rs | `projects/kwaai-compute/` |
 | **kwaai-storage** | kwaai-storage | vpk.rs | `projects/kwaai-storage/` |

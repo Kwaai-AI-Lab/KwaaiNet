@@ -13,9 +13,16 @@ It does **not** handle P2P transport, inference, or storage.
 | `kwaai-trust` | `core/crates/kwaai-trust/` | Identity, VC wallet, trust scoring |
 | `kwaai-wasm` | `core/crates/kwaai-wasm/` | WASM bindings for browser nodes |
 
-CLI entry points in `core/crates/kwaai-cli/src/`:
-- `identity.rs` — `kwaainet identity` subcommands (show, import-vc, list-vcs, verify-vc)
-- `reputation_cmd.rs` — `kwaainet reputation` subcommands (list, show, reset)
+`kwaai-trust` depends on no other KwaaiNet crate. The running node (`kwaainet run-node`)
+keeps the one live reputation store and serves it as the `Trust` gRPC service
+(`proto/trust.proto`: `ListReputation`, `ResetReputation`, each for one peer or all);
+it is the only process that writes `reputation.json`, apart from `shard run` in the
+CLI until R14. With no node running, `reputation list` and `show` read the file and
+`reset` says to start the node.
+
+CLI entry points in `core/crates/kwaai-cli/src/` (argument parsing and output only):
+- `identity.rs` — `kwaainet identity` subcommands (show, import-vc, list-vcs, verify-vc, sign-binding)
+- `reputation_cmd.rs` — `kwaainet reputation` subcommands (list, show, reset), over the `Trust` service
 
 ## Build & test
 
@@ -53,10 +60,13 @@ wasm-pack build core/crates/kwaai-wasm --target bundler
 | `kwaai-trust/src/trust_score.rs` | Local score computation, time decay, tier enum |
 | `kwaai-trust/src/verify.rs` | VC verification, signature checks |
 | `kwaai-trust/src/storage.rs` | Credential wallet persistence (`~/.kwaainet/credentials/`) |
-| `kwaai-cli/src/identity.rs` | `kwaainet identity` command handler |
-| `kwaai-cli/src/identity.rs` | `kwaainet identity` handler — DID, VC import/list/verify |
-| `kwaai-cli/src/reputation_cmd.rs` | `kwaainet reputation` handler — trust tiers and scores |
-| `kwaai-cli/src/reputation.rs` | Local reputation store and scoring |
+| `kwaai-trust/src/wallet.rs` | Credential import/list/verify and summit `sign_binding` (key passed in) |
+| `kwaai-trust/src/reputation.rs` | Local reputation store and scoring (`reputation.json`) |
+| `kwaai-trust/src/service.rs` | The `Trust` trait and `LocalTrust`, the node's live store |
+| `kwaai-trust/src/grpc.rs` | `Trust` gRPC adapter (feature `grpc`) |
+| `kwaai-trust/proto/trust.proto` | The `Trust` service |
+| `kwaai-cli/src/identity.rs` | `kwaainet identity` handler — output only |
+| `kwaai-cli/src/reputation_cmd.rs` | `kwaainet reputation` handler — output only |
 
 ## Do not
 
