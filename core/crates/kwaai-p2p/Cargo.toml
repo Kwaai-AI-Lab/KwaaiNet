@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "P2P networking layer for KwaaiNet - in-process rust-libp2p swarm"
+description = "Connects this node to other nodes: identity key, connections, relays, DHT, and calling or serving a peer."
 keywords = ["p2p", "dht", "kademlia", "networking", "decentralized"]
 
 [dependencies]
@@ -40,6 +40,14 @@ anyhow = { workspace = true }
 # Logging
 tracing = { workspace = true }
 
+# The Network service's gRPC adapter (feature `grpc`). Without the feature
+# this crate carries no tonic at all.
+tonic = { workspace = true, optional = true }
+tonic-types = { workspace = true, optional = true }
+
+[build-dependencies]
+tonic-build = { workspace = true, optional = true }
+
 [dev-dependencies]
 tokio-test = "0.4"
 tracing-subscriber = { workspace = true }
@@ -61,3 +69,7 @@ ipv6 = []
 # 0.47), so it is OFF by default: the published crate carries no patch and must
 # still compile. See `kad_protocols()` in src/config.rs.
 kad-multi-protocol = []
+# The Network service as gRPC: proto/network.proto and its tonic adapter
+# (src/network/grpc.rs). Start-up turns it on to serve the service; the
+# command line turns it on for the client.
+grpc = ["dep:tonic", "dep:tonic-types", "dep:tonic-build"]

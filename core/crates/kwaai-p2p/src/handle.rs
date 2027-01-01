@@ -442,6 +442,12 @@ impl NetworkHandle {
         *self.announce_rx.borrow()
     }
 
+    /// The budget every outbound unary call runs under
+    /// ([`NetworkConfig::request_timeout`](crate::NetworkConfig)).
+    pub fn request_timeout(&self) -> std::time::Duration {
+        self.request_timeout
+    }
+
     /// This node's peer ID. Available without touching the event loop.
     pub fn peer_id(&self) -> PeerId {
         self.local_peer_id

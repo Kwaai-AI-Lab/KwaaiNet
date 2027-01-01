@@ -1,6 +1,12 @@
 //! # kwaai-p2p
 //!
-//! The in-process rust-libp2p swarm for a KwaaiNet node.
+//! Connects this node to other nodes: identity key, connections, relays, DHT,
+//! and calling or serving a peer.
+//!
+//! The in-process rust-libp2p swarm for a KwaaiNet node. Other crates reach
+//! peers through the [`PeerRpc`] trait, and the rest of the process reaches
+//! this node's own view of the network through the [`network::Network`]
+//! service (served over gRPC with the `grpc` feature).
 //!
 //! A [`NetworkService`] owns the `Swarm` on its own tokio task; everything else
 //! talks to it through a clonable [`NetworkHandle`]. That split exists because
@@ -48,6 +54,7 @@ pub mod identity;
 pub mod kad_dials;
 pub mod lan;
 pub mod learned_addrs;
+pub mod network;
 pub mod peer_cache;
 pub mod peer_record;
 pub mod peer_rpc;
