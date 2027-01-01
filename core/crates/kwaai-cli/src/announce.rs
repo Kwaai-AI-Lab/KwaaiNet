@@ -2361,4 +2361,29 @@ mod tests {
             }
         }
     }
+
+    /// The names shard and storage hand the record listing must hash to the
+    /// same `SHA1(msgpack(name))` ids this module publishes under, or every
+    /// row comes back unnamed.
+    #[test]
+    fn dht_key_names_cover_the_registries_and_agree_with_announce() {
+        use crate::config_ext::NodeConfigExt as _;
+        let config = crate::config::KwaaiNetConfig::default();
+        let mut names = crate::shard_cmd::dht_key_names(&config);
+        names.extend(crate::vpk::dht_key_names());
+        let keys = crate::dht_records::known_keys(names);
+
+        let by_name = |n: &str| keys.iter().find(|k| k.name == n).cloned();
+        for name in [
+            PETALS_MODELS_KEY,
+            VPK_NODES_KEY,
+            crate::shard_cmd::INFERENCE_NODES_DHT_KEY,
+        ] {
+            let found = by_name(name).unwrap_or_else(|| panic!("{name} must be nameable"));
+            assert_eq!(found.key_id, hex::encode(dht_id(name)));
+        }
+
+        let block0 = format!("{}.0", config.effective_dht_prefix());
+        assert!(by_name(&block0).is_some(), "block keys must be nameable");
+    }
 }

@@ -86,7 +86,7 @@ pub fn cache_path_in(dir: &Path) -> PathBuf {
 
 /// The default cache path: `<kwaainet_dir>/peer-cache.json`.
 pub fn default_cache_path() -> PathBuf {
-    cache_path_in(&crate::config::kwaainet_dir())
+    cache_path_in(&kwaai_config::kwaainet_dir())
 }
 
 impl PeerCache {

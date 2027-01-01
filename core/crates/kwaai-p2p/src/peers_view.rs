@@ -14,10 +14,10 @@
 
 use std::collections::HashSet;
 
-use kwaai_p2p::{is_circuit, NetworkConfig};
+use crate::{is_circuit, NetworkConfig};
 use libp2p::{Multiaddr, PeerId};
 
-use crate::config::KwaaiNetConfig;
+use kwaai_config::KwaaiNetConfig;
 
 /// How a connection reaches the peer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

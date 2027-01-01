@@ -517,6 +517,11 @@ fn vpk_dht_id(raw_key: &str) -> Vec<u8> {
 /// DHT key under which VPK-capable nodes advertise themselves.
 pub const VPK_NODES_DHT_KEY: &str = "_kwaai.vpk.nodes";
 
+/// The DHT keys storage publishes under, for naming records in a listing.
+pub fn dht_key_names() -> Vec<String> {
+    vec![VPK_NODES_DHT_KEY.to_string()]
+}
+
 /// Query the bootstrap peers for the VPK node registry.
 ///
 /// Shared by `kwaainet vpk discover` and the gRPC `storage_discovery`

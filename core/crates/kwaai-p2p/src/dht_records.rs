@@ -1,33 +1,74 @@
-//! Projecting hivemind DHT records onto the gRPC surface.
+//! Projecting hivemind DHT records into plain, displayable rows.
 //!
 //! [`render_value`] is structural and schema-free: it decodes msgpack and shows
 //! what is there, never guessing at field names it cannot verify.
 
-use crate::config_ext::NodeConfigExt as _;
 use kwaai_hivemind_dht::{DHTExpiration, LocalRecord, Stored};
-use kwaai_rpc::prost::{encoding::encoded_len_varint, Message};
-use kwaai_rpc::v1::{DhtKnownKey, DhtRecord, DhtRecordKind, DhtSubkey, DhtValueView};
+use sha1::{Digest, Sha1};
 
-use crate::announce::{dht_id, PETALS_MODELS_KEY, VPK_NODES_KEY};
-use crate::config::KwaaiNetConfig;
+/// The DHT id a hivemind key name hashes to: `SHA1(msgpack(name))`.
+pub fn dht_id(raw_key: &str) -> Vec<u8> {
+    let packed = rmp_serde::to_vec(raw_key).expect("msgpack key");
+    Sha1::new().chain_update(&packed).finalize().to_vec()
+}
 
-/// Cap on the per-block keys [`known_keys`] derives; the block count is a
-/// heuristic when the model is not on disk, so it needs a bound.
-const MAX_KNOWN_BLOCK_KEYS: u32 = 1024;
+/// A key name and the DHT id it hashes to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DhtKnownKey {
+    /// Hex of the DHT id.
+    pub key_id: String,
+    pub name: String,
+}
 
-/// Every key this node can name, with the DHT id each hashes to — the reverse
-/// table for `key_name`.
-pub fn known_keys(config: &KwaaiNetConfig) -> Vec<DhtKnownKey> {
-    let prefix = config.effective_dht_prefix();
-    let blocks = config.model_total_blocks().max(0) as u32;
+/// Whether a record holds one value or a dictionary of subkeys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DhtRecordKind {
+    #[default]
+    Regular,
+    Dictionary,
+}
 
-    let mut names = vec![
-        PETALS_MODELS_KEY.to_string(),
-        crate::shard_cmd::INFERENCE_NODES_DHT_KEY.to_string(),
-        VPK_NODES_KEY.to_string(),
-    ];
-    names.extend((0..blocks.min(MAX_KNOWN_BLOCK_KEYS)).map(|b| format!("{prefix}.{b}")));
+/// One record this node holds.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DhtRecord {
+    pub key_id: String,
+    pub key_name: String,
+    pub kind: DhtRecordKind,
+    pub in_cache: bool,
+    pub subkey_count: u32,
+    pub value_bytes: u64,
+    pub expiration: f64,
+    pub expires_in_secs: f64,
+    pub latest_expiration: Option<f64>,
+    pub dict_maxsize: Option<u64>,
+    pub value: Option<DhtValueView>,
+    pub subkeys: Vec<DhtSubkey>,
+    pub values_truncated: bool,
+}
 
+/// One subkey of a dictionary record.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DhtSubkey {
+    pub subkey: String,
+    pub expiration: f64,
+    pub expires_in_secs: f64,
+    pub value_bytes: u64,
+    pub value: Option<DhtValueView>,
+}
+
+/// A value, decoded as far as its bytes allow.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DhtValueView {
+    pub msgpack_type: String,
+    pub rendered: String,
+    pub raw_bytes: u64,
+    pub ext_code: Option<i32>,
+    pub decoded: bool,
+}
+
+/// Every key named in `names`, with the DHT id each hashes to — the reverse
+/// table for `key_name`. The names come from the domains that publish them.
+pub fn known_keys(names: Vec<String>) -> Vec<DhtKnownKey> {
     names
         .into_iter()
         .map(|name| DhtKnownKey {
@@ -87,10 +128,26 @@ pub enum HeldValue {
     Vanished,
 }
 
-/// What `msg` adds to a reply as a length-delimited field: tag, length, body.
-fn field_len(msg: &impl Message) -> usize {
-    let body = msg.encoded_len();
-    1 + encoded_len_varint(body as u64) + body
+/// About what a view adds to an encoded reply: its strings plus a fixed
+/// allowance for tags, lengths and the numeric fields.
+trait FieldLen {
+    fn field_len(&self) -> usize;
+}
+
+impl FieldLen for DhtValueView {
+    fn field_len(&self) -> usize {
+        32 + self.msgpack_type.len() + self.rendered.len()
+    }
+}
+
+impl FieldLen for DhtSubkey {
+    fn field_len(&self) -> usize {
+        48 + self.subkey.len() + self.value.as_ref().map_or(0, FieldLen::field_len)
+    }
+}
+
+fn field_len(view: &impl FieldLen) -> usize {
+    view.field_len()
 }
 
 /// Copy as much of `stored` as `budget` could possibly admit: raw size is a
@@ -170,7 +227,7 @@ pub fn local_record(
     DhtRecord {
         key_id: hex::encode(&s.key),
         key_name: key_name.to_string(),
-        kind: kind as i32,
+        kind,
         in_cache: record.in_cache,
         subkey_count: s.subkeys.unwrap_or(0) as u32,
         value_bytes: s.value_bytes as u64,
@@ -632,21 +689,13 @@ mod tests {
     /// The ids must be the same `SHA1(msgpack(name))` the announce path
     /// publishes under, or every row comes back unnamed.
     #[test]
-    fn known_keys_cover_the_registries_and_agree_with_announce() {
-        let config = KwaaiNetConfig::default();
-        let keys = known_keys(&config);
-
-        let by_name = |n: &str| keys.iter().find(|k| k.name == n).cloned();
-        for name in [
-            PETALS_MODELS_KEY,
-            VPK_NODES_KEY,
-            crate::shard_cmd::INFERENCE_NODES_DHT_KEY,
-        ] {
-            let found = by_name(name).unwrap_or_else(|| panic!("{name} must be nameable"));
-            assert_eq!(found.key_id, hex::encode(dht_id(name)));
-        }
-
-        let block0 = format!("{}.0", config.effective_dht_prefix());
-        assert!(by_name(&block0).is_some(), "block keys must be nameable");
+    fn known_keys_hash_each_name_as_announce_does() {
+        let keys = known_keys(vec!["_petals.models".to_string(), "m.0".to_string()]);
+        assert_eq!(keys.len(), 2);
+        // SHA1(msgpack("_petals.models")), as the announce path derives it.
+        let packed = rmp_serde::to_vec("_petals.models").unwrap();
+        let want = Sha1::new().chain_update(&packed).finalize().to_vec();
+        assert_eq!(keys[0].key_id, hex::encode(want));
+        assert_eq!(keys[1].name, "m.0");
     }
 }

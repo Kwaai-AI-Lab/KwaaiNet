@@ -38,6 +38,7 @@
 pub mod addresses;
 pub mod behaviour;
 pub mod config;
+pub mod dht_records;
 pub mod dht_service;
 pub mod diag;
 pub mod dial_backoff;
@@ -47,7 +48,10 @@ pub mod identity;
 pub mod kad_dials;
 pub mod lan;
 pub mod learned_addrs;
+pub mod peer_cache;
 pub mod peer_record;
+pub mod peers_view;
+pub mod placement;
 pub mod raw_stream;
 pub mod reachability;
 pub mod relay_manager;

@@ -3769,6 +3769,24 @@ pub async fn connect_for_discovery(
 /// DHT key under which nodes advertise Ollama / shard-API availability.
 pub const INFERENCE_NODES_DHT_KEY: &str = "_kwaai.inference.nodes";
 
+/// Cap on the per-block keys [`dht_key_names`] derives; the block count is a
+/// heuristic when the model is not on disk, so it needs a bound.
+const MAX_KNOWN_BLOCK_KEYS: u32 = 1024;
+
+/// The DHT keys shard serving publishes under, for naming records in a
+/// listing: the model registry, the inference registry and one key per block.
+pub fn dht_key_names(config: &KwaaiNetConfig) -> Vec<String> {
+    use crate::config_ext::NodeConfigExt as _;
+    let prefix = config.effective_dht_prefix();
+    let blocks = config.model_total_blocks().max(0) as u32;
+    let mut names = vec![
+        crate::announce::PETALS_MODELS_KEY.to_string(),
+        INFERENCE_NODES_DHT_KEY.to_string(),
+    ];
+    names.extend((0..blocks.min(MAX_KNOWN_BLOCK_KEYS)).map(|b| format!("{prefix}.{b}")));
+    names
+}
+
 /// Discover the best available inference peer from the DHT.
 ///
 /// Queries `_kwaai.inference.nodes` first (direct Ollama/shard nodes); falls

@@ -3191,7 +3191,9 @@ fn build_dht_records(
     keys: &BTreeSet<Vec<u8>>,
     limit: usize,
 ) -> DhtRecordsReply {
-    let known = crate::dht_records::known_keys(cfg);
+    let mut key_names = crate::shard_cmd::dht_key_names(cfg);
+    key_names.extend(crate::vpk::dht_key_names());
+    let known = crate::dht_records::known_keys(key_names);
     let names: HashMap<&str, &str> = known
         .iter()
         .map(|k| (k.key_id.as_str(), k.name.as_str()))
@@ -3236,9 +3238,59 @@ fn build_dht_records(
     DhtRecordsReply {
         server_time: now_rfc3339(),
         values_truncated: records.iter().any(|r| r.values_truncated),
-        records,
-        known_keys: known,
+        records: records.into_iter().map(wire_dht_record).collect(),
+        known_keys: known
+            .into_iter()
+            .map(|k| kwaai_rpc::v1::DhtKnownKey {
+                key_id: k.key_id,
+                name: k.name,
+            })
+            .collect(),
         total_records: total_records as u32,
+    }
+}
+
+/// A DHT record row as `Session` sends it.
+fn wire_dht_record(r: crate::dht_records::DhtRecord) -> kwaai_rpc::v1::DhtRecord {
+    use crate::dht_records::DhtRecordKind as Kind;
+    use kwaai_rpc::v1::DhtRecordKind as WireKind;
+    kwaai_rpc::v1::DhtRecord {
+        key_id: r.key_id,
+        key_name: r.key_name,
+        kind: match r.kind {
+            Kind::Regular => WireKind::Regular as i32,
+            Kind::Dictionary => WireKind::Dictionary as i32,
+        },
+        in_cache: r.in_cache,
+        subkey_count: r.subkey_count,
+        value_bytes: r.value_bytes,
+        expiration: r.expiration,
+        expires_in_secs: r.expires_in_secs,
+        latest_expiration: r.latest_expiration,
+        dict_maxsize: r.dict_maxsize,
+        value: r.value.map(wire_dht_value),
+        subkeys: r
+            .subkeys
+            .into_iter()
+            .map(|k| kwaai_rpc::v1::DhtSubkey {
+                subkey: k.subkey,
+                expiration: k.expiration,
+                expires_in_secs: k.expires_in_secs,
+                value_bytes: k.value_bytes,
+                value: k.value.map(wire_dht_value),
+            })
+            .collect(),
+        values_truncated: r.values_truncated,
+    }
+}
+
+fn wire_dht_value(v: crate::dht_records::DhtValueView) -> kwaai_rpc::v1::DhtValueView {
+    kwaai_rpc::v1::DhtValueView {
+        msgpack_type: v.msgpack_type,
+        rendered: v.rendered,
+        raw_bytes: v.raw_bytes,
+        ext_code: v.ext_code,
+        decoded: v.decoded,
     }
 }
 

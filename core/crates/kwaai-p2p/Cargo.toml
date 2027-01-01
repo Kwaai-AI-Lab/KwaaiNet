@@ -20,6 +20,12 @@ kwaai-hivemind-dht = { workspace = true }  # hivemind unary wire codec
 uuid = { workspace = true }                # 16-byte call IDs on the unary wire
 prost = { workspace = true }               # DHT request/response encode/decode
 if-addrs = "0.15"                          # interface subnets for the same-router rule (lan.rs)
+kwaai-config = { workspace = true }        # bootstrap and relay lists; the peer cache's directory
+sha1 = "0.10"                              # DHT ids and placement distances
+hex = "0.4"
+rmp-serde = { workspace = true }           # msgpack key names for DHT ids
+rmp = "0.8"                                # marker-level msgpack scanning (dht_records.rs)
+rmpv = "1.0"                               # rendering DHT record values
 
 # Serialization
 serde = { workspace = true }
@@ -37,10 +43,10 @@ tracing = { workspace = true }
 tokio-test = "0.4"
 tracing-subscriber = { workspace = true }
 tempfile = "3"
-rmp-serde = { workspace = true }  # msgpack subkeys in the DHT service tests
+sha2 = "0.10"                     # placement tests: the DHT id is not SHA256
+# Never resolve ~/.kwaainet to the developer's real one under `cargo test`.
+kwaai-config = { workspace = true, features = ["test-sandbox"] }
 serde_yaml = { workspace = true } # the `ipv6` config key is written as YAML
-rmpv = "1.0"                      # msgpack record values in the live DHT test
-sha1 = "0.10"                     # DHTID derivation in the live DHT test
 
 [features]
 default = ["tcp", "ipv6"]

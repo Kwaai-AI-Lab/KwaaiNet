@@ -55,7 +55,8 @@
 //! built on — it ranks whatever candidate set it is handed, so widening the set
 //! is the only change a later phase needs to make here.
 
-use kwaai_p2p::{KnownPeer, PeerId};
+use crate::KnownPeer;
+use libp2p::PeerId;
 use sha1::{Digest, Sha1};
 
 /// A peer eligible to hold a record, with its hivemind DHTID precomputed.
@@ -256,7 +257,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::announce::dht_id;
+    use crate::dht_records::dht_id;
 
     /// A candidate with a hand-chosen DHTID, so distance is arithmetic the test
     /// can predict rather than whatever SHA1 happens to produce.
@@ -586,7 +587,7 @@ mod tests {
 
         let keys = [
             dht_id("_petals.models"),
-            dht_id(crate::shard_cmd::INFERENCE_NODES_DHT_KEY),
+            dht_id("_kwaai.inference.nodes"),
             dht_id("Qwen/Qwen3-8B-hf.0"),
             dht_id("Qwen/Qwen3-8B-hf.17"),
         ];

@@ -19,7 +19,7 @@ pub mod commands;
 pub use kwaai_config as config;
 pub mod config_ext;
 pub mod daemon;
-pub mod dht_records;
+pub use kwaai_p2p::dht_records;
 pub mod display;
 #[cfg(feature = "rag")]
 pub mod eval_dump;
@@ -34,9 +34,7 @@ pub mod monitor;
 pub mod ollama;
 pub mod ollama_proxy;
 pub mod p2p_cmd;
-pub mod peer_cache;
-pub mod peers_view;
-pub mod placement;
+pub use kwaai_p2p::{peer_cache, peers_view, placement};
 pub mod progress;
 #[cfg(feature = "rag")]
 pub mod rag_api;
