@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# End-to-end test of updating a node run by launchd or systemd (#412).
+# End-to-end test of updating (#412), stopping and restarting (#414) a node run by
+# launchd or systemd.
 # Usage: service-update-test.sh <kwaainet labelled 0.7.6> [work dir] [case...]
 # Cases: writable, readonly, plain (a plain daemon holds the lock while the
 # service waits), about half a minute each; broken (as plain, but the service can
 # never start a node), 2 minutes; and auto (about 6 minutes: the node's
 # own first update check). Default: all but auto.
+# Also: stop restart reconnect, and plain-stop plain-restart plain-reconnect (the
+# same with a plain daemon holding the lock), nopid-stop nopid-restart (the PID
+# file is missing), and plain-flags-restart (refused: the service would drop the
+# daemon's flags), under half a minute each. No update,
+# no download.
 # The node has its own HOME, config and ports and joins no network. The service
 # uses the real name, so this refuses to run where that service exists.
 # On a Mac where launchd has that name disabled (`launchctl print-disabled
@@ -22,6 +28,7 @@ else
   systemctl --user show-environment >/dev/null || { echo "no systemd user session"; exit 2; }
   systemctl --user cat kwaainet >/dev/null 2>&1 && { echo "a real kwaainet service exists here; not touching it"; exit 2; }
 fi
+mkdir -p "$BASE" && BASE=$(cd "$BASE" && pwd -P)   # as /proc and argv will show it
 FAIL=0; check(){ if [ "$2" = "$3" ]; then echo "  PASS $1: $2"; else echo "  FAIL $1: got '$2', want '$3'"; FAIL=1; fi; }
 exe_of(){ [ -n "$1" ] || return; if [ -e "/proc/$1/exe" ]; then readlink "/proc/$1/exe"; else lsof -a -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | grep '/kwaainet' | head -1; fi; }
 real(){ (cd "$(dirname "$1")" && echo "$(pwd -P)/$(basename "$1")"); }
@@ -34,9 +41,37 @@ svc_unload(){ [ -n "$SVC" ] || return 0
 # The service's node, and a plain daemon: whatever still runs from this case.
 cleanup(){ svc_unload; [ -n "${C:-}" ] && pkill -f "^$C/.*kwaainet run-node"; }
 trap cleanup EXIT
+nodes(){ pgrep -f "^$C/bin/kwaainet run-node" | tr '\n' ' ' | sed 's/ $//'; }
+command_case(){
+  K(){ env -i $VARS XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" KWAAINET_NO_AUTO_UPDATE=1 "$C/bin/kwaainet" "$@"; }
+  sleep 11   # past launchd's restart throttle
+  case $1 in nopid-*) rm "$C/k/run/kwaainet.pid";; esac
+  if [ $1 = plain-flags-restart ]; then
+    K $CMD > "$C/cmd.log" 2>&1; check "restart is refused" $? 1; sleep 13
+    check "the flag is named" "$(grep -c 'start --daemon --no-contribute' "$C/cmd.log")" 1
+    check "the same node runs on" "$(cat "$C/k/run/kwaainet.pid")$(kill -0 "$OLD" && echo ' alive')" "$OLD alive"
+    tail -2 "$C/cmd.log"; cleanup; sleep 2; return
+  fi
+  K $CMD > "$C/cmd.log" 2>&1; check "$CMD exit" $? 0; tail -n +4 "$C/cmd.log" | grep -v '^─'
+  sleep 13   # past systemd's RestartSec
+  if [ $CMD = stop ]; then
+    check "nodes running" "$(nodes)" ""
+    check "PID file" "$(cat "$C/k/run/kwaainet.pid" 2>/dev/null)" ""
+    K service restart > "$C/start-again.log" 2>&1; check "service restart exit" $? 0
+    for _ in $(seq 40); do [ -s "$C/k/run/kwaainet.pid" ] && break; sleep 0.5; done; sleep 2
+  fi
+  NEW=$(cat "$C/k/run/kwaainet.pid" 2>/dev/null)
+  check "a new node is running" "$([ -n "$NEW" ] && [ "$NEW" != "$OLD" ] && kill -0 "$NEW" 2>/dev/null && echo yes)" yes
+  check "it is the only one" "$(nodes)" "$NEW"
+  check "it is the service's" "$(svc_pid)" "$NEW"
+  [ $CMD != stop ] && check "$CMD names it" "$(grep -c "PID $NEW)" "$C/cmd.log")" 1
+  cleanup; sleep 2
+}
 run_case(){ # name
-  C=$BASE/$1; MODE=555; WANT=$C/home/.cargo/bin/kwaainet; AUTO=false; echo "== $1"
-  [ "$1" != writable ] && [ "$1" != plain ] && [ "$1" != broken ] || { MODE=755; WANT=$C/bin/kwaainet; }; [ "$1" = auto ] && AUTO=true
+  C=$BASE/$1; MODE=555; WANT=$C/home/.cargo/bin/kwaainet; AUTO=false; CMD=; PLAIN=; echo "== $1"
+  case $1 in plain*|broken) PLAIN=1;; esac
+  case $1 in *stop|*restart|*reconnect) CMD=${1##*-};; esac
+  [ "$1" != writable ] && [ "$1" != plain ] && [ "$1" != broken ] && [ -z "$CMD" ] || { MODE=755; WANT=$C/bin/kwaainet; }; [ "$1" = auto ] && AUTO=true
   mkdir -p "$C/bin" "$C/home/.cargo" "$C/k/logs" "$C/tmp"; cp "$SRC" "$C/bin/kwaainet"
   cat > "$C/k/config.yaml" <<Y
 announce_self: false
@@ -69,13 +104,14 @@ Y
   else SVC=$C/home/.config/systemd/user/kwaainet.service; mkdir -p "$(dirname "$SVC")"
     { echo '[Service]'; echo "ExecStart=$C/bin/kwaainet run-node"; for v in $VARS; do echo "Environment=$v"; done
       echo Restart=always; echo RestartSec=10; echo "StandardOutput=append:$LOG"; echo "StandardError=append:$LOG"; } > "$SVC"; fi
-  if [ $1 = plain ] || [ $1 = broken ]; then env -i $VARS KWAAINET_NO_AUTO_UPDATE=1 "$C/bin/kwaainet" start --daemon > "$C/start.log" 2>&1
+  if [ $PLAIN ]; then env -i $VARS KWAAINET_NO_AUTO_UPDATE=1 "$C/bin/kwaainet" start --daemon $([ $1 = plain-flags-restart ] && echo --no-contribute) > "$C/start.log" 2>&1
     for _ in $(seq 60); do grep -q 'node running' "$LOG" 2>/dev/null && break; sleep 0.5; done; fi
   [ $1 = broken ] && { sed "s#$C/k<#/dev/null/k<#; s#KWAAINET_HOME=$C/k\$#KWAAINET_HOME=/dev/null/k#" "$SVC" > "$SVC.new" && mv "$SVC.new" "$SVC"; }
   svc_load; for _ in $(seq 60); do grep -q 'node running' "$LOG" 2>/dev/null && break; sleep 0.5; done
   OLD=$(cat "$C/k/run/kwaainet.pid" 2>/dev/null); check "the node is the old binary" "$(exe_of "$OLD")" "$(real "$C/bin/kwaainet")"
-  [ $FAIL = 0 ] || { echo "the service did not start; stopping here"; exit 1; }
+  [ "$(exe_of "$OLD")" = "$(real "$C/bin/kwaainet")" ] || { echo "the node did not start; stopping here"; exit 1; }
   chmod $MODE "$C/bin"
+  if [ $CMD ]; then command_case $1; return; fi
   if [ $1 = auto ]; then
     for _ in $(seq 480); do [ -x "$WANT" ] && [ "$(grep -c 'KwaaiNet node starting' "$LOG")" -gt 1 ] && break; sleep 1; done; sleep 15
   else

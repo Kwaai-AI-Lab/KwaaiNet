@@ -9,6 +9,15 @@ if ((& $Src --version) -notmatch '0\.7\.6') { throw "the binary must say 0.7.6" 
 $script:fail = 0
 function Check($what, $got, $want) { if ("$got" -eq "$want") { "  PASS ${what}: $got" } else { "  FAIL ${what}: got '$got', want '$want'"; $script:fail = 1 } }
 function ExeOf($id) { (Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue).ExecutablePath }
+# Output goes to files, not PowerShell's `*>`: that reads a pipe until it closes, and
+# a daemon started by the command inherits the pipe and holds it open. For the same
+# reason this waits for the one process, not `-Wait`, which waits for its children too.
+function Run($name, $minutes, [string[]]$argv) {
+  $p = Start-Process "$bin\kwaainet.exe" -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput "$Base\$name.log" -RedirectStandardError "$Base\$name.err.log"
+  $null = $p.Handle   # without this, Windows PowerShell 5.1 loses the exit code
+  if (-not $p.WaitForExit($minutes * 60000)) { throw "'kwaainet $argv' still running after $minutes minutes (logs in $Base)" }
+  $script:code = $p.ExitCode
+}
 $bin = "$Base\bin"; $other = "$Base\other"; $k = "$Base\k"; $tmp = "$Base\tmp"
 New-Item -ItemType Directory -Force $bin, $other, $k, $tmp | Out-Null
 Copy-Item $Src "$bin\kwaainet.exe"; Copy-Item $Src "$other\kwaainet.exe"   # a different copy, first on PATH
@@ -41,13 +50,13 @@ $new = $null
 try {
   $ErrorActionPreference = "Continue"
   $pidFile = "$k\run\kwaainet.pid"
-  & "$bin\kwaainet.exe" start --daemon --no-contribute *> "$Base\start.log"
+  Run start 2 @('start', '--daemon', '--no-contribute')
   for ($i = 0; $i -lt 40 -and -not (Test-Path $pidFile); $i++) { Start-Sleep -Milliseconds 500 }
   Start-Sleep 5
   $old = (Get-Content $pidFile).Trim()
   Check "node started from the old binary" (ExeOf $old) "$bin\kwaainet.exe"
-  & "$bin\kwaainet.exe" update --force *> "$Base\update.log"
-  "  update exit=$LASTEXITCODE"
+  Run update 30 @('update', '--force')
+  "  update exit=$script:code"
   for ($i = 0; $i -lt 60; $i++) {
     $new = if (Test-Path $pidFile) { (Get-Content $pidFile).Trim() } else { $null }
     if ($new -and $new -ne $old -and (ExeOf $new)) { break }
@@ -59,10 +68,12 @@ try {
   Check "the other copy on PATH is untouched" ((& "$other\kwaainet.exe" --version) -split ' ')[1] "0.7.6"
   Check "temp files left" (@(Get-ChildItem $tmp -Filter "kwaainet-up*").Count) 0
   Get-ChildItem $bin | Select-Object Name, Length | Format-Table | Out-String
-  Get-Content "$Base\update.log" | Select-Object -Last 12
-  & "$bin\kwaainet.exe" stop *> "$Base\stop.log"; Start-Sleep 3
+  Get-Content "$Base\update.log", "$Base\update.err.log" | Select-Object -Last 12
+  Run stop 2 @('stop'); Start-Sleep 3
   if ($new -and (ExeOf $new)) { "  FAIL node $new still running"; $script:fail = 1 }
 } finally {
+  # Whatever happened, leave nothing of ours running. Only programs in the work dir.
+  Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$Base\*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   foreach ($v in $saved.Keys) { if ($null -eq $saved[$v]) { Remove-Item "env:$v" -ErrorAction SilentlyContinue } else { Set-Item "env:$v" $saved[$v] } }
 }
 if ($script:fail) { "FAILURES ABOVE (logs in $Base)" } else { "ALL PASS" }
