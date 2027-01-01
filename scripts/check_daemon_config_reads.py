@@ -9,8 +9,8 @@ to the file itself — `read_from`, `from_text`, `config_file()`, the command
 operations — from code the node reaches: a half-written or invalid file would
 break the request, and keys would change with nobody asking.
 
-This walks a call graph from the node's roots (all of kwaai-cli's
-`grpc_server.rs`, kwaainet's `node::run_node` and `node_native::run_native_node`)
+This walks a call graph from the node's roots (all of kwaainet's
+`grpc_server.rs`, `node::run_node` and `node_native::run_native_node`)
 across both crates and reports every reachable function whose body makes a
 forbidden call, with the chain that reaches it.
 
@@ -55,7 +55,7 @@ FORBIDDEN = [
 
 # Roots: (crate/file, function name or None for every fn in the file).
 ROOTS = [
-    ("kwaai-cli/grpc_server.rs", None),
+    ("kwaainet/grpc_server.rs", None),
     ("kwaainet/node.rs", "run_node"),
     ("kwaainet/node_native.rs", "run_native_node"),
 ]
@@ -283,7 +283,7 @@ def self_test() -> None:
         node = Path(tmp) / "kwaainet"
         cli.mkdir()
         node.mkdir()
-        (cli / "grpc_server.rs").write_text(
+        (node / "grpc_server.rs").write_text(
             "use crate::helper::{indirect};\n"
             "fn handler() { crate::shard::run(); indirect(); local(); Cfg::state(); }\n"
             "fn local() { /* KwaaiNetConfig::read_from(&p) */ let s = \"config_file()\"; \n"

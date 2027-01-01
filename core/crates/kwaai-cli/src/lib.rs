@@ -23,7 +23,6 @@ pub mod dht_records;
 pub mod display;
 #[cfg(feature = "rag")]
 pub mod eval_dump;
-pub mod grpc_server;
 pub mod health;
 pub mod hf;
 pub mod hive;
@@ -32,7 +31,6 @@ pub mod inference_mux;
 pub mod llama_local;
 pub mod map;
 pub mod monitor;
-pub mod net;
 pub mod ollama;
 pub mod ollama_proxy;
 pub mod p2p_cmd;

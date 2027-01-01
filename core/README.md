@@ -127,7 +127,7 @@ core/
 │   ├── kwaai-p2p/           # P2P networking (libp2p, Kademlia DHT)
 │   ├── kwaai-p2p-daemon/    # control-socket protocol: P2PClient + node-hosted ControlServer
 │   ├── kwaai-hivemind-dht/  # Hivemind/Petals DHT protocol
-│   ├── kwaai-rpc/           # Shared RPC types
+│   ├── kwaai-rpc/           # Local gRPC transport: sockets, token, connections
 │   ├── kwaai-inference/     # ML inference engine (Candle, block sharding)
 │   ├── kwaai-wasm/          # Browser WASM bindings (scaffold)
 │   ├── kwaai-network-tests/ # Cross-crate network integration tests

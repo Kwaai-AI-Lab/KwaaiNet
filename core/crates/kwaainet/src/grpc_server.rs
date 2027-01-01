@@ -1,18 +1,11 @@
-//! In-process gRPC server for the long-running `kwaainet start` daemon.
+//! The `kwaai.v1.KwaaiNet` service (`Session`, `Chat` and `Ping`), the first
+//! one start-up registers with [`kwaai_rpc::Server`].
 //!
-//! Hosts the [`kwaai_rpc::v1::KwaaiNet`] service so the Flutter GUI (and any
-//! future native CLI subcommands) can drive the daemon over a structured RPC
-//! channel instead of scraping stdout.
-//!
-//! ## Transports
-//!
-//! On POSIX we bind both:
-//!   - a Unix socket at `~/.kwaainet/run/kwaai.sock` (preferred by the GUI,
-//!     no port collisions, filesystem permissions act as the ACL)
-//!   - TCP loopback at `127.0.0.1:8093` (so a future Windows client or a
-//!     remote `kwaainet chat` subcommand can still dial in)
-//!
-//! On non-POSIX platforms only TCP is bound.
+//! The Flutter GUI drives the daemon through it. `Session` crosses every
+//! domain, so it lives here with the start-up code rather than in any one of
+//! them, and gets no new requests. The transport (the Unix socket and loopback
+//! TCP, the port and token files, the token check and shutdown) is
+//! `kwaai-rpc`'s; [`spawn`] only builds the service and hands it over.
 //!
 //! ## Inference path
 //!
@@ -34,7 +27,7 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
-use tonic::{transport::Server, Request, Response, Status, Streaming};
+use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
 
 use kwaai_hivemind_dht::DHTStorage;
@@ -42,7 +35,6 @@ use kwaai_p2p::{
     reachability::{Reachability, Source},
     NetworkHandle,
 };
-use kwaai_rpc::auth::RequireBearer;
 use kwaai_rpc::v1::{
     client_frame,
     error::Code as ErrorCode,
@@ -66,20 +58,11 @@ use std::time::Instant;
 
 use crate::config::KwaaiNetConfig;
 
-/// Default TCP loopback port, used when nothing asks for a specific one.
-pub const DEFAULT_GRPC_TCP_PORT: u16 = 8093;
-
-/// Env var naming the TCP port to bind. Same name the GUI already uses on the
-/// client side, and the only way a port survives `start --daemon`, which
-/// re-execs `run-node` with no arguments but inherits the environment.
-pub const GRPC_PORT_ENV: &str = "KWAAINET_GRPC_PORT";
-
-/// Relative path (under the KwaaiNet dir) where we bind the Unix socket.
-#[cfg(unix)]
+/// Where the run artifacts sit under the KwaaiNet dir, as the tests check
+/// them: `kwaai-rpc` puts them in [`crate::config::run_dir`].
+#[cfg(all(test, unix))]
 const UNIX_SOCKET_RELPATH: &str = "run/kwaai.sock";
-
-/// File under `run/` recording the port we actually bound, so a supervisor
-/// that restarts (or a second GUI attaching to a live daemon) can find it.
+#[cfg(test)]
 const GRPC_PORT_RELPATH: &str = "run/kwaainet.grpc";
 
 // ---------------------------------------------------------------------------
@@ -3614,56 +3597,32 @@ fn stream_via_llama_cpp(
 // Bind / serve
 // ---------------------------------------------------------------------------
 
-/// Resolve `<kwaainet dir>/run/kwaai.sock`. `kwaainet_dir()` rather than
-/// `dirs::home_dir()`, so the socket follows `KWAAINET_HOME` like the rest of
-/// `run/` — two daemons sharing one path meant the second one's bind
-/// *unlinked* the first one's live socket.
-#[cfg(unix)]
+/// `<kwaainet dir>/run/kwaai.sock`, following `KWAAINET_HOME` like the rest
+/// of `run/`.
+#[cfg(all(test, unix))]
 fn unix_socket_path() -> PathBuf {
-    crate::config::kwaainet_dir().join(UNIX_SOCKET_RELPATH)
+    kwaai_rpc::socket_path(&crate::config::run_dir())
 }
 
-/// Resolve `<kwaainet dir>/run/kwaainet.grpc`.
-pub fn grpc_port_file() -> PathBuf {
-    crate::config::kwaainet_dir().join(GRPC_PORT_RELPATH)
+/// `<kwaainet dir>/run/kwaainet.grpc`.
+#[cfg(test)]
+fn grpc_port_file() -> PathBuf {
+    kwaai_rpc::port_file(&crate::config::run_dir())
 }
 
-/// Resolve `<kwaainet dir>/run/kwaainet.token`, the per-start bearer token.
-pub fn grpc_token_file() -> PathBuf {
+/// `<kwaainet dir>/run/kwaainet.token`, the per-start bearer token.
+#[cfg(test)]
+fn grpc_token_file() -> PathBuf {
     kwaai_rpc::auth::token_path(&crate::config::run_dir())
 }
 
-/// The service as both transports serve it: every RPC needs the token.
-#[cfg(unix)] // only `serve_unix` has to name it
-type AuthedService = kwaai_rpc::tonic::service::interceptor::InterceptedService<
-    KwaaiNetServer<KwaaiNetService>,
-    RequireBearer,
->;
-
-/// Resolve the TCP port: explicit request, then [`GRPC_PORT_ENV`], then the
-/// `grpc_port` config key, then the default. The env var sits above the file
-/// because it is a per-launch override (the GUI allocates a port per spawn).
-/// The flag says the port was *asked for* rather than defaulted, which is
-/// what makes a bind failure fatal instead of a warning.
-fn resolve_tcp_port(requested: Option<u16>, configured: Option<u16>) -> (u16, bool) {
-    if let Some(p) = requested {
-        return (p, true);
-    }
-    let from_env = std::env::var(GRPC_PORT_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok());
-    match from_env.or(configured) {
-        Some(p) => (p, true),
-        None => (DEFAULT_GRPC_TCP_PORT, false),
-    }
-}
-
-/// Spawn the gRPC server task(s) and return a handle that, when dropped,
-/// signals graceful shutdown.
+/// Start serving and return a handle that, when dropped, shuts the server
+/// down.
 ///
-/// `requested_port` is the `--grpc-port` flag; absent, [`GRPC_PORT_ENV`], the
-/// config's `grpc_port`, then [`DEFAULT_GRPC_TCP_PORT`] apply. Port 0 binds an
-/// ephemeral port and reports the real one in [`grpc_port_file`].
+/// `requested_port` is the `--grpc-port` flag; absent, `KWAAINET_GRPC_PORT`,
+/// the config's `grpc_port`, then the default apply (see
+/// [`kwaai_rpc::resolve_tcp_port`]). Port 0 binds an ephemeral port and
+/// reports the real one in the port file.
 pub fn spawn(config: KwaaiNetConfig, requested_port: Option<u16>) -> Result<GrpcServerHandle> {
     #[cfg(feature = "rag")]
     std::thread::spawn(|| {
@@ -3672,7 +3631,7 @@ pub fn spawn(config: KwaaiNetConfig, requested_port: Option<u16>) -> Result<Grpc
             info!(files = swept, "removed stale RAG upload spool files");
         }
     });
-    let (tcp_port, explicit) = resolve_tcp_port(requested_port, config.grpc_port);
+    let (tcp_port, explicit) = kwaai_rpc::resolve_tcp_port(requested_port, config.grpc_port);
     spawn_bound(config, tcp_port, explicit)
 }
 
@@ -3687,223 +3646,34 @@ pub(crate) fn spawn_on_tcp_port(config: KwaaiNetConfig, tcp_port: u16) -> GrpcSe
     spawn_bound(config, tcp_port, true).expect("test gRPC server binds")
 }
 
-/// As [`spawn`], but with the port already resolved.
-///
-/// `explicit` decides what a failed TCP bind means. Defaulting to the
-/// well-known port and losing it is survivable — the node still serves p2p, and
-/// that leniency predates this argument. But when a supervisor *asked* for a
-/// port, coming up without it strands it: a live pid, a written status file,
-/// and nothing listening. That case exits instead, so the caller can retry.
+/// As [`spawn`], but with the port already resolved. `explicit` says it was
+/// asked for, which makes losing it fatal; see [`kwaai_rpc::Server::tcp_port`].
 fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<GrpcServerHandle> {
-    let ipv6 = config.ipv6();
-    let (shutdown_tcp_tx, shutdown_tcp_rx) = tokio::sync::broadcast::channel::<()>(1);
-    #[cfg(unix)]
-    let (shutdown_unix_tx, shutdown_unix_rx) = oneshot::channel::<()>();
-
-    let svc_state = KwaaiNetService::new(config);
-    let net_slot = svc_state.net.clone();
-    let dht_slot = svc_state.dht.clone();
-    let token = kwaai_rpc::auth::generate().context("generating gRPC token")?;
-    let service = KwaaiNetServer::with_interceptor(svc_state, RequireBearer::new(&token));
-
-    // Bind up front rather than inside the serve task: a clash has to be
-    // visible here, and it is what resolves port 0 to a real number.
-    let bound = match crate::net::bind_dual_stack(crate::net::Scope::Loopback, tcp_port, ipv6) {
-        Ok(b) => Some(b),
-        // `ipv6: true` is a promise; v4 was free, so keeping quiet here would
-        // be a daemon that runs half of it.
-        Err(e @ crate::net::BindError::V6Required(_)) => {
-            return Err(anyhow::anyhow!("binding gRPC TCP port {tcp_port}: {e}"));
-        }
-        Err(e) if explicit => {
-            return Err(anyhow::anyhow!("binding gRPC TCP port {tcp_port}: {e}"));
-        }
-        Err(e) => {
-            warn!("gRPC: could not bind TCP port {tcp_port} ({e}) — TCP disabled");
-            None
-        }
-    };
-
-    // No other daemon shares this home's run/ — `run_node` holds the instance
-    // lock — so a lost default port overwrites nothing but a dead daemon's
-    // token. Written before anything serves, so a client that sees the port
-    // file or socket can always read it; the guard removes it if anything
-    // below fails.
-    let token_file = TokenFileGuard::write(&token)?;
-
-    let mut bound_port = None;
-    let mut shutdown_tcp = None;
-    if let Some(bound) = bound {
-        let port = bound.port;
-        // The v4 listener decides the reported port, and both are torn down by
-        // the one shutdown signal — a `broadcast` rather than the `oneshot`
-        // this had, since two serve tasks now wait on it.
-        let listeners = bound.into_tokio().context("adopting gRPC TCP listeners")?;
-        bound_port = Some(port);
-        shutdown_tcp = Some(shutdown_tcp_tx);
-
-        for listener in listeners {
-            let addr = listener.local_addr().context("gRPC TCP local_addr")?;
-            let tcp_service = service.clone();
-            let mut shutdown = shutdown_tcp_rx.resubscribe();
-            tokio::spawn(async move {
-                info!("gRPC: binding TCP at {addr}");
-                let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-                let serve = Server::builder()
-                    .add_service(tcp_service)
-                    .serve_with_incoming_shutdown(incoming, async {
-                        let _ = shutdown.recv().await;
-                    });
-                if let Err(e) = serve.await {
-                    warn!("gRPC TCP server exited with error: {e}");
-                }
-            });
-        }
-    }
-
-    // Written only once the listener exists, so the file's presence means
-    // "connectable" — the backlog holds dials until tonic starts accepting.
-    let port_file = bound_port.and_then(|p| write_port_file(p).ok());
-
-    // Unix socket: POSIX only.
-    #[cfg(unix)]
-    {
-        let unix_path = unix_socket_path();
-        let unix_service = service;
-        tokio::spawn(async move {
-            if let Err(e) = serve_unix(unix_path.clone(), unix_service, shutdown_unix_rx).await {
-                warn!("gRPC Unix server exited with error: {e}");
-            }
-        });
-        Ok(GrpcServerHandle {
-            shutdown_tcp,
-            #[cfg(unix)]
-            shutdown_unix: Some(shutdown_unix_tx),
-            net: net_slot,
-            dht: dht_slot,
-            port_file,
-            token_file: token_file.keep(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        drop(service); // suppress unused warning on non-unix
-        Ok(GrpcServerHandle {
-            shutdown_tcp,
-            net: net_slot,
-            dht: dht_slot,
-            port_file,
-            token_file: token_file.keep(),
-        })
-    }
+    let ipv6 = crate::config_ext::listener_ipv6(config.ipv6());
+    let service = KwaaiNetService::new(config);
+    let net = service.net.clone();
+    let dht = service.dht.clone();
+    let server = kwaai_rpc::Server::new(crate::config::run_dir())
+        .tcp_port(tcp_port, explicit)
+        .ipv6(ipv6)
+        .add_service(KwaaiNetServer::new(service))
+        .spawn()?;
+    Ok(GrpcServerHandle {
+        _server: server,
+        net,
+        dht,
+    })
 }
 
-/// The token file between writing it and handing it to the server handle:
-/// dropped on an early return, it removes the file it wrote.
-struct TokenFileGuard(Option<(PathBuf, String)>);
-
-impl TokenFileGuard {
-    /// No token, no daemon: a server nobody can authenticate to is just a
-    /// held port.
-    fn write(token: &str) -> Result<Self> {
-        let path = grpc_token_file();
-        kwaai_rpc::auth::write_token_file(&path, token)
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(Self(Some((path, token.to_owned()))))
-    }
-
-    fn keep(mut self) -> Option<(PathBuf, String)> {
-        self.0.take()
-    }
-}
-
-impl Drop for TokenFileGuard {
-    fn drop(&mut self) {
-        if let Some((path, token)) = self.0.take() {
-            remove_token_file(&path, &token);
-        }
-    }
-}
-
-/// Remove the token file only while it still holds `token`: a successor (an
-/// update respawn) may already have replaced it, and its clients need it.
-fn remove_token_file(path: &std::path::Path, token: &str) {
-    if kwaai_rpc::auth::read_token_file(path).is_ok_and(|t| t == token) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-/// Record the bound port under `run/`, returning the path so shutdown can
-/// clear it. Best-effort: a daemon that cannot write here still serves.
-fn write_port_file(port: u16) -> Result<PathBuf> {
-    let path = grpc_port_file();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(&path, format!("{port}\n"))
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
-}
-
-#[cfg(unix)]
-async fn serve_unix(
-    path: PathBuf,
-    service: AuthedService,
-    shutdown: oneshot::Receiver<()>,
-) -> Result<()> {
-    use tokio::net::UnixListener;
-    use tokio_stream::wrappers::UnixListenerStream;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    // Stale socket from a previous run blocks bind() with EADDRINUSE.
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
-
-    let listener =
-        UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
-    info!("gRPC: binding Unix socket at {}", path.display());
-
-    // 0600 — only the user that started the daemon can dial in.
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-
-    let incoming = UnixListenerStream::new(listener);
-    Server::builder()
-        .add_service(service)
-        .serve_with_incoming_shutdown(incoming, async {
-            let _ = shutdown.await;
-        })
-        .await
-        .context("Unix gRPC serve")?;
-
-    // Clean up the socket file so a future bind doesn't trip on a stale entry.
-    let _ = std::fs::remove_file(&path);
-    Ok(())
-}
-
-/// Drop-to-shutdown handle for the gRPC server task(s). Sending on the
-/// embedded oneshot triggers `serve_with_shutdown` to return cleanly.
+/// The running server, and the service's late-bound slots for the node to
+/// fill once p2p is up. Dropping it shuts the server down.
 pub struct GrpcServerHandle {
-    shutdown_tcp: Option<tokio::sync::broadcast::Sender<()>>,
-    #[cfg(unix)]
-    shutdown_unix: Option<oneshot::Sender<()>>,
-    /// The service's swarm-handle slot, shared so the node can fill it once
-    /// p2p is up. See [`GrpcServerHandle::attach_network`].
+    /// Held for its `Drop`, which stops both transports.
+    _server: kwaai_rpc::ServerHandle,
+    /// The service's swarm-handle slot. See [`GrpcServerHandle::attach_network`].
     net: Arc<RwLock<Option<NetworkHandle>>>,
     /// The service's DHT-store slot; see [`GrpcServerHandle::attach_dht_storage`].
     dht: Arc<RwLock<Option<DHTStorage>>>,
-    /// `run/kwaainet.grpc`, when we managed to write it. Removed on shutdown.
-    port_file: Option<PathBuf>,
-    /// `run/kwaainet.token` and the token we wrote to it. Removed on shutdown
-    /// if still ours, so a stale token never outlives the daemon it belonged to.
-    token_file: Option<(PathBuf, String)>,
 }
 
 impl GrpcServerHandle {
@@ -3922,55 +3692,22 @@ impl GrpcServerHandle {
     pub async fn attach_dht_storage(&self, storage: DHTStorage) {
         *self.dht.write().await = Some(storage);
     }
-
-    /// Trigger a graceful shutdown of both transports. Safe to call multiple
-    /// times; subsequent calls are no-ops.
-    pub fn shutdown(&mut self) {
-        // Both files mean "the listener is up", so both have to go. The serve
-        // tasks clean up after themselves too, but a SIGTERM'd process exits
-        // before they observe the signal — and a stale socket file makes a
-        // client's exists() check say yes to a daemon that has gone.
-        if let Some(path) = self.port_file.take() {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Some((path, token)) = self.token_file.take() {
-            remove_token_file(&path, &token);
-        }
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(unix_socket_path());
-        }
-        if let Some(tx) = self.shutdown_tcp.take() {
-            let _ = tx.send(());
-        }
-        #[cfg(unix)]
-        if let Some(tx) = self.shutdown_unix.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-impl Drop for GrpcServerHandle {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 //
-// These live inline (not in `tests/grpc_server_lifecycle.rs`) because
-// `kwaai-cli` is a binary-only crate — there is no `lib.rs`, so an
-// integration test file under `tests/` cannot reach `crate::grpc_server`.
-// Adding a `lib.rs` would require re-exporting half the cli surface
-// (`config`, `hf`, `ollama`, `llama_local`, plus their transitive deps),
-// which is the opposite of "minimal pub changes". Keeping the tests inline
-// gives us the same coverage at zero visibility cost.
+// These live inline because `kwaainet` is a binary-only crate: an
+// integration test under `tests/` cannot reach `crate::grpc_server`. The
+// transport's own tests, with a service of their own, are in `kwaai-rpc`.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::KwaaiNetConfig;
+    use kwaai_rpc::{
+        resolve_tcp_port, DEFAULT_TCP_PORT as DEFAULT_GRPC_TCP_PORT, PORT_ENV as GRPC_PORT_ENV,
+    };
     use std::sync::LazyLock;
     use std::time::{Duration, Instant};
     use tokio::sync::Mutex as AsyncMutex;

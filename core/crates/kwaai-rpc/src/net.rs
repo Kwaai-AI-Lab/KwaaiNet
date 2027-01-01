@@ -1,28 +1,60 @@
 //! Dual-stack binds for the node's own local servers.
 //!
-//! The swarm's listeners are libp2p's problem; these are ours — the gRPC
-//! control port, the OpenAI-compatible HTTP APIs, the storage health endpoint.
-//! Every one of them bound a single IPv4 socket, so a client reaching for
+//! The peer-to-peer listeners are another crate's problem; these are the
+//! node's local ones — the gRPC port, the OpenAI-compatible HTTP APIs, the
+//! health endpoints. Every one of them bound a single IPv4 socket, so a client reaching for
 //! `localhost` on a host where that resolves to `::1` first got connection
 //! refused from a daemon that was running perfectly well.
 //!
 //! Two sockets rather than one v6 socket accepting mapped v4: `IPV6_V6ONLY`
 //! defaults differ across platforms (Windows and most BSDs force it on), so a
 //! dual-stack socket is portable only in the direction that does not help us.
-//! Binding both explicitly is the same shape libp2p-tcp uses, and it is why
-//! both sockets can share one port number.
+//! Binding both explicitly is the usual shape for a portable dual-stack
+//! listener, and it is why both sockets can share one port number.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 
 use anyhow::{Context, Result};
-use kwaai_p2p::Ipv6Mode;
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::warn;
 
 /// Backlog depth for the v6 twin. `std`'s own bind uses 128; 1024 matches what
 /// the gRPC control port wants when a supervisor restarts a fleet at once.
 const BACKLOG: i32 = 1024;
+
+/// Whether to bind the IPv6 twin. The caller decides, from its config and
+/// what its build supports; this module only carries the answer out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ipv6Mode {
+    /// Bind the twin when the host has an IPv6 loopback; warn when it cannot.
+    #[default]
+    Auto,
+    /// The twin is required: failing to bind it is an error.
+    On,
+    /// IPv4 only.
+    Off,
+}
+
+impl Ipv6Mode {
+    /// Whether no IPv6 twin is wanted.
+    pub fn is_off(self) -> bool {
+        self == Self::Off
+    }
+}
+
+/// Whether this host can bind the IPv6 loopback. Binding the unspecified
+/// `[::]` proves nothing (it succeeds on Linux with IPv6 disabled), so this
+/// asks about a concrete address.
+pub fn ipv6_loopback_available() -> bool {
+    match TcpListener::bind("[::1]:0") {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::debug!(error = %e, "no IPv6 loopback on this host");
+            false
+        }
+    }
+}
 
 /// Which addresses a server should answer on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +129,7 @@ pub fn bind_dual_stack(scope: Scope, port: u16, mode: Ipv6Mode) -> Result<Bound,
 
     // Binding the unspecified `[::]` succeeds on Linux even with IPv6 disabled
     // at the kernel, so it proves nothing; ask about a concrete address first.
-    let v6 = if kwaai_p2p::ipv6_loopback_available() {
+    let v6 = if ipv6_loopback_available() {
         bind_v6(scope, port)
     } else {
         Err(anyhow::anyhow!("this host has no IPv6 loopback"))
@@ -161,7 +193,7 @@ pub fn port_is_free(port: u16, mode: Ipv6Mode) -> bool {
             return false;
         }
     }
-    if mode.is_off() || !kwaai_p2p::ipv6_loopback_available() {
+    if mode.is_off() || !ipv6_loopback_available() {
         return true;
     }
     match bind_v6(Scope::Any, port) {
@@ -172,27 +204,21 @@ pub fn port_is_free(port: u16, mode: Ipv6Mode) -> bool {
     }
 }
 
-/// The IPv6 mode from the on-disk config, for the servers that are started
-/// outside the node process and so have no config in hand.
-///
-/// `auto` when the config cannot be read: a v6 twin that will not bind is a
-/// warning, never a reason to refuse to serve at all.
-pub fn configured_ipv6_mode() -> Ipv6Mode {
-    crate::config::KwaaiNetConfig::load_or_create()
-        .map(|c| crate::config_ext::p2p_ipv6_mode(c.ipv6))
-        .unwrap_or(Ipv6Mode::Auto)
-        .effective()
-}
-
-/// Whether a host or URL points back at this machine.
-///
-/// Substring matching, which is what the callers that predate this function
-/// did — they compare against a configured `inference_url`, not a parsed one.
-/// A bare `::1` has to be an exact match rather than a substring, or every
-/// address ending `::1<hex>` (`[2606:4700::1111]`) reads as loopback.
-pub fn is_loopback_host(host_or_url: &str) -> bool {
-    let s = host_or_url.trim();
-    s.contains("localhost") || s.contains("127.0.0.1") || s.contains("[::1]") || s == "::1"
+/// Serve `app` on every listener, one `axum::serve` each: a web router that
+/// start-up was handed, on the pair [`Bound::into_tokio`] returns. Any listener erroring ends the server, which is what a single
+/// `axum::serve` did.
+pub async fn serve_all(
+    listeners: Vec<tokio::net::TcpListener>,
+    app: axum::Router,
+) -> std::io::Result<()> {
+    use std::future::IntoFuture;
+    futures::future::try_join_all(
+        listeners
+            .into_iter()
+            .map(|l| axum::serve(l, app.clone()).into_future()),
+    )
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -229,7 +255,7 @@ mod tests {
     #[test]
     fn the_v6_twin_tracks_the_host_probe() {
         let bound = bind_dual_stack(Scope::Loopback, 0, Ipv6Mode::Auto).expect("v4 must bind");
-        assert_eq!(bound.v6.is_some(), kwaai_p2p::ipv6_loopback_available());
+        assert_eq!(bound.v6.is_some(), ipv6_loopback_available());
     }
 
     /// A v6-only squatter must not cost the v4 listener: under `auto` the pair
@@ -237,7 +263,7 @@ mod tests {
     /// caller can refuse loudly instead of running half a promise.
     #[test]
     fn a_v6_only_clash_keeps_v4_and_is_loud_under_on() {
-        if !kwaai_p2p::ipv6_loopback_available() {
+        if !ipv6_loopback_available() {
             println!("skipping: no IPv6 loopback on this host");
             return;
         }
@@ -292,27 +318,5 @@ mod tests {
         let listeners = rt.block_on(async { bound.into_tokio().expect("adopt") });
         assert_eq!(listeners.len(), expected);
         assert!(listeners[0].local_addr().unwrap().is_ipv4(), "v4 first");
-    }
-
-    #[test]
-    fn loopback_hosts_are_recognised_without_swallowing_global_v6() {
-        for host in [
-            "localhost",
-            "http://localhost:11434",
-            "127.0.0.1",
-            "http://127.0.0.1:8080/v1",
-            "http://[::1]:8080/v1",
-            "::1",
-        ] {
-            assert!(is_loopback_host(host), "{host} should read as loopback");
-        }
-        for host in [
-            "p2p://auto",
-            "http://198.18.0.20:8080",
-            // The trap a bare `::1` substring test falls into.
-            "http://[2606:4700::1111]:8080",
-        ] {
-            assert!(!is_loopback_host(host), "{host} should read as remote");
-        }
     }
 }

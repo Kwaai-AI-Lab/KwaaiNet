@@ -560,8 +560,8 @@ fn pid_alive(pid: u32) -> bool {
 /// Returns true if something is already listening on `<port>`, on every
 /// family `mode` would bind. Use this before binding to give a friendly error
 /// instead of an OS crash.
-pub fn port_in_use(port: u16, mode: kwaai_p2p::Ipv6Mode) -> bool {
-    !crate::net::port_is_free(port, mode)
+pub fn port_in_use(port: u16, mode: kwaai_rpc::net::Ipv6Mode) -> bool {
+    !kwaai_rpc::net::port_is_free(port, mode)
 }
 
 // On Unix we need libc for setsid
