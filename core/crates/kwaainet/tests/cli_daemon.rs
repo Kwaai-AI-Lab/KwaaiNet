@@ -1146,6 +1146,10 @@ fn the_node_and_the_moved_commands_never_dial_the_control_socket() {
     home.run(&["node-health"])
         .ok()
         .stdout_has("p2p node        : ✅ running");
+    // In scope too, though it only ever read the supervisor's status file.
+    home.run(&["health-status"])
+        .ok()
+        .stdout_has("Health Monitoring Status");
 
     // The node's own requests that used to dial it: each must answer.
     let ops = [
