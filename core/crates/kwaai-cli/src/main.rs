@@ -885,6 +885,14 @@ async fn main() -> Result<()> {
                     } else if step == updater::NextStep::CheckOnly {
                         print_info("Run 'kwaainet update' (without --check) to install");
                     } else {
+                        // Stopping a node that launchd or systemd owns has the
+                        // old binary back before the new one is downloaded. It
+                        // runs on instead, and the service restarts it after.
+                        let svc = service::get_service_manager();
+                        let node = DaemonManager::new();
+                        let old_node = node.read_pid().filter(|_| node.is_running());
+                        let by_service = service::owns_node(&*svc, old_node);
+
                         // Gracefully stop tracked services so the daemon can
                         // unannounce from DHT before the binary swap.
                         #[cfg(windows)]
@@ -904,7 +912,7 @@ async fn main() -> Result<()> {
                         #[cfg(not(windows))]
                         let daemon_was_running = {
                             let dm = DaemonManager::new();
-                            let running = dm.is_running();
+                            let running = !by_service && dm.is_running();
                             if running {
                                 print_info("Stopping daemon before swap…");
                                 let _ = dm.stop_process();
@@ -914,7 +922,15 @@ async fn main() -> Result<()> {
                         };
                         let current_bin = updater::current_exe_path()
                             .unwrap_or_else(|| std::path::PathBuf::from("kwaainet"));
+                        // Before the install replaces a symlink with the binary.
+                        let superseded = current_bin
+                            .canonicalize()
+                            .unwrap_or_else(|_| current_bin.clone());
                         let outcome = checker.install_update(&info.version).await;
+                        let followed = match &outcome {
+                            Ok(bin) => service::follow_update(&*svc, by_service, &superseded, bin),
+                            Err(_) => Ok(false),
+                        };
                         let restarted = daemon_was_running.then(|| {
                             updater::relaunch_after_update(
                                 &outcome,
@@ -923,6 +939,13 @@ async fn main() -> Result<()> {
                             )
                         });
                         println!();
+                        match &followed {
+                            Ok(false) => {}
+                            Ok(true) => print_info("The auto-start service now starts the new binary."),
+                            Err(e) => print_warning(&format!(
+                                "The auto-start service still starts the old version: {e:#}.\n  Edit its file to start the new binary, then run 'kwaainet service restart'."
+                            )),
+                        }
                         match outcome {
                             Ok(installed) => {
                                 let stale = updater::stale_binary_warning(&current_bin, &installed);
@@ -932,6 +955,29 @@ async fn main() -> Result<()> {
                                     None => "kwaainet".to_string(),
                                 };
                                 match restarted {
+                                    None if by_service && followed.is_err() => {
+                                        print_warning(&format!(
+                                            "v{} is installed, but the node was not restarted.",
+                                            info.version
+                                        ))
+                                    }
+                                    None if by_service => {
+                                        match service::restart_updated_node(
+                                            &*svc, old_node, &installed,
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => print_success(&format!(
+                                                "Updated to v{} — the service is running it from {}.",
+                                                info.version,
+                                                installed.display()
+                                            )),
+                                            Err(e) => print_warning(&format!(
+                                                "v{} is installed, but the service restart failed: {e:#}.\n  Check: {command} logs\n  Run:   {command} service restart",
+                                                info.version
+                                            )),
+                                        }
+                                    }
                                     None => print_success(&format!(
                                         "Updated to v{}. Run '{command} start --daemon' to start the node.",
                                         info.version
@@ -953,6 +999,9 @@ async fn main() -> Result<()> {
                             Err(e) => {
                                 print_error(&format!("Update failed: {e:#}"));
                                 match restarted {
+                                    None if by_service => {
+                                        print_info("The node was not stopped.")
+                                    }
                                     None => {}
                                     Some(Ok(_)) => print_info(&format!(
                                         "Restarting the daemon from {}.",

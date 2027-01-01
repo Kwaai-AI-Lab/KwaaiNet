@@ -7,7 +7,9 @@
 #![cfg_attr(windows, allow(unused_imports))]
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tracing::info;
 
 pub trait ServiceManager {
@@ -15,6 +17,184 @@ pub trait ServiceManager {
     fn uninstall(&self) -> Result<()>;
     fn status(&self) -> ServiceStatus;
     fn restart(&self) -> Result<()>;
+
+    /// Is process `pid` the node this service runs?
+    fn manages(&self, _pid: u32) -> bool {
+        false
+    }
+
+    /// The binary the service file starts.
+    fn program(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Point the service file at another binary, leaving the rest of it (which
+    /// its owner may have edited) alone. The running node is not touched.
+    fn set_program(&self, _program: &Path) -> Result<()> {
+        anyhow::bail!("Service management not supported on this platform")
+    }
+
+    /// Loaded, with no node of its own yet: it starts one as soon as it can,
+    /// because it is between restarts or another node holds the instance lock.
+    fn is_waiting(&self) -> bool {
+        false
+    }
+}
+
+/// Is the node this service's to restart? Either it runs it (`node`), or it
+/// would start one the moment that node stopped.
+pub fn owns_node(svc: &dyn ServiceManager, node: Option<u32>) -> bool {
+    node.is_some_and(|pid| svc.manages(pid)) || svc.is_waiting()
+}
+
+/// After an update: point the service at the binary that was installed, if it
+/// starts another one. Only a service that owns this node, or that starts the
+/// binary just superseded, is changed: any other belongs to someone else.
+/// Returns whether the service file changed; an error means the service will
+/// go on starting the old binary.
+pub fn follow_update(
+    svc: &dyn ServiceManager,
+    owned: bool,
+    running: &Path,
+    installed: &Path,
+) -> Result<bool> {
+    use crate::updater::same_file;
+    let program = svc.program();
+    if let Some(program) = &program {
+        if same_file(program, installed) {
+            return Ok(false);
+        }
+        // Not a wrapper (`/bin/sh -c ...`), whose arguments would be left behind.
+        let is_ours = program.file_name() == Some("kwaainet".as_ref());
+        if is_ours && (owned || same_file(program, running)) {
+            svc.set_program(installed)
+                .context("pointing the auto-start service at the new binary")?;
+            return Ok(true);
+        }
+    }
+    anyhow::ensure!(
+        !owned || same_file(running, installed),
+        "the auto-start service file does not name a kwaainet binary this update can replace"
+    );
+    Ok(false)
+}
+
+/// Restart the node through the service that owns it, and wait until the
+/// service's node is up and is the installed binary.
+pub async fn restart_updated_node(
+    svc: &dyn ServiceManager,
+    old_node: Option<u32>,
+    installed: &Path,
+) -> Result<()> {
+    const START_TIMEOUT: Duration = Duration::from_secs(60);
+    const SETTLE: Duration = Duration::from_secs(2);
+
+    let node = crate::daemon::DaemonManager::new();
+    // A plain daemon would keep the service's node out.
+    let plain_daemon = old_node.is_some_and(|pid| !svc.manages(pid));
+    if plain_daemon {
+        node.stop_process()?;
+    }
+    svc.restart()?;
+    // The PID file is written only once the instance lock is held.
+    let new_node = || {
+        node.read_pid()
+            .filter(|&pid| Some(pid) != old_node && svc.manages(pid))
+    };
+    let deadline = std::time::Instant::now() + START_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if let Some(pid) = new_node() {
+            // One that dies at start-up is not a restart.
+            tokio::time::sleep(SETTLE).await;
+            if new_node() == Some(pid) {
+                return check_binary(pid, installed);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // A service that cannot run a node must not cost the user the one they had.
+    if plain_daemon {
+        crate::updater::relaunch(installed, &crate::daemon::DaemonManager::relaunch_args())
+            .context("the service's node did not come up, nor did the daemon it replaced")?;
+        anyhow::bail!("its node did not come up within {START_TIMEOUT:?}, so the daemon that was running was started again");
+    }
+    anyhow::bail!("the node did not come up within {START_TIMEOUT:?}")
+}
+
+/// Fails unless process `pid` runs `installed`.
+fn check_binary(pid: u32, installed: &Path) -> Result<()> {
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut sys = sysinfo::System::new();
+    sys.refresh_process(pid);
+    let exe = sys
+        .process(pid)
+        .and_then(|p| p.exe())
+        .context("cannot tell which binary the service started")?;
+    anyhow::ensure!(
+        crate::updater::same_file(exe, installed),
+        "the service started {} instead",
+        exe.display()
+    );
+    Ok(())
+}
+
+/// Where a launchd plist names its binary: the first `ProgramArguments` string.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn plist_program(text: &str) -> Option<Range<usize>> {
+    const OPEN: &str = "<string>";
+    let key = text.find("<key>ProgramArguments</key>")?;
+    let start = key + text[key..].find(OPEN)? + OPEN.len();
+    Some(start..start + text[start..].find("</string>")?)
+}
+
+/// Where a systemd unit names its binary: `ExecStart=<binary> run-node ...`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unit_program(text: &str) -> Option<Range<usize>> {
+    const KEY: &str = "\nExecStart=";
+    let start = text.find(KEY)? + KEY.len();
+    let line = text[start..].lines().next()?;
+    let end = line.find(" run-node")?;
+    // More than one word is a wrapper (`/usr/bin/env A=1 kwaainet run-node`).
+    (!line[..end].contains(char::is_whitespace)).then_some(start..start + end)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_program(file: &Path, find: fn(&str) -> Option<Range<usize>>) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(file).ok()?;
+    find(&text).map(|at| PathBuf::from(&text[at]))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_program(
+    file: &Path,
+    find: fn(&str) -> Option<Range<usize>>,
+    program: &Path,
+) -> Result<()> {
+    let mut text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let at = find(&text).with_context(|| format!("no binary named in {}", file.display()))?;
+    text.replace_range(at, &program.to_string_lossy());
+    std::fs::write(file, text).with_context(|| format!("writing {}", file.display()))
+}
+
+/// The `"PID" = 123;` line of `launchctl list <label>`; absent when loaded but
+/// not running.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn launchctl_pid(listing: &str) -> Option<u32> {
+    listing
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("\"PID\" = "))
+        .and_then(|v| v.trim_end_matches(';').parse().ok())
+}
+
+/// Does `/proc/<pid>/cgroup` put the process in our *user* unit? Read rather
+/// than asked of `systemctl --user`, which needs a session bus. A system unit
+/// of the same name is its administrator's, not ours.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cgroup_is_user_unit(cgroup: &str) -> bool {
+    cgroup
+        .lines()
+        .any(|l| l.contains("/user@") && l.ends_with("/kwaainet.service"))
 }
 
 #[derive(Debug)]
@@ -46,6 +226,17 @@ struct LaunchdManager;
 
 #[cfg(target_os = "macos")]
 impl LaunchdManager {
+    /// `launchctl list` for our label, or `None` when it is not loaded.
+    fn listing() -> Option<String> {
+        let out = std::process::Command::new("launchctl")
+            .args(["list", "ai.kwaai.kwaainet"])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     fn plist_path() -> PathBuf {
         let home = std::env::var("HOME").unwrap_or_default();
         PathBuf::from(home).join("Library/LaunchAgents/ai.kwaai.kwaainet.plist")
@@ -130,28 +321,57 @@ impl ServiceManager for LaunchdManager {
                 pid: None,
             };
         }
-        let out = std::process::Command::new("launchctl")
-            .args(["list", "ai.kwaai.kwaainet"])
-            .output()
-            .ok();
-        let running = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        let listing = Self::listing();
         ServiceStatus {
             installed,
-            loaded: running,
-            running,
-            pid: None,
+            loaded: listing.is_some(),
+            running: listing.is_some(),
+            pid: listing.as_deref().and_then(launchctl_pid),
         }
     }
 
     fn restart(&self) -> Result<()> {
+        // Longer than launchd gives a job to exit before killing it.
+        const UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
         let path = Self::plist_path();
-        std::process::Command::new("launchctl")
-            .args(["unload", &path.to_string_lossy()])
-            .status()?;
-        std::process::Command::new("launchctl")
-            .args(["load", &path.to_string_lossy()])
-            .status()?;
+        let launchctl = |verb: &str| {
+            std::process::Command::new("launchctl")
+                .args([verb, &path.to_string_lossy()])
+                .output()
+                .with_context(|| format!("launchctl {verb}"))
+        };
+        launchctl("unload")?;
+        // `load` is refused while the old job is still on its way out, and
+        // launchctl exits 0 either way: look instead.
+        let deadline = std::time::Instant::now() + UNLOAD_TIMEOUT;
+        while Self::listing().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let out = launchctl("load")?;
+        if Self::listing().is_none() {
+            anyhow::bail!(
+                "launchd did not load {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
         Ok(())
+    }
+
+    fn manages(&self, pid: u32) -> bool {
+        Self::listing().as_deref().and_then(launchctl_pid) == Some(pid)
+    }
+
+    fn program(&self) -> Option<PathBuf> {
+        read_program(&Self::plist_path(), plist_program)
+    }
+
+    fn set_program(&self, program: &Path) -> Result<()> {
+        write_program(&Self::plist_path(), plist_program, program)
+    }
+
+    fn is_waiting(&self) -> bool {
+        Self::listing().is_some_and(|l| launchctl_pid(&l).is_none())
     }
 }
 
@@ -229,9 +449,42 @@ impl ServiceManager for SystemdManager {
     }
 
     fn restart(&self) -> Result<()> {
-        std::process::Command::new("systemctl")
+        let status = std::process::Command::new("systemctl")
             .args(["--user", "restart", "kwaainet"])
-            .status()?;
+            .status()
+            .context("systemctl --user restart kwaainet")?;
+        anyhow::ensure!(
+            status.success(),
+            "systemctl --user restart kwaainet: {status}"
+        );
+        Ok(())
+    }
+
+    fn manages(&self, pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .is_ok_and(|cgroup| cgroup_is_user_unit(&cgroup))
+    }
+
+    fn program(&self) -> Option<PathBuf> {
+        read_program(&Self::unit_path(), unit_program)
+    }
+
+    /// `activating` covers both starting and waiting out `RestartSec`.
+    fn is_waiting(&self) -> bool {
+        std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "kwaainet"])
+            .output()
+            .is_ok_and(|o| o.stdout.trim_ascii() == b"activating")
+    }
+
+    /// The reload is what makes `Restart=always` use the new path.
+    fn set_program(&self, program: &Path) -> Result<()> {
+        write_program(&Self::unit_path(), unit_program, program)?;
+        let status = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status()
+            .context("systemctl --user daemon-reload")?;
+        anyhow::ensure!(status.success(), "systemctl --user daemon-reload: {status}");
         Ok(())
     }
 }
@@ -259,5 +512,172 @@ impl ServiceManager for NoopManager {
     }
     fn restart(&self) -> Result<()> {
         anyhow::bail!("Service management not supported on this platform")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A service file naming this binary, running node 7 unless `waiting`.
+    struct Fake {
+        program: RefCell<Option<PathBuf>>,
+        waiting: bool,
+    }
+    fn fake(program: Option<&str>) -> Fake {
+        Fake {
+            program: RefCell::new(program.map(PathBuf::from)),
+            waiting: false,
+        }
+    }
+    impl ServiceManager for Fake {
+        fn install(&self) -> Result<()> {
+            unreachable!()
+        }
+        fn uninstall(&self) -> Result<()> {
+            unreachable!()
+        }
+        fn status(&self) -> ServiceStatus {
+            unreachable!()
+        }
+        fn restart(&self) -> Result<()> {
+            unreachable!()
+        }
+        fn program(&self) -> Option<PathBuf> {
+            self.program.borrow().clone()
+        }
+        fn set_program(&self, program: &Path) -> Result<()> {
+            *self.program.borrow_mut() = Some(program.to_path_buf());
+            Ok(())
+        }
+        fn manages(&self, pid: u32) -> bool {
+            !self.waiting && pid == 7
+        }
+        fn is_waiting(&self) -> bool {
+            self.waiting
+        }
+    }
+
+    #[test]
+    fn the_service_follows_the_update() {
+        const OLD: &str = "/old/kwaainet";
+        const NEW: &str = "/new/kwaainet";
+        const OTHER: &str = "/other/kwaainet";
+        // service starts, owns this node, installed to => starts afterwards
+        for (program, owned, installed, after) in [
+            (Some(OLD), true, NEW, Ok(Some(NEW))),
+            // Stopped: the next boot must not bring the old one back.
+            (Some(OLD), false, NEW, Ok(Some(NEW))),
+            (Some(NEW), true, NEW, Ok(Some(NEW))),
+            (Some(OTHER), true, NEW, Ok(Some(NEW))),
+            // Another instance's service.
+            (Some(OTHER), false, NEW, Ok(Some(OTHER))),
+            (None, false, NEW, Ok(None)),
+            // Files we cannot edit: fine in place, an error once it moves.
+            (Some("/bin/sh"), true, OLD, Ok(Some("/bin/sh"))),
+            (Some("/bin/sh"), true, NEW, Err(())),
+            (None, true, OLD, Ok(None)),
+            (None, true, NEW, Err(())),
+        ] {
+            let case = format!("{program:?} {owned} {installed}");
+            let svc = fake(program);
+            let changed = follow_update(&svc, owned, Path::new(OLD), Path::new(installed));
+            assert_eq!(changed.is_err(), after.is_err(), "{case}");
+            let after = after.unwrap_or(program);
+            assert_eq!(svc.program(), after.map(PathBuf::from), "{case}");
+            assert_eq!(changed.unwrap_or(false), program != after, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_service_waiting_for_the_lock_owns_the_next_node() {
+        let mut svc = fake(None);
+        assert!(owns_node(&svc, Some(7)));
+        assert!(!owns_node(&svc, Some(8)));
+        assert!(!owns_node(&svc, None));
+        svc.waiting = true;
+        assert!(owns_node(&svc, Some(8)));
+        assert!(owns_node(&svc, None));
+    }
+
+    #[test]
+    fn a_node_on_another_binary_is_not_updated() {
+        let me = std::process::id();
+        check_binary(me, &std::env::current_exe().unwrap()).unwrap();
+        assert!(check_binary(me, Path::new("/new/kwaainet")).is_err());
+    }
+
+    #[test]
+    fn only_the_binary_changes_in_a_service_file() {
+        let plist = "<key>Label</key>\n<string>ai.kwaai.kwaainet</string>\n\
+             <key>ProgramArguments</key>\n<array>\n<string>/a b/kwaainet</string>\n\
+             <string>run-node</string>\n</array>\n<key>X</key><string>/a b/kwaainet</string>";
+        let at = plist_program(plist).unwrap();
+        assert_eq!(&plist[at.clone()], "/a b/kwaainet");
+        assert!(plist[at.end..].starts_with("</string>\n<string>run-node"));
+
+        let unit = "[Service]\nEnvironment=A=/x\nExecStart=/a/kwaainet run-node --port 1\nRestart=always\n";
+        let at = unit_program(unit).unwrap();
+        assert_eq!(&unit[at], "/a/kwaainet");
+
+        assert_eq!(plist_program("<plist/>"), None);
+        assert_eq!(unit_program("[Service]\nExecStart=/a/other\n"), None);
+        let wrapped = "[Service]\nExecStart=/usr/bin/env A=1 /a/kwaainet run-node\n";
+        assert_eq!(unit_program(wrapped), None);
+    }
+
+    /// The installer's own file must be one the updater can edit.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_installed_service_file_can_be_repointed() {
+        #[cfg(target_os = "macos")]
+        let (text, find) = (
+            LaunchdManager::plist_content().unwrap(),
+            plist_program as fn(&str) -> _,
+        );
+        #[cfg(target_os = "linux")]
+        let (text, find) = (
+            SystemdManager::unit_content().unwrap(),
+            unit_program as fn(&str) -> _,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("service");
+        std::fs::write(&file, &text).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(read_program(&file, find), Some(exe.clone()));
+
+        write_program(&file, find, Path::new("/new/kwaainet")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            text.replace(&*exe.to_string_lossy(), "/new/kwaainet")
+        );
+    }
+
+    #[test]
+    fn launchctl_listing_pid() {
+        let running = "{\n\t\"Label\" = \"ai.kwaai.kwaainet\";\n\t\"PID\" = 1006;\n};\n";
+        assert_eq!(launchctl_pid(running), Some(1006));
+        assert_eq!(launchctl_pid("{\n\t\"LastExitStatus\" = 256;\n};\n"), None);
+    }
+
+    #[test]
+    fn only_our_user_unit_counts_as_managed() {
+        let user = "/user.slice/user-1000.slice/user@1000.service";
+        for (cgroup, ours) in [
+            (format!("0::{user}/app.slice/kwaainet.service\n"), true),
+            (
+                format!("5:cpu:/\n1:name=systemd:{user}/kwaainet.service\n"),
+                true,
+            ),
+            ("0::/system.slice/kwaainet.service\n".to_string(), false),
+            (format!("0::{user}/app.slice/my-kwaainet.service\n"), false),
+            (
+                "0::/user.slice/user-1000.slice/session-3.scope\n".to_string(),
+                false,
+            ),
+        ] {
+            assert_eq!(cgroup_is_user_unit(&cgroup), ours, "{cgroup}");
+        }
     }
 }
