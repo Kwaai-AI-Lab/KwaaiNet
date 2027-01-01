@@ -3607,8 +3607,8 @@ async fn resolve_query_peers<P: PeerRpc>(client: &mut P, configured: &[String]) 
     }
 
     // Cached peers, so a node whose configured peers are gone can still read.
-    let cached =
-        crate::peer_cache::PeerCache::load_default().dial_addrs(&out.iter().cloned().collect());
+    let cached = crate::peer_cache::PeerCache::load(&crate::config_ext::peer_cache_path())
+        .dial_addrs(&out.iter().cloned().collect());
     out.extend(cached);
     out
 }

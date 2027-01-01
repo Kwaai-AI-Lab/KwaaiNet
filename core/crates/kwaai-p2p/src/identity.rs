@@ -12,7 +12,7 @@
 //! `<kwaainet dir>/identity.key`. What is built on the key — the DID and the
 //! credentials issued to it — belongs to `kwaai-trust` and the CLI.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use libp2p::{identity::Keypair, PeerId};
@@ -86,15 +86,12 @@ pub struct NodeIdentity {
 }
 
 impl NodeIdentity {
-    /// Load the node identity from [`NodeIdentity::key_file_path`], generating
-    /// and saving a new Ed25519 keypair if the file does not exist.
-    pub fn load_or_create() -> Result<Self> {
-        let path = Self::key_file_path();
-        if path.exists() {
-            Self::load_from(&path)
-        } else {
-            Self::generate_and_save()
-        }
+    /// Load the node identity from `path`, generating and saving a new
+    /// Ed25519 keypair if the file does not exist.
+    pub fn load_or_create(path: &Path) -> Result<Self> {
+        let keypair = load_or_generate(path)?;
+        let peer_id = keypair.public().to_peer_id();
+        Ok(Self { keypair, peer_id })
     }
 
     /// Load an identity from an explicit libp2p-protobuf-encoded key file.
@@ -105,20 +102,6 @@ impl NodeIdentity {
         let keypair = load_keypair(path)?;
         let peer_id = keypair.public().to_peer_id();
         Ok(Self { keypair, peer_id })
-    }
-
-    /// Generate a fresh Ed25519 keypair, save it at the default path, and
-    /// return the identity.
-    pub fn generate_and_save() -> Result<Self> {
-        let keypair = generate_keypair(&Self::key_file_path())?;
-        let peer_id = keypair.public().to_peer_id();
-        Ok(Self { keypair, peer_id })
-    }
-
-    /// Path to the identity key file (`~/.kwaainet/identity.key`, or
-    /// `$KWAAINET_HOME/identity.key`).
-    pub fn key_file_path() -> PathBuf {
-        kwaai_config::kwaainet_dir().join("identity.key")
     }
 }
 

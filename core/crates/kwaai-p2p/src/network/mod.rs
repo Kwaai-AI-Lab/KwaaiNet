@@ -25,6 +25,7 @@ use tokio::sync::RwLock;
 
 use crate::dht_records::{DhtKnownKey, DhtRecord};
 use crate::hivemind::DHTStorage;
+use crate::peers_view::KnownPeers;
 use crate::{NetworkHandle, P2PError};
 
 pub use view::{ConnectedView, PeersView, RoutingView, SelfView};
@@ -237,13 +238,14 @@ pub struct LocalNetwork {
     net: Arc<RwLock<Option<NetworkHandle>>>,
     dht: Arc<RwLock<Option<DHTStorage>>>,
     key_names: DhtKeyNames,
+    known: KnownPeers,
 }
 
 impl LocalNetwork {
     /// A network with empty slots. `key_names` names the keys each domain
-    /// publishes under, for the record listing.
-    pub fn new(key_names: DhtKeyNames) -> Self {
-        Self::with_slots(Default::default(), Default::default(), key_names)
+    /// publishes under, for the record listing; `known` labels the peer listing.
+    pub fn new(key_names: DhtKeyNames, known: KnownPeers) -> Self {
+        Self::with_slots(Default::default(), Default::default(), key_names, known)
     }
 
     /// A network over slots the caller shares with other code in the same
@@ -252,11 +254,13 @@ impl LocalNetwork {
         net: Arc<RwLock<Option<NetworkHandle>>>,
         dht: Arc<RwLock<Option<DHTStorage>>>,
         key_names: DhtKeyNames,
+        known: KnownPeers,
     ) -> Self {
         Self {
             net,
             dht,
             key_names,
+            known,
         }
     }
 
@@ -268,6 +272,11 @@ impl LocalNetwork {
     /// Hand this node's DHT store to the service.
     pub async fn attach_dht_storage(&self, storage: DHTStorage) {
         *self.dht.write().await = Some(storage);
+    }
+
+    /// The peers this node's settings single out.
+    pub fn known_peers(&self) -> &KnownPeers {
+        &self.known
     }
 
     /// The swarm handle, once attached.
@@ -320,8 +329,8 @@ impl Network for LocalNetwork {
         let snapshot = handle.network_snapshot().await?;
         Ok(view::peers_view(
             &snapshot,
-            &crate::peers_view::bootstrap_peer_ids(),
-            &crate::peers_view::trusted_relay_peer_ids(),
+            &self.known.bootstraps,
+            &self.known.trusted_relays,
         ))
     }
 
@@ -517,7 +526,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_request_before_the_node_starts_is_not_ready() {
-        let net = LocalNetwork::new(no_names());
+        let net = LocalNetwork::new(no_names(), KnownPeers::default());
         assert!(matches!(net.peers().await, Err(NetworkError::NotReady)));
         assert!(matches!(
             net.connect(ConnectTarget::default()).await,
@@ -542,7 +551,7 @@ mod tests {
     /// a refused call is refused whatever state the node is in.
     #[tokio::test]
     async fn peer_call_refuses_before_looking_at_the_node() {
-        let net = LocalNetwork::new(no_names());
+        let net = LocalNetwork::new(no_names(), KnownPeers::default());
         let peer = PeerId::random().to_base58();
         let refused = net
             .peer_call(PeerCall {
@@ -608,7 +617,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let server_id = server.peer_id().to_base58();
-        let net = LocalNetwork::new(no_names());
+        let net = LocalNetwork::new(no_names(), KnownPeers::default());
         net.attach(client.clone()).await;
 
         let dial = format!("{}/p2p/{server_id}", addr.expect("server listens"));

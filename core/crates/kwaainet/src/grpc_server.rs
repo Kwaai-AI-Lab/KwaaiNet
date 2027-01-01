@@ -35,6 +35,7 @@ use kwaai_p2p::network::{
     view, ConnectTarget, DhtKeyNames, DhtRecordsQuery, DhtRecordsView, LocalNetwork, Network,
     NetworkError, PeersView,
 };
+use kwaai_p2p::peers_view::KnownPeers;
 use kwaai_p2p::NetworkHandle;
 use kwaai_rpc::v1::{
     client_frame,
@@ -156,6 +157,7 @@ impl KwaaiNetService {
             net.clone(),
             dht.clone(),
             dht_key_names(config.clone()),
+            KnownPeers::from_addrs(&config.initial_peers, &config.trusted_relays),
         ));
         Self {
             config,
@@ -320,9 +322,10 @@ impl KwaaiNet for KwaaiNetService {
                             match net_slot.read().await.clone() {
                                 Some(handle) => match handle.network_snapshot().await {
                                     Ok(snapshot) => {
-                                        let bootstraps = crate::peers_view::bootstrap_peer_ids();
-                                        let (total, reachable) =
-                                            view::bootstrap_health(&snapshot, &bootstraps);
+                                        let (total, reachable) = view::bootstrap_health(
+                                            &snapshot,
+                                            &network.known_peers().bootstraps,
+                                        );
                                         (snapshot.routing.len() as u32, total, reachable)
                                     }
                                     Err(_) => (0, 0, 0),

@@ -18,7 +18,6 @@ use kwaai_cli::llama_local;
 use kwaai_cli::ollama;
 use kwaai_cli::ollama_proxy;
 use kwaai_cli::peer_cache;
-use kwaai_cli::peers_view;
 #[cfg(feature = "rag")]
 use kwaai_cli::rag_cmd;
 use kwaai_cli::reputation;

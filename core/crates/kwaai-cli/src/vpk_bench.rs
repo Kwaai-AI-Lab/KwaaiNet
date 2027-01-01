@@ -67,9 +67,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     // ── Connect — one client per Eve ─────────────────────────────────────────
 
     let daemon_addr = crate::shard_cmd::daemon_socket();
-    let my_peer_id = crate::identity::NodeIdentity::load_or_create()?
-        .peer_id
-        .to_base58();
+    let my_peer_id = crate::identity::load_or_create()?.peer_id.to_base58();
 
     println!("  Connecting to {} Eve node(s)...", k);
     let mut shards: Vec<EveShard> = Vec::with_capacity(k);

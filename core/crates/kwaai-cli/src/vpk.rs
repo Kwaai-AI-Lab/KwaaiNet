@@ -355,8 +355,7 @@ pub(crate) async fn p2p_connect() -> Result<(P2PClient, PeerId)> {
     let client = P2PClient::connect(&daemon_addr)
         .await
         .context("connect to p2pd — is 'kwaainet start --daemon' running?")?;
-    let identity =
-        crate::identity::NodeIdentity::load_or_create().context("load local identity")?;
+    let identity = crate::identity::load_or_create().context("load local identity")?;
     Ok((client, identity.peer_id))
 }
 

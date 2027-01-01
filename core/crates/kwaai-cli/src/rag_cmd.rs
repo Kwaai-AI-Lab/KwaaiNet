@@ -462,7 +462,7 @@ pub async fn init_kb(
         .await
         .context("opening local vector store")?;
     let tm = kwaai_storage::TenantManager::new(db);
-    let local_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+    let local_peer_id = crate::identity::load_or_create()?.peer_id;
     let info = tm
         .create(
             &local_peer_id.to_base58(),
@@ -1768,7 +1768,7 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
             // Expand p2p://auto to a concrete peer via DHT discovery.
             let resolved_raw = if inference_url == "p2p://auto" {
                 let global = crate::config::KwaaiNetConfig::load_or_create()?;
-                let our_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+                let our_peer_id = crate::identity::load_or_create()?.peer_id;
                 let bootstrap_peers = global.initial_peers.clone();
                 let dht_prefix = global.effective_dht_prefix();
                 let total = global.model_total_blocks() as usize;
@@ -3210,7 +3210,7 @@ async fn cmd_reembed_vectors(embed_url: Option<String>, kb: String) -> Result<()
             // below don't fail with "tenant not found".
             if tm.get(tenant_id).await?.is_none() {
                 print_info("Tenant record missing from vector store — restoring it.");
-                let local_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+                let local_peer_id = crate::identity::load_or_create()?.peer_id;
                 tm.create_with_id(
                     tenant_id,
                     &local_peer_id.to_base58(),
@@ -8879,7 +8879,7 @@ async fn cmd_eval(
             );
             let resolved_raw = if inference_url == "p2p://auto" {
                 let global = crate::config::KwaaiNetConfig::load_or_create()?;
-                let our_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+                let our_peer_id = crate::identity::load_or_create()?.peer_id;
                 let bootstrap_peers = global.initial_peers.clone();
                 let dht_prefix = global.effective_dht_prefix();
                 let total = global.model_total_blocks() as usize;

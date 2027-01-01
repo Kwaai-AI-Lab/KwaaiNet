@@ -11,6 +11,11 @@ use crate::config::{Ipv6Mode, KwaaiNetConfig, RagConfig, ShardConfig};
 use crate::daemon::ShardManager;
 use anyhow::Result;
 
+/// Where this node remembers the peers it has met.
+pub fn peer_cache_path() -> std::path::PathBuf {
+    crate::peer_cache::cache_path_in(&crate::config::kwaainet_dir())
+}
+
 /// The `kwaai-p2p` mode for a configured `ipv6` value, before the build is
 /// taken into account.
 pub fn p2p_ipv6_mode(mode: Ipv6Mode) -> kwaai_p2p::Ipv6Mode {

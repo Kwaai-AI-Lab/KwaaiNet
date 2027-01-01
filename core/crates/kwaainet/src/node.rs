@@ -74,7 +74,7 @@ pub async fn run_node(
         NodeIdentity::load_from(key_path)
             .with_context(|| format!("loading node identity from {}", key_path.display()))?
     } else {
-        NodeIdentity::load_or_create().context("loading node identity")?
+        crate::identity::load_or_create().context("loading node identity")?
     };
     let node_did = node_identity.did();
     info!("Node DID: {}", node_did);

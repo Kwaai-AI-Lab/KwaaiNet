@@ -157,7 +157,7 @@ impl NativeNode {
         let key_path = config
             .identity_key
             .clone()
-            .unwrap_or_else(crate::identity::NodeIdentity::key_file_path);
+            .unwrap_or_else(crate::identity::key_file_path);
         let keypair = if config.identity_key.is_some() {
             kwaai_p2p::identity::load_keypair(&key_path)
                 .with_context(|| format!("loading node identity from {}", key_path.display()))?
@@ -244,7 +244,7 @@ impl NativeNode {
         // have all been retired still rejoins through peers it met itself.
         let mut dial_set: Vec<String> = bootstrap_peers.to_vec();
         if config.decentralized_dht {
-            let cache = crate::peer_cache::PeerCache::load_default();
+            let cache = crate::peer_cache::PeerCache::load(&crate::config_ext::peer_cache_path());
             let have: std::collections::HashSet<String> = bootstrap_peers.iter().cloned().collect();
             let cached = cache.dial_addrs(&have);
             if !cached.is_empty() {
@@ -348,7 +348,7 @@ impl NativeNode {
             return send_records_via_handle(&self.handle, bootstrap_peers, records).await;
         }
 
-        let cached = crate::peer_cache::PeerCache::load_default()
+        let cached = crate::peer_cache::PeerCache::load(&crate::config_ext::peer_cache_path())
             .dial_addrs(&bootstrap_peers.iter().cloned().collect());
         let candidates =
             crate::announce::gather_candidates(&self.handle, bootstrap_peers, &cached).await;
@@ -907,9 +907,10 @@ async fn write_peer_cache(handle: &NetworkHandle) {
         return;
     }
 
-    let mut cache = crate::peer_cache::PeerCache::load_default();
+    let path = crate::config_ext::peer_cache_path();
+    let mut cache = crate::peer_cache::PeerCache::load(&path);
     cache.observe_all(&observed);
-    cache.save_default_quietly();
+    cache.save_quietly(&path);
 }
 
 /// The address this node advertises, or `None` when it has none configured.
