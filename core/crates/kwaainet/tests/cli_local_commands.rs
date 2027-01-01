@@ -292,10 +292,27 @@ impl ServiceStubs {
         std::fs::create_dir_all(&dir).unwrap();
         for tool in ["launchctl", "systemctl"] {
             let path = dir.join(tool);
+            let log = dir.join("calls.log");
+            let ok = dir.join(format!("{tool}.ok"));
+            // launchd answers `list` from what is loaded, and restart checks it.
+            let state = if tool == "launchctl" {
+                format!(
+                    "[ -e '{ok}' ] || exit 1\n\
+                     case \"$1\" in\n\
+                     load) : > '{l}' ;;\n\
+                     unload) /bin/rm -f '{l}' ;;\n\
+                     list) [ -e '{l}' ] || exit 1; echo '\"PID\" = 99999;' ;;\n\
+                     esac\n",
+                    ok = ok.display(),
+                    l = dir.join("launchctl.loaded").display(),
+                )
+            } else {
+                String::new()
+            };
             let script = format!(
-                "#!/bin/sh\necho \"{tool} $*\" >> '{log}'\n[ -e '{ok}' ] && exit 0\nexit 1\n",
-                log = dir.join("calls.log").display(),
-                ok = dir.join(format!("{tool}.ok")).display(),
+                "#!/bin/sh\necho \"{tool} $*\" >> '{log}'\n{state}[ -e '{ok}' ] && exit 0\nexit 1\n",
+                log = log.display(),
+                ok = ok.display(),
             );
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -303,9 +320,12 @@ impl ServiceStubs {
         Self { dir }
     }
 
-    /// Make every later call to `tool` succeed.
+    /// Make every later call to `tool` succeed, with the service loaded and running.
     fn succeed(&self, tool: &str) {
         std::fs::write(self.dir.join(format!("{tool}.ok")), "").unwrap();
+        if tool == "launchctl" {
+            std::fs::write(self.dir.join("launchctl.loaded"), "").unwrap();
+        }
     }
 
     fn calls(&self) -> Vec<String> {
@@ -404,7 +424,9 @@ fn service_install_status_restart_uninstall() {
         stubs.calls()[before..],
         [
             format!("launchctl unload {}", unit.display()),
-            format!("launchctl load {}", unit.display())
+            "launchctl list ai.kwaai.kwaainet".to_string(),
+            format!("launchctl load {}", unit.display()),
+            "launchctl list ai.kwaai.kwaainet".to_string(),
         ]
     );
     #[cfg(target_os = "linux")]
@@ -484,7 +506,10 @@ fn reconnect_without_a_node_restarts_a_running_service() {
     let calls = stubs.calls();
     #[cfg(target_os = "macos")]
     assert_eq!(
-        calls.last().unwrap(),
+        calls
+            .iter()
+            .rfind(|c| !c.starts_with("launchctl list"))
+            .unwrap(),
         &format!("launchctl load {}", unit.display())
     );
     #[cfg(target_os = "linux")]

@@ -15,6 +15,7 @@ use kwaai_cli::ollama;
 use kwaai_cli::ollama_proxy;
 use kwaai_cli::peer_cache;
 use kwaai_cli::reputation;
+use kwaai_cli::service;
 use kwaai_cli::supervisor;
 use kwaai_cli::throughput;
 use kwaai_cli::updater;

@@ -13,6 +13,7 @@ use crate::announce::{DHTServerInfo, VpkInfo};
 use crate::config::KwaaiNetConfig;
 use crate::daemon::DaemonManager;
 use crate::identity::NodeIdentity;
+use crate::updater::InstalledUpdate;
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -161,13 +162,13 @@ pub async fn run_node(
     )
     .await;
     children.shutdown().await;
-    let pending_update_version = node_result?;
+    let pending_update = node_result?;
 
     daemon_mgr.remove_pid();
     // The successor needs the lock, and our run/ files must go before it writes its own.
     drop(grpc_handle);
     drop(instance_lock);
-    respawn_after_update(pending_update_version, overrides);
+    respawn_after_update(pending_update, overrides);
     info!("KwaaiNet node stopped");
     Ok(())
 }
@@ -205,18 +206,6 @@ fn install_config_store(config: &KwaaiNetConfig) {
     }
 }
 
-/// Search PATH for `name`, returning the full path if found.
-fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(name);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 /// Relaunch `kwaainet start --daemon` with this instance's own node flags
 /// after an auto-update installed a new binary, or do nothing when none was.
 ///
@@ -224,48 +213,57 @@ fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
 /// file gone, the transport down. The new process reads the PID file before
 /// doing anything else, so spawning any earlier makes it see a live daemon and
 /// exit(1), leaving no daemon running at all.
+///
+/// Launches the binary `install_update` says it installed. `current_exe()` is
+/// the old one when the install fell back to `~/.cargo/bin`, and the first
+/// `kwaainet` on `PATH` can be another copy altogether.
 fn respawn_after_update(
-    pending_update_version: Option<String>,
+    pending_update: Option<InstalledUpdate>,
     overrides: &crate::cli::StartOverrides,
 ) {
-    let Some(version) = pending_update_version else {
+    let Some(InstalledUpdate { version, bin }) = pending_update else {
         return;
     };
-
-    // Resolve via PATH, not current_exe(): install_update() replaces the
-    // binary in place (unlink+rename on Unix, ETXTBSY-safe while this
-    // process still has it open; a rename over the running EXE on
-    // Windows, safe because the OS loader opens EXEs with
-    // FILE_SHARE_DELETE). Either way, current_exe() can point at a stale
-    // path after the swap (Linux's /proc/self/exe keeps resolving to the
-    // old, now-deleted inode) — so spawning via current_exe() here could
-    // silently relaunch the old binary, making the "respawned with new
-    // binary" log line a lie. PATH lookup re-resolves the path fresh,
-    // picking up the new file.
-    #[cfg(windows)]
-    let bin_name = "kwaainet.exe";
-    #[cfg(not(windows))]
-    let bin_name = "kwaainet";
-
-    let new_bin = find_in_path(bin_name)
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| std::path::PathBuf::from(bin_name));
-    match std::process::Command::new(&new_bin)
-        .args(["start", "--daemon"])
-        .args(overrides.to_argv())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+    let svc = crate::service::get_service_manager();
+    let managed = svc.manages(std::process::id());
+    if let Some(running) = crate::updater::current_exe_path() {
+        match crate::service::follow_update(&*svc, managed, &running, &bin) {
+            Ok(false) => {}
+            Ok(true) => info!("Auto-update: the service file now names {}.", bin.display()),
+            Err(e) => warn!("Auto-update: {e:#}"),
+        }
+        if let Some(stale) = crate::updater::stale_binary_warning(&running, &bin) {
+            warn!("Auto-update: {stale}");
+        }
+    }
+    // Under launchd or systemd, become the new binary: same process, so the
+    // service still has its node. Exiting instead would have launchd start the
+    // binary it loaded, which after a fallback install is the old one, to
+    // download the same update again.
+    #[cfg(unix)]
+    if managed {
+        use std::os::unix::process::CommandExt as _;
+        info!(
+            "Auto-update: v{version} installed — continuing as {}.",
+            bin.display()
+        );
+        let e = std::process::Command::new(&bin)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        warn!("Auto-update: could not run it ({e}); the service restarts the node.");
+        return;
+    }
+    let mut args = vec!["start".to_string(), "--daemon".to_string()];
+    args.extend(overrides.to_argv());
+    match crate::updater::relaunch(&bin, &args) {
         Ok(_) => info!(
-            "Auto-update: v{} installed — respawned daemon with new binary.",
-            version
+            "Auto-update: v{version} installed — respawned daemon from {}.",
+            bin.display()
         ),
         Err(e) => warn!(
-            "Auto-update: v{} installed but respawn failed ({e}). \
-             Run `kwaainet start --daemon` manually.",
-            version
+            "Auto-update: v{version} installed but respawn failed ({e}). \
+             Run `{} start --daemon` manually.",
+            bin.display()
         ),
     }
 }
@@ -357,9 +355,9 @@ pub(crate) fn note_update_panicked() {
 }
 
 /// Run [`maybe_auto_update`] on its own thread and runtime, sending the
-/// installed version to `done`: the install blocks, for minutes at worst.
+/// installed update to `done`: the install blocks, for minutes at worst.
 pub(crate) fn spawn_auto_update(
-    done: tokio::sync::mpsc::Sender<String>,
+    done: tokio::sync::mpsc::Sender<InstalledUpdate>,
 ) -> Option<std::thread::JoinHandle<()>> {
     let run = move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -367,9 +365,9 @@ pub(crate) fn spawn_auto_update(
             .build();
         match runtime {
             Ok(rt) => {
-                if let Some(version) = rt.block_on(maybe_auto_update()) {
+                if let Some(update) = rt.block_on(maybe_auto_update()) {
                     // Never block here: a node shutting down is not reading.
-                    let _ = done.try_send(version);
+                    let _ = done.try_send(update);
                 }
             }
             Err(e) => warn!("Auto-update: could not start a runtime: {e}"),
@@ -468,7 +466,7 @@ pub(crate) fn log_auto_update_off() {
 /// After a successful install the daemon exits cleanly so the OS service
 /// manager (systemd, launchd) or the user can restart it with the new binary.
 ///
-/// Returns `Some(version)` when an update was installed and the caller
+/// Returns the installed update when there was one and the caller
 /// should break the event loop; the caller is responsible for actually
 /// respawning, and must only do so *after* its own cleanup (unannounce,
 /// transport shutdown, PID-file removal) has fully completed. This function
@@ -478,7 +476,7 @@ pub(crate) fn log_auto_update_off() {
 /// instance already running?" check, and could leave no daemon running at
 /// all if the new process's startup won that race. See the respawn site at
 /// the bottom of `run_node` for the fix and full explanation.
-pub(crate) async fn maybe_auto_update() -> Option<String> {
+pub(crate) async fn maybe_auto_update() -> Option<InstalledUpdate> {
     // Developer escape hatch: a long-running local debug daemon shouldn't
     // get silently replaced by the upstream release binary (which won't
     // contain whatever in-flight feature work is being tested). Setting
@@ -506,11 +504,14 @@ pub(crate) async fn maybe_auto_update() -> Option<String> {
         update.version
     );
 
-    if let Err(e) = checker.install_update(&update.version).await {
-        let retry = UPDATE_BACKOFF.lock().unwrap().failed();
-        warn!("Auto-update install failed, no retry for at least {retry:?}: {e:?}");
-        return None;
-    }
+    let bin = match checker.install_update(&update.version).await {
+        Ok(bin) => bin,
+        Err(e) => {
+            let retry = UPDATE_BACKOFF.lock().unwrap().failed();
+            warn!("Auto-update install failed, no retry for at least {retry:?}: {e:?}");
+            return None;
+        }
+    };
 
     UPDATE_BACKOFF.lock().unwrap().succeeded();
 
@@ -521,7 +522,10 @@ pub(crate) async fn maybe_auto_update() -> Option<String> {
     // install_update() already did the file swap directly, in-process, on
     // every platform. So the respawn-after-cleanup handling below applies
     // identically to Windows and Unix — same code path, no special-casing.
-    Some(update.version)
+    Some(InstalledUpdate {
+        version: update.version,
+        bin,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -975,6 +979,38 @@ mod auto_update_gate_tests {
             matches!(off, Some(AutoUpdateOff::Fault(ref why)) if why.contains("config.yaml")),
             "{off:?}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod respawn_tests {
+    use super::*;
+
+    /// The respawn runs the binary the update installed, not the first
+    /// `kwaainet` on `PATH` and not the running one.
+    #[test]
+    fn the_respawn_runs_the_installed_binary() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let bin = dir.path().join("kwaainet");
+        // `mv` into place, so the poll below never reads a half-written file.
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n",
+            ran.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let version = "9.9.9".to_string();
+        respawn_after_update(Some(InstalledUpdate { version, bin }), &Default::default());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !ran.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let args = std::fs::read_to_string(&ran).expect("the installed binary never ran");
+        assert!(args.starts_with("start --daemon"), "{args}");
     }
 }
 

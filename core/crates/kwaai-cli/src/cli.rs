@@ -73,7 +73,7 @@ pub enum Command {
     /// Start the KwaaiNet node
     Start(StartArgs),
 
-    /// Stop the KwaaiNet daemon
+    /// Stop the KwaaiNet daemon, and the auto-start service until the next login
     Stop,
 
     /// Restart the KwaaiNet daemon

@@ -19,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
 use kwaai_inference::{DeviceType, TransformerShard};
 use kwaai_p2p::NetworkConfig;
-use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
+use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 use prost::Message as _;
 use sha1::{Digest, Sha1};
@@ -5046,8 +5046,8 @@ fn block_dht_id(prefix: &str, block: usize) -> Vec<u8> {
 pub fn daemon_socket() -> String {
     #[cfg(unix)]
     let addr = {
-        let sock =
-            std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
+        let sock = std::env::var("KWAAINET_SOCKET")
+            .unwrap_or_else(|_| kwaai_p2p_daemon::DEFAULT_SOCKET_NAME.to_string());
         format!("/unix/{}", sock)
     };
     #[cfg(not(unix))]
