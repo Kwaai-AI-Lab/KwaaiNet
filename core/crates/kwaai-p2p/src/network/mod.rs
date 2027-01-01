@@ -50,8 +50,9 @@ pub enum NetworkError {
     /// `PeerCall` aimed at this node's own peer id. Nothing was sent.
     #[error("peer_call does not call this node's own peer id")]
     OwnPeer,
-    /// A `PeerCall` payload over [`peer_call::MAX_PAYLOAD_BYTES`].
-    #[error("the payload is {len} bytes; peer_call sends at most {max}")]
+    /// A `PeerCall` payload over [`peer_call::MAX_PAYLOAD_BYTES`], or a
+    /// peer's reply over [`peer_call::MAX_REPLY_BYTES`].
+    #[error("{len} bytes is over the {max}-byte limit on a peer call's message")]
     TooLarge { len: usize, max: usize },
     /// No answer within the budget.
     #[error("no reply within {} ms", .0.as_millis())]
@@ -370,6 +371,7 @@ impl Network for LocalNetwork {
             handle.call_unary_typed(peer, HELLO_PROTO, &message).await?,
             budget,
         )
+        .and_then(peer_call::admit_reply)
     }
 
     async fn peer_call(&self, call: PeerCall) -> Result<Vec<u8>, NetworkError> {
@@ -388,7 +390,7 @@ impl Network for LocalNetwork {
         )
         .await
         {
-            Ok(r) => unary(r?, handle.request_timeout()),
+            Ok(r) => unary(r?, handle.request_timeout()).and_then(peer_call::admit_reply),
             Err(_) => Err(NetworkError::Timeout(budget)),
         }
     }
@@ -669,6 +671,65 @@ mod tests {
         ));
         let own_hello = net.peer_hello(&client.peer_id().to_base58(), vec![]).await;
         assert!(matches!(own_hello, Err(NetworkError::OwnPeer)));
+    }
+
+    /// A peer's reply over the cap is a typed `TOO_LARGE`, through both
+    /// `PeerCall` and `PeerHello`; one at the cap comes back whole.
+    #[tokio::test]
+    async fn an_oversized_reply_is_refused_as_too_large() {
+        use crate::{NetworkConfig, NetworkService};
+        use libp2p::identity::Keypair;
+
+        let (server, _t1) =
+            NetworkService::spawn(NetworkConfig::for_tests(), Keypair::generate_ed25519())
+                .expect("server spawns");
+        let (client, _t2) =
+            NetworkService::spawn(NetworkConfig::for_tests(), Keypair::generate_ed25519())
+                .expect("client spawns");
+        // The reply's size is the request's first byte: 1 is over the cap.
+        server
+            .add_unary_handler(HELLO_PROTO, |data| async move {
+                let over = data.first() == Some(&1);
+                Ok(vec![0; peer_call::MAX_REPLY_BYTES + usize::from(over)])
+            })
+            .await
+            .unwrap();
+        let mut addr = None;
+        for _ in 0..50 {
+            if let Some(a) = server.listen_addrs().await.unwrap().into_iter().next() {
+                addr = Some(a);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let server_id = server.peer_id().to_base58();
+        let net = LocalNetwork::new(no_names(), KnownPeers::default());
+        net.attach(client.clone()).await;
+        net.connect(ConnectTarget {
+            addr: format!("{}/p2p/{server_id}", addr.expect("server listens")),
+            ..Default::default()
+        })
+        .await
+        .expect("dials");
+
+        let call = |first: u8| PeerCall {
+            peer_id: server_id.clone(),
+            protocol: HELLO_PROTO.into(),
+            payload: vec![first],
+            timeout_ms: 10_000,
+        };
+        let at_cap = net.peer_call(call(0)).await.expect("at the cap");
+        assert_eq!(at_cap.len(), peer_call::MAX_REPLY_BYTES);
+        match net.peer_call(call(1)).await {
+            Err(NetworkError::TooLarge { len, max }) => {
+                assert_eq!((len, max), (max + 1, peer_call::MAX_REPLY_BYTES))
+            }
+            other => panic!("{:?}", other.map(|r| r.len())),
+        }
+        match net.peer_hello(&server_id, vec![1]).await {
+            Err(e @ NetworkError::TooLarge { .. }) => assert_eq!(e.reason(), Reason::TooLarge),
+            other => panic!("{:?}", other.map(|r| r.len())),
+        }
     }
 
     #[test]
