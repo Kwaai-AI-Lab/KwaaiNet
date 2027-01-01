@@ -662,10 +662,16 @@ mod instance_lock_tests {
             "a held lock refuses a second node"
         );
         drop(first);
-        assert!(
-            mgr().acquire_instance_lock().unwrap().is_some(),
-            "dropping the holder frees it"
-        );
+        // A process another test is starting holds a copy of the lock until it
+        // execs, so the release can take a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mgr().acquire_instance_lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dropping the holder frees it"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
