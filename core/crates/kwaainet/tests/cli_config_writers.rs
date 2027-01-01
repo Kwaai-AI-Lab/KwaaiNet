@@ -115,13 +115,15 @@ fn storage_init_and_destroy_change_only_storage_and_vpk_keys() {
     assert_eq!(destroyed["vpk_local_port"], 7500);
 }
 
-/// Pinned, not endorsed: a writer saves the whole struct, so every key it never
-/// touched lands in the file as a concrete default. The split must flip this.
+/// A writer adds only the keys it changes: every key it never touched stays
+/// absent, so its default keeps applying. (Before kwaai-config a writer saved
+/// the whole struct and folded every default into the file.)
 #[test]
-fn a_writer_folds_every_default_into_the_file() {
-    for argv in [
-        &["health-enable"][..],
-        &["config", "set", "public_name", "x"],
+fn a_writer_writes_only_the_keys_it_changes() {
+    for (argv, added) in [
+        (&["health-enable"][..], &[][..]),
+        (&["config", "set", "public_name", "x"], &["public_name"][..]),
+        (&["config", "set", "shard.max_tokens=64"], &["shard"][..]),
     ] {
         let home = Home::sealed();
         let keys = |text: &str| -> BTreeSet<String> {
@@ -135,11 +137,10 @@ fn a_writer_folds_every_default_into_the_file() {
         let before = keys(&home.read("config.yaml"));
         home.run(argv).ok();
         let after = keys(&home.read("config.yaml"));
-        assert!(before.is_subset(&after), "{argv:?} dropped a key");
-        assert!(
-            after.contains("model") && !before.contains("model"),
-            "{argv:?} no longer folds defaults: update this pin"
-        );
+        let mut expected = before.clone();
+        expected.extend(added.iter().map(|k| k.to_string()));
+        assert_eq!(after, expected, "{argv:?} wrote keys it was not asked to");
+        home.assert_sealed();
     }
 }
 
@@ -175,4 +176,19 @@ fn calibrate_with_an_unknown_profile_writes_nothing_and_succeeds() {
         .ok()
         .stderr_has("Unknown profile 'huge'");
     assert_eq!(home.read("config.yaml"), before);
+}
+
+/// `config set --json` answers in JSON even when the file does not parse, and
+/// leaves that file as it was.
+#[test]
+fn config_set_json_reports_a_corrupt_file_as_json() {
+    let home = Home::sealed();
+    let corrupt = "port: [8080\n";
+    std::fs::write(home.file("config.yaml"), corrupt).unwrap();
+    let out = home.run(&["config", "set", "--json", "port=9000"]);
+    assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
+    let v: Value = serde_json::from_str(&out.stdout).expect("stdout is JSON");
+    assert_eq!(v["written"], false);
+    assert_eq!(v["errors"][0]["kind"], "invalid_file");
+    assert_eq!(home.read("config.yaml"), corrupt);
 }

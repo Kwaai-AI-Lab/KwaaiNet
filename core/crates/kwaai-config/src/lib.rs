@@ -1,9 +1,18 @@
-//! Configuration management for KwaaiNet
+//! Reads, checks and edits `config.yaml`.
 //!
-//! Config file lives at `~/.kwaainet/config.yaml`.
-//! On first run a default config is written and returned.
+//! The file lives at `~/.kwaainet/config.yaml` (or under `KWAAINET_HOME`).
+//! [`KwaaiNetConfig::load`] reads it and never writes; `load_or_create`
+//! writes a first file for commands that start a node. Edits go through
+//! [`ops`] and [`edit`], which change only the keys asked for and keep the
+//! operator's comments and key order. Inside a running node, [`store`] holds
+//! the one checked copy every part of the daemon reads.
 
-use crate::daemon::ShardManager;
+pub mod edit;
+pub mod keys;
+pub mod migrate;
+pub mod ops;
+pub mod store;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -30,18 +39,18 @@ pub fn kwaainet_dir() -> PathBuf {
     // test has to remember is a guard that eventually gets forgotten, and the
     // failure is silent and off-target. `KWAAINET_HOME` still wins, so
     // integration tests that want a specific directory keep working.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-sandbox"))]
     {
         test_sandbox_dir()
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-sandbox")))]
     {
         dirs_home().join(".kwaainet")
     }
 }
 
 /// Per-process temp directory standing in for `~/.kwaainet` under `cargo test`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-sandbox"))]
 fn test_sandbox_dir() -> PathBuf {
     use std::sync::OnceLock;
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -69,6 +78,7 @@ pub fn log_file() -> PathBuf {
     log_dir().join("kwaainet.log")
 }
 
+#[cfg_attr(feature = "test-sandbox", allow(dead_code))]
 fn dirs_home() -> PathBuf {
     dirs_sys::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
@@ -235,7 +245,7 @@ pub struct KwaaiNetConfig {
     /// addresses from the dial and announce sets. Bound at startup, so
     /// changing it needs a restart.
     #[serde(default)]
-    pub ipv6: kwaai_p2p::Ipv6Mode,
+    pub ipv6: Ipv6Mode,
 
     /// Reject IANA-reserved address space — RFC2544 `198.18/15`, the RFC5737
     /// documentation ranges, IPv6 unique-local `fc00::/7` and the v6
@@ -431,6 +441,84 @@ fn reputation_config_is_default(r: &ReputationConfig) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// IPv6 mode
+// ---------------------------------------------------------------------------
+
+/// How hard a node insists on IPv6 (`ipv6`): `auto`, `true` or `false`.
+///
+/// The settings type only. `kwaai-p2p` has its own `Ipv6Mode`, which the
+/// node converts this to, and which also knows whether the build can honour
+/// it; a test in `kwaai-cli` holds the two in step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ipv6Mode {
+    /// Bind `/ip6/::` when the host has an IPv6 loopback; carry on v4-only
+    /// when it does not, or when the bind is refused.
+    #[default]
+    Auto,
+    /// Bind `/ip6/::`; a host with no IPv6 loopback, or a refused bind, is a
+    /// startup error.
+    On,
+    /// No v6 listeners, and v6 addresses are dropped from the dial and
+    /// announce sets.
+    Off,
+}
+
+impl std::fmt::Display for Ipv6Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::On => "true",
+            Self::Off => "false",
+        })
+    }
+}
+
+impl std::str::FromStr for Ipv6Mode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "true" | "on" | "yes" | "1" => Ok(Self::On),
+            "false" | "off" | "no" | "0" => Ok(Self::Off),
+            other => Err(format!("expected auto, true or false, got `{other}`")),
+        }
+    }
+}
+
+// Serialized as YAML's own `auto` / `true` / `false` rather than as an enum
+// variant, so the key reads the way an operator writes it.
+impl Serialize for Ipv6Mode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => s.serialize_str("auto"),
+            Self::On => s.serialize_bool(true),
+            Self::Off => s.serialize_bool(false),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Ipv6Mode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(Self::On),
+            Raw::Bool(false) => Ok(Self::Off),
+            Raw::Str(s) => s.parse().map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+/// `enable_quic` when unset. Mirrors `kwaai_p2p::config::DEFAULT_ENABLE_QUIC`;
+/// a test in `kwaai-cli` holds the two equal.
+pub const DEFAULT_ENABLE_QUIC: bool = true;
+
+// ---------------------------------------------------------------------------
 // Shard config
 // ---------------------------------------------------------------------------
 
@@ -484,13 +572,57 @@ pub struct ShardConfig {
     /// Serve synthetic blocks instead of a model (bed routing tests).
     #[cfg(feature = "synthetic")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub synthetic: Option<crate::synthetic::SyntheticConfig>,
+    pub synthetic: Option<SyntheticConfig>,
+}
+
+/// `shard.synthetic`: serve weightless blocks of this model shape, for
+/// routing tests on the bed. Never in a release build.
+#[cfg(feature = "synthetic")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyntheticConfig {
+    pub total_blocks: u32,
+    pub hidden_dim: u32,
+    pub vocab: u32,
+    /// Simulated compute per block, so timing comparisons mean something.
+    pub delay_ms_per_block: u32,
+}
+
+#[cfg(feature = "synthetic")]
+impl Default for SyntheticConfig {
+    fn default() -> Self {
+        Self {
+            total_blocks: 32,
+            hidden_dim: 4096,
+            vocab: 32000,
+            delay_ms_per_block: 0,
+        }
+    }
+}
+
+#[cfg(feature = "synthetic")]
+impl SyntheticConfig {
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.total_blocks > 0,
+            "shard.synthetic.total_blocks must be > 0"
+        );
+        anyhow::ensure!(
+            self.hidden_dim >= 1024,
+            "shard.synthetic.hidden_dim must be >= 1024 so the packet fits a one-token tensor"
+        );
+        anyhow::ensure!(self.vocab >= 1024, "shard.synthetic.vocab must be >= 1024");
+        Ok(())
+    }
 }
 
 /// The least `shard.kv_idle_secs` takes. A hop sits idle while the rest of
 /// its path computes the run's step, as long as a hop deadline (300 s), so a
 /// shorter idle limit could collect a session in the middle of its run.
-pub const MIN_KV_IDLE_SECS: u64 = kwaai_inference::kv::EVICTION_GRACE_SECS;
+///
+/// Mirrors `kwaai_inference::kv::EVICTION_GRACE_SECS`; a test in `kwaai-cli`
+/// holds the two equal.
+pub const MIN_KV_IDLE_SECS: u64 = 300;
 
 /// A run's length when neither the run nor `shard.max_tokens` names one.
 pub const DEFAULT_MAX_TOKENS: usize = 200;
@@ -506,23 +638,6 @@ impl ShardConfig {
         self.max_tokens
             .filter(|&n| n > 0)
             .map_or(DEFAULT_MAX_TOKENS, |n| n as usize)
-    }
-
-    /// `shard.kv_idle_secs` and `shard.kv_max_sessions`, defaults where unset
-    /// or 0. An idle limit below [`MIN_KV_IDLE_SECS`], as a hand-edited file
-    /// may hold, is raised to it.
-    pub fn kv_limits(&self) -> kwaai_inference::kv::KvLimits {
-        let d = kwaai_inference::kv::KvLimits::default();
-        kwaai_inference::kv::KvLimits {
-            idle_secs: self
-                .kv_idle_secs
-                .filter(|&n| n > 0)
-                .map_or(d.idle_secs, |n| n.max(MIN_KV_IDLE_SECS)),
-            max_sessions: self
-                .kv_max_sessions
-                .filter(|&n| n > 0)
-                .map_or(d.max_sessions, |n| n as usize),
-        }
     }
 }
 
@@ -845,7 +960,7 @@ impl RagConfig {
     }
 
     /// Return the data dir scoped to a KB name (used by rag init for non-default KBs).
-    /// The name is joined as a path, so callers check it with [`validate_kb_name`].
+    /// The name is joined as a path, so callers check it with `validate_kb_name`.
     pub fn default_data_dir_for(name: &str) -> std::path::PathBuf {
         if name == "default" {
             kwaainet_dir().join("rag")
@@ -853,32 +968,6 @@ impl RagConfig {
             kwaainet_dir().join("rag").join(name)
         }
     }
-}
-
-/// Longest KB name [`validate_kb_name`] accepts.
-const KB_NAME_MAX_LEN: usize = 64;
-
-/// Refuse a KB name that is not a plain directory name.
-///
-/// A new KB's data dir is `~/.kwaainet/rag/<name>`, so `../x` would land
-/// outside it and `/tmp/x` would replace it outright (`Path::join` discards
-/// the base for an absolute path). `all` is refused because `rag query --kb
-/// all` means every KB.
-pub fn validate_kb_name(name: &str) -> Result<()> {
-    let plain = !name.is_empty()
-        && name.len() <= KB_NAME_MAX_LEN
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if !plain {
-        anyhow::bail!(
-            "invalid KB name {name:?}: use 1-{KB_NAME_MAX_LEN} letters, digits, '_' or '-'"
-        );
-    }
-    if name == "all" {
-        anyhow::bail!("invalid KB name \"all\": it means every KB in `rag query --kb all`");
-    }
-    Ok(())
 }
 
 impl Default for RagConfig {
@@ -963,7 +1052,7 @@ fn from_yaml<T: serde::de::DeserializeOwned>(text: &str) -> serde_yaml::Result<T
 
 /// Returns true when the running binary is a pre-v1.0 build (major version == 0).
 pub fn is_pre_release() -> bool {
-    crate::updater::CURRENT_VERSION
+    env!("CARGO_PKG_VERSION")
         .split('.')
         .next()
         .and_then(|major| major.parse::<u32>().ok())
@@ -1108,7 +1197,7 @@ impl Default for KwaaiNetConfig {
             enable_upnp: default_enable_upnp(),
             enable_mdns: true,
             enable_quic: None,
-            ipv6: kwaai_p2p::Ipv6Mode::Auto,
+            ipv6: Ipv6Mode::Auto,
             only_global_ips: true,
             max_connections: default_max_connections(),
             announce_self: true,
@@ -1197,67 +1286,6 @@ impl KwaaiNetConfig {
         self.start_block.is_some() && !self.start_block_auto
     }
 
-    /// The IPv6 mode this build can honour.
-    ///
-    /// Always read it through here — a binary compiled without the `ipv6`
-    /// feature reports `false` however the config key is written.
-    pub fn ipv6(&self) -> kwaai_p2p::Ipv6Mode {
-        self.ipv6.effective()
-    }
-
-    /// The `state` field for a DHT announcement: `2` ONLINE, `1` JOINING.
-    ///
-    /// Not-serving is `1`, not `0`: petals' enum is `OFFLINE = 0, JOINING = 1,
-    /// ONLINE = 2`, and a node reaching this code is up and announcing, so `0`
-    /// (which the map rendered as "offline", indistinguishable from the `-1`
-    /// departure tombstone) was a lie about a healthy node.
-    ///
-    /// Every consumer that survives the native migration filters on `== 2`. The
-    /// one that read this as a threshold — a python petals server's
-    /// `block_selection`, counting everything `>= JOINING` — would weigh a node
-    /// that may never load a shard; it matters again only if a
-    /// `petals.cli.run_server` ever rejoins the swarm.
-    ///
-    /// ONLINE means "this node will serve inference", not merely "this node is
-    /// up" — `shard run` filters on `state == 2`, so a node that claims it
-    /// without anything to serve gets dialled and fails the session with
-    /// "protocols not supported".
-    ///
-    /// There are **two** ways to have something to serve, and gating on the
-    /// block shard alone hid the second one: an Apple-silicon node serves whole
-    /// models over `/kwaai/ollama-proxy/1.0.0` and deliberately loads no block
-    /// shard (Metal decode is unviable — see the stopgap in `shard_cmd`). Those
-    /// nodes announced JOINING for as long as they ran, which put them off the
-    /// map and, worse, out of `shard run`'s candidate set while they were
-    /// serving perfectly well.
-    ///
-    /// `announce_online_without_shard` overrides the gate entirely for topology
-    /// tests, which serve no inference and would otherwise show every node as
-    /// offline on the map — hiding the connectivity they exist to exercise.
-    ///
-    /// Lives beside the flag it reads, so every announce path agrees on what
-    /// ONLINE means.
-    pub fn announce_state() -> i32 {
-        if ShardManager::shard_is_ready() || ShardManager::whole_model_is_ready() {
-            return 2;
-        }
-        match Self::load_or_create() {
-            Ok(cfg) if cfg.announce_online_without_shard => 2,
-            _ => 1,
-        }
-    }
-
-    /// Whether a block shard is mid-load: `shard serve` is alive but has not
-    /// written its ready sentinel. Both this and "up, serving nothing" announce
-    /// JOINING, and only the node can tell them apart — so it says which, and
-    /// the map stops implying progress that may never come. A Mac's shard
-    /// process serves a whole model and never writes the block sentinel.
-    pub fn announce_shard_loading() -> bool {
-        !ShardManager::shard_is_ready()
-            && !ShardManager::whole_model_is_ready()
-            && ShardManager::new().is_running()
-    }
-
     /// Re-read config.yaml before a save so writes by other processes are kept;
     /// falls back to `self` if the file cannot be read.
     pub fn reloaded(&self) -> Self {
@@ -1266,8 +1294,7 @@ impl KwaaiNetConfig {
 
     /// Effective `enable_quic`: the explicit setting, else the swarm default.
     pub fn quic(&self) -> bool {
-        self.enable_quic
-            .unwrap_or(kwaai_p2p::config::DEFAULT_ENABLE_QUIC)
+        self.enable_quic.unwrap_or(DEFAULT_ENABLE_QUIC)
     }
 
     /// `log_level` from the config file, without creating the file or
@@ -1282,8 +1309,70 @@ impl KwaaiNetConfig {
         from_yaml::<LogLevelOnly>(&text).ok()?.log_level
     }
 
+    /// Parse config text exactly as the loader does, with no I/O: a leading
+    /// BOM is dropped, an empty or comment-only file is all defaults, and the
+    /// load-time normalisations apply (see [`Self::normalise`]).
+    pub fn from_text(text: &str) -> Result<Self> {
+        let mut cfg: KwaaiNetConfig = match edit::parse_doc(text) {
+            Ok(serde_yaml::Value::Mapping(m)) if m.is_empty() => {
+                serde_yaml::from_value(serde_yaml::Value::Mapping(m))?
+            }
+            _ => from_yaml(text)?,
+        };
+        cfg.normalise();
+        Ok(cfg)
+    }
+
+    /// What every load does to a freshly parsed config, without writing it
+    /// back. True when `initial_peers` was a shipped default list that has
+    /// been brought up to date, which [`Self::load_or_create`] persists.
+    fn normalise(&mut self) -> bool {
+        // Map-derived fields are only valid for the model that was active when
+        // the map was consulted. If the configured model is an explicit HF path,
+        // clear them so node.rs derives the correct values from the model name.
+        if self.model.contains('/') {
+            self.model_dht_prefix = None;
+            self.model_repository = None;
+        }
+        migrate_default_peers(&mut self.initial_peers)
+    }
+
+    /// The config in `path`, or `None` when there is no file. Never creates
+    /// or writes anything.
+    pub fn read_from(path: &std::path::Path) -> Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Self::from_text(&text)
+            .with_context(|| format!("parsing {}", path.display()))
+            .map(Some)
+    }
+
+    /// The config, without creating or writing the file: defaults when there
+    /// is none. What `run-node` starts from, since a bootstrap or a container
+    /// runs with no config file and must not be given one.
+    ///
+    /// Inside the running node it answers from the node's checked copy (see
+    /// [`store`]), never from the file.
+    pub fn load() -> Result<Self> {
+        if let Some(store) = store::installed() {
+            return Ok((*store.snapshot()).clone());
+        }
+        Ok(Self::read_from(&config_file())?.unwrap_or_default())
+    }
+
     /// Load config from `~/.kwaainet/config.yaml`, creating it with defaults if absent.
+    ///
+    /// Inside the running node this answers from the node's checked copy
+    /// instead (see [`store`]): the daemon only reads `config.yaml` at
+    /// start-up and on a checked reload, so a half-written or broken file
+    /// can never reach a request in flight.
     pub fn load_or_create() -> Result<Self> {
+        if let Some(store) = store::installed() {
+            return Ok((*store.snapshot()).clone());
+        }
         let cfg_file = config_file();
         std::fs::create_dir_all(cfg_file.parent().unwrap())?;
 
@@ -1292,16 +1381,9 @@ impl KwaaiNetConfig {
                 .with_context(|| format!("reading {}", cfg_file.display()))?;
             let mut cfg: KwaaiNetConfig =
                 from_yaml(&text).with_context(|| format!("parsing {}", cfg_file.display()))?;
-            // Map-derived fields are only valid for the model that was active when
-            // the map was consulted. If the configured model is an explicit HF path,
-            // clear them so node.rs derives the correct values from the model name.
-            if cfg.model.contains('/') {
-                cfg.model_dht_prefix = None;
-                cfg.model_repository = None;
-            }
-            if migrate_default_peers(&mut cfg.initial_peers) {
+            if cfg.normalise() {
                 info!("initial_peers migrated to the /dnsaddr bootstrap list");
-                let _ = cfg.save();
+                let _ = ops::write_keys(&cfg_file, &cfg, &["initial_peers"]);
             }
             debug!("Loaded config from {}", cfg_file.display());
             Ok(cfg)
@@ -1314,130 +1396,49 @@ impl KwaaiNetConfig {
     }
 
     /// Persist the current config to disk, migrating legacy `rag:` to `rag_kbs` first.
+    ///
+    /// Only the keys whose value differs from what the file holds are written,
+    /// through the comment-keeping editor ([`edit`]), and the file is replaced
+    /// atomically. A key the file does not set stays absent. With no file yet,
+    /// the whole config is written, as the first `start` always has.
+    ///
+    /// Inside the running node the comparison is with the node's checked copy
+    /// rather than the file, so what is written is exactly what the caller
+    /// changed — never a start-up flag, never a stale key — and the copy is
+    /// updated to match.
     pub fn save(&self) -> Result<()> {
         let cfg_file = config_file();
-        std::fs::create_dir_all(cfg_file.parent().unwrap())?;
         // Migrate legacy single-KB entry to rag_kbs before serializing.
         let mut out = self.clone();
         if let Some(legacy) = out.rag.take() {
             out.rag_kbs.entry("default".to_string()).or_insert(legacy);
         }
-        let text = serde_yaml::to_string(&out).context("serializing config")?;
-        std::fs::write(&cfg_file, text)
-            .with_context(|| format!("writing {}", cfg_file.display()))?;
-        debug!("Saved config to {}", cfg_file.display());
-        Ok(())
-    }
-
-    /// Get the RAG config for the given KB name, falling back to the legacy `rag` field.
-    pub fn get_rag_kb(&self, name: &str) -> Option<&RagConfig> {
-        if let Some(kb) = self.rag_kbs.get(name) {
-            return Some(kb);
+        if let Some(store) = store::installed() {
+            let base = store.snapshot();
+            let ops = ops::write_diff(&cfg_file, &base, &out)?;
+            store.absorb(&ops);
+            debug!("Saved {} key(s) to {}", ops.len(), cfg_file.display());
+            return Ok(());
         }
-        // Legacy compat: single-KB config before named KBs were introduced.
-        if name == "default" {
-            return self.rag.as_ref();
-        }
-        None
-    }
-
-    /// Set (insert or replace) the RAG config for a named KB.
-    pub fn set_rag_kb(&mut self, name: &str, cfg: RagConfig) {
-        // Ensure legacy field is cleared — everything lives in rag_kbs now.
-        if name == "default" {
-            self.rag = None;
-        }
-        self.rag_kbs.insert(name.to_string(), cfg);
-    }
-
-    /// Remove a KB by name. Returns the removed config if it existed.
-    pub fn remove_rag_kb(&mut self, name: &str) -> Option<RagConfig> {
-        let from_map = self.rag_kbs.remove(name);
-        if name == "default" && from_map.is_none() {
-            return self.rag.take();
-        }
-        from_map
-    }
-
-    /// List all KB names, including the legacy "default" entry if present.
-    pub fn rag_kb_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.rag_kbs.keys().cloned().collect();
-        if self.rag.is_some() && !names.contains(&"default".to_string()) {
-            names.insert(0, "default".to_string());
-        }
-        names.sort();
-        names
-    }
-
-    /// Return the effective DHT prefix for this node's model.
-    ///
-    /// Uses the canonical prefix set by the map API when available.
-    /// Falls back to deriving it from the model name using Petals conventions:
-    /// `"org/Model-Name.1B"` → `"Model-Name-1B"` (basename only, dots to dashes).
-    ///
-    /// This is the single source of truth — both `node.rs` and `shard_cmd.rs`
-    /// call this so they always agree on the DHT key.
-    pub fn effective_dht_prefix(&self) -> String {
-        if let Some(ref p) = self.model_dht_prefix {
-            return p.clone();
-        }
-        let base = self.model.split('/').next_back().unwrap_or(&self.model);
-        base.replace('.', "-")
-    }
-
-    /// Total transformer blocks in the full model.
-    ///
-    /// Reads `num_hidden_layers` from the model's `config.json` when the
-    /// snapshot is available locally. Falls back to a name-based heuristic
-    /// (32 / 40 / 80) when the model has not been downloaded yet.
-    ///
-    /// Read through [`kwaai_inference::hf_flat_config`]: a Gemma-4 nests
-    /// `num_hidden_layers` under `text_config`, so a top-level read saw
-    /// nothing and fell through to the heuristic — reporting **32** for a
-    /// 35-layer model. The node then advertised a block range three short of
-    /// the weights, and no amount of peer coverage could ever close it: blocks
-    /// 32-34 had no owner. Every nested-config model reported its layer count
-    /// wrong to the network.
-    pub fn model_total_blocks(&self) -> i32 {
-        // The same shape `serve_config` serves, block or no block.
-        #[cfg(feature = "synthetic")]
-        if crate::synthetic::is_synthetic_model(&self.model) {
-            return self
-                .shard
-                .synthetic
-                .clone()
-                .unwrap_or_default()
-                .total_blocks as i32;
-        }
-        if let Ok(model_dir) = crate::hf::resolve_snapshot(&self.model) {
-            let config_path = model_dir.join("config.json");
-            if let Ok(s) = std::fs::read_to_string(&config_path) {
-                if let Ok(v) = kwaai_inference::hf_flat_config(&s) {
-                    if let Some(n) = v["num_hidden_layers"].as_i64() {
-                        return n as i32;
-                    }
-                }
+        let _lock =
+            edit::lock(&cfg_file).with_context(|| format!("locking {}", cfg_file.display()))?;
+        match Self::read_from(&cfg_file) {
+            Ok(Some(on_disk)) => {
+                let ops = ops::write_diff_locked(&cfg_file, &on_disk, &out)?;
+                debug!("Saved {} key(s) to {}", ops.len(), cfg_file.display());
+            }
+            // A file that does not parse is a person's half-finished edit:
+            // writing over it would destroy it.
+            Err(e) => return Err(e),
+            // No file yet: write it whole, as `save` always has.
+            Ok(None) => {
+                let text = serde_yaml::to_string(&out).context("serializing config")?;
+                edit::write_atomic(&cfg_file, &text)
+                    .with_context(|| format!("writing {}", cfg_file.display()))?;
+                debug!("Saved config to {}", cfg_file.display());
             }
         }
-        // Fallback: name heuristic when model is not yet downloaded.
-        let m = self.model.to_lowercase();
-        if m.contains("70b") {
-            80
-        } else if m.contains("13b") {
-            40
-        } else {
-            32
-        }
-    }
-
-    /// Effective last block (exclusive) this node serves, clamped to the
-    /// total number of transformer blocks in the model.
-    ///
-    /// Prevents `end_block = start_block + blocks` from exceeding the model
-    /// size when the operator sets a large `blocks` value.
-    pub fn effective_end_block(&self) -> u32 {
-        let total = self.model_total_blocks() as u32;
-        (self.start_block() + self.blocks).min(total)
+        Ok(())
     }
 
     /// Resolve the effective contribution policy from the config alone.
@@ -1697,22 +1698,6 @@ mod start_block_pinning {
         assert_eq!(back.start_block, Some(0));
         assert!(back.start_block_pinned());
     }
-
-    #[test]
-    fn end_block_is_computed_from_the_effective_start() {
-        let cfg = KwaaiNetConfig {
-            start_block: Some(8),
-            blocks: 8,
-            ..Default::default()
-        };
-        assert_eq!(cfg.effective_end_block(), 16);
-        let unpinned = KwaaiNetConfig {
-            start_block: None,
-            blocks: 8,
-            ..Default::default()
-        };
-        assert_eq!(unpinned.effective_end_block(), 8, "unset starts at 0");
-    }
 }
 
 #[cfg(test)]
@@ -1734,8 +1719,7 @@ mod enable_quic_default {
     fn a_config_without_the_key_takes_the_swarm_default() {
         let cfg: KwaaiNetConfig = serde_yaml::from_str("port: 8080\n").expect("config parses");
         assert_eq!(cfg.enable_quic, None);
-        assert_eq!(cfg.quic(), kwaai_p2p::config::DEFAULT_ENABLE_QUIC);
-        assert_eq!(cfg.quic(), kwaai_p2p::NetworkConfig::default().enable_quic);
+        assert_eq!(cfg.quic(), DEFAULT_ENABLE_QUIC);
     }
 
     /// `save()` must not pin the default, or the next flip is a no-op again.
@@ -1788,37 +1772,12 @@ mod native_p2p_tombstone {
 /// directory — or none at all — and sees the wrong config back. One lock for
 /// the whole crate, not one per module: the racing tests live in different
 /// files (`config`, `daemon`), and per-module mutexes never serialise those.
-#[cfg(test)]
-pub(crate) static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(any(test, feature = "test-sandbox"))]
+pub static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn cfg(start: u32, blocks: u32, total_hint: &str) -> KwaaiNetConfig {
-        KwaaiNetConfig {
-            model: total_hint.to_string(), // name heuristic drives model_total_blocks()
-            start_block: Some(start),
-            blocks,
-            ..KwaaiNetConfig::default()
-        }
-    }
-
-    #[cfg(feature = "synthetic")]
-    #[test]
-    fn a_synthetic_model_counts_blocks_like_its_server() {
-        use crate::synthetic::{serve_config, MODEL_PREFIX};
-        // No `shard.synthetic` block: `--synthetic` serves the defaults, so the
-        // name heuristic (70b → 80) must not apply.
-        let mut c = cfg(0, 8, &format!("{MODEL_PREFIX}llama-70b"));
-        let served = serve_config(true, &c).unwrap().unwrap();
-        assert_eq!(c.model_total_blocks(), served.total_blocks as i32);
-        c.shard.synthetic = Some(crate::synthetic::SyntheticConfig {
-            total_blocks: 12,
-            ..Default::default()
-        });
-        assert_eq!(c.model_total_blocks(), 12);
-    }
 
     /// PowerShell 5.1 `Set-Content -Encoding utf8` writes a BOM; unstripped, any
     /// multi-line config fails as "more than one document".
@@ -1855,34 +1814,6 @@ mod tests {
         assert!(c.announce_online_without_shard);
         c.set_key("announce_online_without_shard", "false").unwrap();
         assert!(!c.announce_online_without_shard);
-    }
-
-    #[test]
-    fn effective_end_block_no_clamp() {
-        // 0 + 8 = 8 < 32 — no clamping needed
-        let c = cfg(0, 8, "unsloth/Llama-3-8B");
-        assert_eq!(c.effective_end_block(), 8);
-    }
-
-    #[test]
-    fn effective_end_block_clamps_to_model_total() {
-        // 8 + 32 = 40, but model has 32 blocks → clamped to 32
-        let c = cfg(8, 32, "unsloth/Llama-3-8B");
-        assert_eq!(c.effective_end_block(), 32);
-    }
-
-    #[test]
-    fn effective_end_block_exact_fit() {
-        // 0 + 32 = 32 == total — no clamping
-        let c = cfg(0, 32, "unsloth/Llama-3-8B");
-        assert_eq!(c.effective_end_block(), 32);
-    }
-
-    #[test]
-    fn effective_end_block_70b_model() {
-        // 70B has 80 blocks; 72 + 32 = 104 → clamped to 80
-        let c = cfg(72, 32, "meta/Llama-2-70B");
-        assert_eq!(c.effective_end_block(), 80);
     }
 
     // ── The bootstrap-node config keys ─────────────────────────────────────
@@ -1950,7 +1881,7 @@ mod tests {
         assert!(!reloaded.announce_self);
         assert!(!reloaded.enable_upnp);
         assert!(!reloaded.enable_mdns);
-        assert_eq!(reloaded.ipv6, kwaai_p2p::Ipv6Mode::Off);
+        assert_eq!(reloaded.ipv6, Ipv6Mode::Off);
         assert!(!reloaded.only_global_ips);
 
         // And back again, so neither direction is a one-way door.
@@ -1995,28 +1926,11 @@ mod tests {
         );
     }
 
-    /// The `ipv6` cargo feature has to be able to turn IPv6 *off*: a kwaainet
-    /// built without it must not get it back through a dependency's default
-    /// features. CI runs this with `--no-default-features`.
-    #[test]
-    fn the_ipv6_feature_reaches_kwaai_p2p() {
-        use kwaai_p2p::Ipv6Mode;
-        assert_eq!(kwaai_p2p::IPV6_BUILD, cfg!(feature = "ipv6"));
-        let want = if cfg!(feature = "ipv6") {
-            Ipv6Mode::Auto
-        } else {
-            Ipv6Mode::Off
-        };
-        assert_eq!(KwaaiNetConfig::default().ipv6(), want);
-    }
-
     /// The key is three-valued and written the way an operator writes it, so
     /// both the string and the boolean forms have to survive `config set` and
     /// a YAML round-trip.
     #[test]
     fn ipv6_accepts_auto_and_the_booleans() {
-        use kwaai_p2p::Ipv6Mode;
-
         assert_eq!(
             KwaaiNetConfig::default().ipv6,
             Ipv6Mode::Auto,
@@ -2048,7 +1962,7 @@ mod tests {
         assert!(c.set_key("ipv6", "maybe").is_err());
         assert_eq!(
             c.ipv6,
-            kwaai_p2p::Ipv6Mode::On,
+            Ipv6Mode::On,
             "a rejected set must not have changed the field"
         );
     }
@@ -2372,17 +2286,8 @@ mod shard_backend_and_grpc_port_keys {
     }
 
     #[test]
-    fn shard_kv_limits_default_set_and_round_trip() {
-        use kwaai_inference::kv::KvLimits;
+    fn shard_kv_limits_set_round_trip_and_reject_low_values() {
         let mut cfg = KwaaiNetConfig::default();
-        assert_eq!(cfg.shard.kv_limits(), KvLimits::default());
-        assert_eq!(
-            (
-                KvLimits::default().idle_secs,
-                KvLimits::default().max_sessions
-            ),
-            (600, 64)
-        );
         let y = serde_yaml::to_string(&cfg).expect("serialise");
         assert!(!y.contains("kv_"), "unset stays out of the file");
 
@@ -2391,17 +2296,14 @@ mod shard_backend_and_grpc_port_keys {
         let y = serde_yaml::to_string(&cfg).expect("serialise");
         let back: KwaaiNetConfig = serde_yaml::from_str(&y).expect("reload");
         assert_eq!(
-            back.shard.kv_limits(),
-            KvLimits {
-                idle_secs: 900,
-                max_sessions: 8
-            }
+            (back.shard.kv_idle_secs, back.shard.kv_max_sessions),
+            (Some(900), Some(8))
         );
         // Below a hop deadline, a session could be collected mid-run.
         assert!(cfg.set_key("shard.kv_idle_secs", "30").is_err());
-        let low: KwaaiNetConfig =
-            serde_yaml::from_str("shard:\n  kv_idle_secs: 30\n").expect("parse");
-        assert_eq!(low.shard.kv_limits().idle_secs, MIN_KV_IDLE_SECS);
+        assert!(cfg
+            .set_key("shard.kv_idle_secs", &MIN_KV_IDLE_SECS.to_string())
+            .is_ok());
         for key in ["shard.kv_idle_secs", "shard.kv_max_sessions"] {
             for bad in ["0", "-1", "x"] {
                 assert!(cfg.set_key(key, bad).is_err(), "{key}={bad}");
@@ -2497,30 +2399,5 @@ mod dnsaddr_bootstrap {
         let mut peers: Vec<String> = Vec::new();
         assert!(!migrate_default_peers(&mut peers));
         assert!(peers.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod kb_name_tests {
-    use super::validate_kb_name;
-
-    #[test]
-    fn plain_names_are_accepted() {
-        for name in ["default", "D6", "Manhattan_v3_df1R2", "my-kb", "a"] {
-            assert!(validate_kb_name(name).is_ok(), "{name}");
-        }
-    }
-
-    /// Each of these would put the KB's data dir somewhere other than
-    /// `~/.kwaainet/rag/<name>`, or collide with `--kb all`.
-    #[test]
-    fn names_that_are_not_a_plain_directory_are_refused() {
-        let long = "x".repeat(65);
-        for name in [
-            "", "..", "../x", "../../x", "/tmp/x", "a/b", r"a\b", "C:x", "a.b", " a", "kb\0",
-            "all", &long,
-        ] {
-            assert!(validate_kb_name(name).is_err(), "{name:?}");
-        }
     }
 }

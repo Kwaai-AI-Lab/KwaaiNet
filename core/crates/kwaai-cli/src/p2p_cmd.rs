@@ -4,6 +4,7 @@
 //! `peers list` return the node's in-memory view; `peers find` issues an active
 //! Kademlia lookup through it.
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
 use kwaai_p2p_daemon::P2PClient;
 use libp2p::{Multiaddr, PeerId};

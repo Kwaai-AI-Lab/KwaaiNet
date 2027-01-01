@@ -384,6 +384,15 @@ fn a_corrupt_config_does_not_reach_a_running_node() {
     std::fs::write(home.file("config.yaml"), CORRUPT).unwrap();
     sighup(pid);
     assert!(logged(&home, "SIGHUP received — re-reading config"));
+    // It says why it kept the running config, naming the file.
+    assert!(
+        logged(
+            &home,
+            "config reload refused, the node keeps its running config"
+        ),
+        "log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
     assert_eq!(
         home.read("config.yaml"),
         CORRUPT,

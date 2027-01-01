@@ -1,3 +1,4 @@
+use crate::config_ext::NodeConfigExt as _;
 use std::io::{self, BufRead, Write as _};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -387,7 +388,7 @@ pub(crate) async fn init_kb(
     rag_dir: Option<std::path::PathBuf>,
     progress: impl Fn(&str),
 ) -> Result<InitOutcome> {
-    crate::config::validate_kb_name(name)?;
+    crate::config_ext::validate_kb_name(name)?;
     let data_dir = rag_dir
         .clone()
         .unwrap_or_else(|| RagConfig::default_data_dir_for(name));

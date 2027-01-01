@@ -3,6 +3,7 @@
 //! sets up logging, runs the daemon itself for `run-node`, and hands every
 //! other command to [`run`].
 
+use crate::config_ext::NodeConfigExt as _;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -136,7 +137,7 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
         // match whole, and does the same thing through `run_node`.
         // -------------------------------------------------------------------
         Command::RunNode(args) => {
-            let mut cfg = KwaaiNetConfig::load_or_create()?;
+            let mut cfg = KwaaiNetConfig::load()?;
             args.overrides.apply_to(&mut cfg);
             run_node(&cfg, &args.overrides).await?;
         }
@@ -145,6 +146,24 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
         // start
         // -------------------------------------------------------------------
         Command::Start(args) => {
+            // `config migrate` first, which also covers `restart`, the GUI and
+            // auto-update, all of which come through here. Not under a running
+            // node, which may be using the keys a step would move. A failed
+            // migration does not stop the start: the node uses the old keys as
+            // they are and logs the command to run.
+            if !DaemonManager::new().is_running() {
+                match kwaai_config::migrate::run(&config::config_file()) {
+                    Ok(r) if !r.applied.is_empty() => print_info(&format!(
+                        "Migrated config.yaml ({}); backup at {}",
+                        r.applied.join(", "),
+                        r.backup.as_deref().unwrap_or("-")
+                    )),
+                    Ok(_) => {}
+                    Err(e) => print_warning(&format!(
+                        "config migrate failed ({e:#}); the node will use config.yaml as it is"
+                    )),
+                }
+            }
             let mut cfg = KwaaiNetConfig::load_or_create()?;
 
             // Track whether the user explicitly chose a model on the CLI.
@@ -485,10 +504,12 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
         // -------------------------------------------------------------------
         Command::Config(args) => {
             use cli::ConfigAction;
-            let mut cfg = KwaaiNetConfig::load_or_create()?;
+            use kwaai_config::ops;
+            let path = crate::config::config_file();
 
             match args.action {
                 None | Some(ConfigAction::Show) => {
+                    let cfg = KwaaiNetConfig::load_or_create()?;
                     if args.json {
                         println!(
                             "{}",
@@ -524,22 +545,123 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                         print_separator();
                     }
                 }
-                Some(ConfigAction::Set { key, value }) => {
-                    // A live shard child can overwrite config.yaml on its own
-                    // (auto-rebalance re-persists start_block/blocks), racing a
-                    // plain load-mutate-save here with no lock between them —
-                    // this edit can appear to succeed and then be clobbered
-                    // minutes later, or clobber a concurrent write itself.
-                    // Refuse outright rather than risk either silently.
-                    if DaemonManager::new().is_running() || ShardManager::new().is_running() {
-                        anyhow::bail!("kwaainet is running — stop it first: kwaainet stop");
+                // Read-only: never creates the file.
+                Some(ConfigAction::Get { keys }) => {
+                    let report = ops::get(&path, &keys);
+                    print_json(&report);
+                    if !report.errors.is_empty() {
+                        std::process::exit(1);
                     }
-                    // set_key mutates; persisting is the caller's job.
-                    cfg.set_key(&key, &value)?;
-                    cfg.save()?;
-                    print_box_header("⚙️  Configuration Updated");
-                    print_success(&format!("Set {} = {}", key, value));
-                    print_separator();
+                }
+                Some(ConfigAction::Check { file }) => {
+                    let (name, text) = match file.as_deref() {
+                        None => (
+                            path.display().to_string(),
+                            match std::fs::read_to_string(&path) {
+                                Ok(t) => Ok(t),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    Ok(String::new())
+                                }
+                                Err(e) => Err(anyhow::Error::new(e)
+                                    .context(format!("reading {}", path.display()))),
+                            },
+                        ),
+                        Some(f) => (f.to_string(), read_file_or_stdin(f)),
+                    };
+                    let text = match text {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let report = ops::CheckReport {
+                                file: name,
+                                ok: false,
+                                errors: vec![ops::KeyError::new(
+                                    "",
+                                    ops::ErrorKind::Io,
+                                    format!("{e:#}"),
+                                )],
+                                warnings: Vec::new(),
+                            };
+                            print_json(&report);
+                            std::process::exit(1);
+                        }
+                    };
+                    let (report, _) = ops::check_text(&name, &text);
+                    print_json(&report);
+                    if !report.ok {
+                        std::process::exit(1);
+                    }
+                }
+                Some(ConfigAction::Set {
+                    args: set_args,
+                    unset,
+                }) => {
+                    let req =
+                        cli::config_set_request(&set_args, &unset).unwrap_or_else(|e| e.exit());
+                    let legacy_pair =
+                        unset.is_empty() && set_args.len() == 2 && !set_args[0].contains('=');
+                    refuse_config_edit_while_running(args.json, &path)?;
+                    // A fresh home gets its default config first, as `config
+                    // set` always has. A file that exists is left to `ops::set`,
+                    // which reports one that does not parse as `invalid_file`.
+                    if !path.exists() {
+                        json_or_err(args.json, &path, KwaaiNetConfig::load_or_create())?;
+                    }
+                    let report = ops::set(&path, &req);
+                    if args.json {
+                        print_json(&report);
+                        if !report.errors.is_empty() {
+                            std::process::exit(1);
+                        }
+                    } else if !report.errors.is_empty() {
+                        anyhow::bail!("{}", ops::describe(&report.errors));
+                    } else if legacy_pair {
+                        let (key, value) = &req.entries[0];
+                        print_box_header("⚙️  Configuration Updated");
+                        print_success(&format!("Set {} = {}", key, value));
+                        print_separator();
+                    } else {
+                        print_box_header("⚙️  Configuration Updated");
+                        if report.changed.is_empty() {
+                            print_info("Nothing changed: config.yaml already held these values");
+                        }
+                        for key in &report.changed {
+                            print_success(&format!("Changed {key}"));
+                        }
+                        if !report.restart_required.is_empty() {
+                            print_info(&format!(
+                                "Needs a restart to take effect: {}",
+                                report.restart_required.join(", ")
+                            ));
+                        }
+                        print_separator();
+                    }
+                }
+                Some(ConfigAction::Replace { file }) => {
+                    refuse_config_edit_while_running(true, &path)?;
+                    let text = json_or_err(true, &path, read_file_or_stdin(&file))?;
+                    let report = ops::replace(&path, &text);
+                    print_json(&report);
+                    if !report.errors.is_empty() {
+                        std::process::exit(1);
+                    }
+                }
+                Some(ConfigAction::Migrate) => {
+                    refuse_config_edit_while_running(args.json, &path)?;
+                    let report = json_or_err(args.json, &path, kwaai_config::migrate::run(&path))?;
+                    if args.json {
+                        print_json(&report);
+                    } else if report.applied.is_empty() {
+                        print_success("config.yaml needs no migration");
+                    } else {
+                        print_box_header("⚙️  Configuration Migrated");
+                        for step in &report.applied {
+                            print_success(&format!("Migrated {step}"));
+                        }
+                        if let Some(ref b) = report.backup {
+                            print_info(&format!("Backup of the old file: {b}"));
+                        }
+                        print_separator();
+                    }
                 }
             }
         }
@@ -1814,5 +1936,70 @@ fn print_last_lines(path: &std::path::Path, n: usize) {
             }
         }
         Err(e) => eprintln!("Error reading log: {}", e),
+    }
+}
+
+/// Print a report as pretty JSON on stdout.
+fn print_json<T: serde::Serialize>(report: &T) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string())
+    );
+}
+
+/// A file's contents, or stdin's for `-`.
+fn read_file_or_stdin(file: &str) -> Result<String> {
+    if file == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).context("reading stdin")?;
+        Ok(text)
+    } else {
+        std::fs::read_to_string(file).with_context(|| format!("reading {file}"))
+    }
+}
+
+/// Config edits wait for the node to stop.
+///
+/// A live shard worker can write config.yaml on its own (auto-rebalance
+/// re-persists start_block/blocks), and the node only takes a file change on
+/// reload. Refusing while either runs keeps an edit from being overtaken by
+/// the node's own write, or from looking applied when it is not. In JSON mode
+/// the refusal is a report like any other error.
+fn refuse_config_edit_while_running(json: bool, path: &std::path::Path) -> Result<()> {
+    if !(DaemonManager::new().is_running() || ShardManager::new().is_running()) {
+        return Ok(());
+    }
+    let msg = "kwaainet is running — stop it first: kwaainet stop";
+    if json {
+        print_json(&kwaai_config::ops::WriteReport::refused(
+            path,
+            kwaai_config::ops::ErrorKind::NodeRunning,
+            msg,
+        ));
+        std::process::exit(1);
+    }
+    anyhow::bail!("{msg}");
+}
+
+/// In JSON mode a failure still prints a report, so a script reading stdout
+/// always gets one: `io` when the cause was reading or writing, else
+/// `invalid_file`. Otherwise the error goes up as usual.
+fn json_or_err<T>(json: bool, path: &std::path::Path, r: Result<T>) -> Result<T> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) if json => {
+            let kind = if e.chain().any(|c| c.is::<std::io::Error>()) {
+                kwaai_config::ops::ErrorKind::Io
+            } else {
+                kwaai_config::ops::ErrorKind::InvalidFile
+            };
+            print_json(&kwaai_config::ops::WriteReport::refused(
+                path,
+                kind,
+                format!("{e:#}"),
+            ));
+            std::process::exit(1);
+        }
+        Err(e) => Err(e),
     }
 }

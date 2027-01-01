@@ -24,6 +24,7 @@ pub async fn run_node(
     overrides: &crate::cli::StartOverrides,
 ) -> Result<()> {
     let grpc_port = overrides.grpc_port;
+    install_config_store(config);
     // Register the SIGHUP handler BEFORE writing the PID file — see
     // [`SigHup::register`] for why the ordering is load-bearing.
     let mut sighup = SigHup::register();
@@ -170,6 +171,39 @@ pub async fn run_node(
     respawn_after_update(pending_update, overrides);
     info!("KwaaiNet node stopped");
     Ok(())
+}
+
+/// Make `config` — the file as start-up read it, with the start flags — the
+/// node's one checked copy. From here on nothing in this process reads
+/// config.yaml except a checked reload (SIGHUP); see `kwaai_config::store`.
+fn install_config_store(config: &KwaaiNetConfig) {
+    use crate::config::store::{install, ConfigStore};
+    let path = crate::config::config_file();
+    // Flag-free, to tell later reloads what changed. No file is all defaults,
+    // as for a bootstrap or a container; one that no longer parses (it was
+    // read a moment ago) is taken as what is running.
+    let file = match KwaaiNetConfig::read_from(&path) {
+        Ok(f) => f.unwrap_or_default(),
+        Err(_) => config.clone(),
+    };
+    for problem in crate::config::ops::validate(&file) {
+        warn!("config.yaml: {problem} (a reload will refuse this file until it is fixed)");
+    }
+    let pending = crate::config::migrate::pending(&path);
+    if !pending.is_empty() {
+        warn!(
+            "config.yaml still holds keys that `kwaainet config migrate` moves ({}); \
+             using them as they are and leaving the file alone. Run: kwaainet config migrate",
+            pending.join(", ")
+        );
+    }
+    if !install(std::sync::Arc::new(ConfigStore::new(
+        config.clone(),
+        file,
+        path,
+    ))) {
+        warn!("a config store was already installed in this process; keeping it");
+    }
 }
 
 /// Relaunch `kwaainet start --daemon` with this instance's own node flags
