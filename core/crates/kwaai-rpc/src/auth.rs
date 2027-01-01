@@ -202,7 +202,7 @@ pub(crate) mod windows_acl {
             }
             let mut len = 0u32;
             GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-            // u64 storage keeps TOKEN_USER's pointer field aligned.
+            // A u64 buffer keeps TOKEN_USER's pointer field aligned.
             let mut buf = vec![0u64; (len as usize).div_ceil(8)];
             let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
             CloseHandle(token);

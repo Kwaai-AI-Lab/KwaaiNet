@@ -54,12 +54,67 @@ impl Unary for P2PClient {
     }
 }
 
+/// The node's own handle, for code in the daemon.
+impl Unary for kwaai_p2p::NetworkHandle {
+    fn call<'a>(
+        &'a self,
+        peer: &'a [u8],
+        proto: &'a str,
+        data: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(peer_rpc_call(self, peer, proto, data))
+    }
+}
+
+/// The temporary control-socket [`kwaai_p2p::PeerRpc`], for commands.
+impl Unary for crate::socket_peer_rpc::SocketPeerRpc {
+    fn call<'a>(
+        &'a self,
+        peer: &'a [u8],
+        proto: &'a str,
+        data: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(peer_rpc_call(self, peer, proto, data))
+    }
+}
+
+async fn peer_rpc_call<P: kwaai_p2p::PeerRpc + ?Sized>(
+    rpc: &P,
+    peer: &[u8],
+    proto: &str,
+    data: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let peer = PeerId::from_bytes(peer).context("invalid peer id")?;
+    rpc.call_unary(&peer, proto, &data)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
+}
+
 /// Send a chain step to `peer`. `Ok` means it accepted; the result travels
 /// on without us.
 pub async fn send_chain<U: Unary + ?Sized>(u: &U, peer: &[u8], req: &ChainRequest) -> Result<()> {
     let bytes = rmp_serde::to_vec_named(req).context("serialise ChainRequest")?;
     let resp = u.call(peer, CHAIN_PROTO, bytes).await?;
-    let ack: ChainAck = rmp_serde::from_slice(&resp).context("deserialise ChainAck")?;
+    chain_accepted(&resp)
+}
+
+/// [`send_chain`] through any [`kwaai_p2p::PeerRpc`]: the originator's side,
+/// which runs in the daemon on its own node or in `shard run` over the socket.
+pub async fn send_chain_via<P: kwaai_p2p::PeerRpc + ?Sized>(
+    rpc: &P,
+    peer: &PeerId,
+    req: &ChainRequest,
+) -> Result<()> {
+    let bytes = rmp_serde::to_vec_named(req).context("serialise ChainRequest")?;
+    let resp = rpc
+        .call_unary(peer, CHAIN_PROTO, &bytes)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    chain_accepted(&resp)
+}
+
+fn chain_accepted(resp: &[u8]) -> Result<()> {
+    let ack: ChainAck = rmp_serde::from_slice(resp).context("deserialise ChainAck")?;
     if !ack.accepted {
         bail!("refused: {}", ack.error.unwrap_or_default());
     }

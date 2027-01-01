@@ -442,6 +442,12 @@ impl NetworkHandle {
         *self.announce_rx.borrow()
     }
 
+    /// The budget every outbound unary call runs under
+    /// ([`NetworkConfig::request_timeout`](crate::NetworkConfig)).
+    pub fn request_timeout(&self) -> std::time::Duration {
+        self.request_timeout
+    }
+
     /// This node's peer ID. Available without touching the event loop.
     pub fn peer_id(&self) -> PeerId {
         self.local_peer_id
@@ -667,15 +673,27 @@ impl NetworkHandle {
         proto: &str,
         data: &[u8],
     ) -> P2PResult<Vec<u8>> {
-        let result = self
-            .call(|reply| Command::CallUnary {
-                peer,
-                proto: proto.to_string(),
-                data: data.to_vec(),
-                reply,
-            })
-            .await?;
+        let result = self.call_unary_typed(peer, proto, data).await?;
         result.map_err(|e| unary_error(e, proto, self.request_timeout))
+    }
+
+    /// As [`Self::call_unary_handler`], with the call's own failure left as a
+    /// [`crate::unary::UnaryError`] rather than flattened into [`P2PError`],
+    /// for a caller that must tell a refused protocol from the remote
+    /// handler's error arm. The outer error is the swarm task being gone.
+    pub async fn call_unary_typed(
+        &self,
+        peer: PeerId,
+        proto: &str,
+        data: &[u8],
+    ) -> P2PResult<crate::unary::UnaryResult> {
+        self.call(|reply| Command::CallUnary {
+            peer,
+            proto: proto.to_string(),
+            data: data.to_vec(),
+            reply,
+        })
+        .await
     }
 
     /// Serve `proto`, dispatching each inbound call to `handler`.

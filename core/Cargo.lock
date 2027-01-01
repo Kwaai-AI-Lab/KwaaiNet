@@ -2955,66 +2955,68 @@ dependencies = [
 ]
 
 [[package]]
-name = "kwaai-compression"
-version = "0.7.7"
-dependencies = [
- "bincode",
- "candle-core",
- "criterion",
- "half",
- "serde",
- "thiserror 1.0.69",
- "tracing",
-]
-
-[[package]]
-name = "kwaai-core"
-version = "0.7.7"
-dependencies = [
- "async-trait",
- "bincode",
- "candle-core",
- "chrono",
- "futures",
- "hex",
- "kwaai-compression",
- "kwaai-distributed",
- "kwaai-hivemind-dht",
- "kwaai-inference",
- "kwaai-p2p",
- "libp2p",
- "prost 0.12.6",
- "reqwest",
- "rmp-serde",
- "rmpv",
- "serde",
- "serde_json",
- "sha1",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "kwaai-distributed"
+name = "kwaai-cli"
 version = "0.7.7"
 dependencies = [
  "anyhow",
- "async-trait",
- "bincode",
+ "async-stream",
+ "axum",
+ "base64 0.22.1",
  "candle-core",
- "candle-nn",
+ "chrono",
+ "clap",
+ "dirs",
  "futures",
+ "getrandom 0.2.17",
  "half",
- "kwaai-compression",
+ "hex",
+ "kwaai-config",
  "kwaai-inference",
  "kwaai-p2p",
+ "kwaai-p2p-daemon",
+ "kwaai-rag",
+ "kwaai-rpc",
+ "kwaai-storage",
+ "kwaai-trust",
+ "libp2p",
+ "llama-cpp-2",
+ "lzma-rs",
+ "nix 0.27.1",
+ "prost 0.13.5",
+ "reqwest",
+ "rmp",
+ "rmp-serde",
+ "rmpv",
+ "rustls-native-certs",
  "serde",
- "thiserror 1.0.69",
+ "serde_json",
+ "serde_yaml",
+ "sha1",
+ "sha2",
+ "sysinfo",
+ "tar",
+ "tempfile",
  "tokio",
- "tokio-test",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
+ "uuid",
+ "zip 2.4.2",
+]
+
+[[package]]
+name = "kwaai-config"
+version = "0.7.7"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -3027,7 +3029,7 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "libp2p",
- "prost 0.12.6",
+ "prost 0.13.5",
  "rmp-serde",
  "rmpv",
  "serde",
@@ -3075,12 +3077,10 @@ dependencies = [
  "anyhow",
  "chrono",
  "hex",
- "kwaai-hivemind-dht",
  "kwaai-p2p",
  "kwaai-p2p-daemon",
  "kwaai-rpc",
  "libp2p",
- "prost 0.12.6",
  "prost 0.13.5",
  "rmp-serde",
  "serde",
@@ -3101,20 +3101,28 @@ dependencies = [
  "async-trait",
  "bincode",
  "futures",
+ "hex",
  "if-addrs",
+ "kwaai-config",
  "kwaai-hivemind-dht",
  "libp2p",
- "prost 0.12.6",
+ "prost 0.13.5",
+ "rmp",
  "rmp-serde",
  "rmpv",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha1",
+ "sha2",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-test",
+ "tokio-util",
+ "tonic",
+ "tonic-build",
+ "tonic-types",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -3183,11 +3191,21 @@ dependencies = [
 name = "kwaai-rpc"
 version = "0.7.7"
 dependencies = [
+ "anyhow",
+ "axum",
+ "futures",
  "getrandom 0.2.17",
+ "hyper-util",
  "prost 0.13.5",
+ "serde_json",
+ "socket2 0.6.4",
  "tempfile",
+ "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-build",
+ "tower 0.4.13",
+ "tracing",
  "windows-sys 0.59.0",
 ]
 
@@ -3261,11 +3279,10 @@ dependencies = [
  "clap",
  "dirs",
  "futures",
- "getrandom 0.2.17",
- "half",
  "hex",
  "hyper-util",
- "kwaai-hivemind-dht",
+ "kwaai-cli",
+ "kwaai-config",
  "kwaai-inference",
  "kwaai-p2p",
  "kwaai-p2p-daemon",
@@ -3274,34 +3291,21 @@ dependencies = [
  "kwaai-storage",
  "kwaai-trust",
  "libp2p",
- "llama-cpp-2",
- "lzma-rs",
  "nix 0.27.1",
- "prost 0.12.6",
  "reqwest",
- "rmp",
- "rmp-serde",
  "rmpv",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "serde_yaml",
- "sha1",
- "sha2",
- "socket2 0.6.4",
  "sysinfo",
- "tar",
  "tempfile",
  "tokio",
  "tokio-stream",
- "tokio-util",
  "tonic",
  "tower 0.4.13",
  "tracing",
  "tracing-subscriber",
- "unicode-width",
  "uuid",
- "zip 2.4.2",
 ]
 
 [[package]]
@@ -5028,16 +5032,6 @@ dependencies = [
 
 [[package]]
 name = "prost"
-version = "0.12.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "deb1435c188b76130da55f17a466d252ff7b1418b2ad3e037d127b94e3411f29"
-dependencies = [
- "bytes",
- "prost-derive 0.12.6",
-]
-
-[[package]]
-name = "prost"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
@@ -5074,19 +5068,6 @@ dependencies = [
  "regex",
  "syn",
  "tempfile",
-]
-
-[[package]]
-name = "prost-derive"
-version = "0.12.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81bddcdb20abf9501610992b6759a4c888aef7d1a7247ef75e2404275ac24af1"
-dependencies = [
- "anyhow",
- "itertools 0.12.1",
- "proc-macro2",
- "quote",
- "syn",
 ]
 
 [[package]]
@@ -6735,6 +6716,17 @@ dependencies = [
  "prost-types",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tonic-types"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0081d8ee0847d01271392a5aebe960a4600f5d4da6c67648a6382a0940f8b367"
+dependencies = [
+ "prost 0.13.5",
+ "prost-types",
+ "tonic",
 ]
 
 [[package]]

@@ -61,22 +61,6 @@ else
     fail "kwaai-inference unit tests"
 fi
 
-step "Cargo unit tests (kwaai-compression)"
-
-if cargo test -p kwaai-compression --quiet 2>&1 | tail -5; then
-    pass "kwaai-compression unit tests"
-else
-    fail "kwaai-compression unit tests"
-fi
-
-step "Cargo unit tests (kwaai-distributed)"
-
-if cargo test -p kwaai-distributed --quiet 2>&1 | tail -5; then
-    pass "kwaai-distributed unit tests"
-else
-    fail "kwaai-distributed unit tests"
-fi
-
 # ── shard serve / run smoke test (single-node, no model) ──────────────────────
 step "Shard help / subcommand availability"
 
@@ -145,7 +129,7 @@ fi
 step "Version consistency"
 
 V1=$("$KWAAINET" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "")
-V2=$(grep '^version' ./core/crates/kwaai-cli/Cargo.toml 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "")
+V2=$(grep '^version' ./core/crates/kwaainet/Cargo.toml 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "")
 
 if [[ -n "$V1" && -n "$V2" ]]; then
     if [[ "$V1" == "$V2" ]]; then

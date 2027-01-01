@@ -7,6 +7,8 @@
 //!   POST /v1/chat/completions   (per-token SSE streaming + non-streaming)
 //!   POST /v1/completions        (per-token SSE streaming + non-streaming)
 
+use crate::config_ext::NodeConfigExt as _;
+use crate::socket_peer_rpc::SocketPeerRpc;
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::State,
@@ -20,7 +22,7 @@ use axum::{
 };
 use futures::stream::{self, StreamExt as _};
 use kwaai_p2p::NetworkConfig;
-use kwaai_p2p_daemon::P2PClient;
+use kwaai_p2p::PeerRpc as _;
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, sync::Arc};
@@ -54,7 +56,7 @@ unsafe impl Sync for LlamaModelHolder {}
 // ── Shared server state ───────────────────────────────────────────────────────
 
 struct AppState {
-    client: Arc<Mutex<P2PClient>>,
+    client: Arc<Mutex<SocketPeerRpc>>,
     chain: Arc<Vec<BlockServerEntry>>,
     tokenizer: Arc<kwaai_inference::tokenizer::BpeTokenizer>,
     total_blocks: usize,
@@ -244,15 +246,16 @@ async fn run_inference(
         crate::shard_cmd::rand_session_id(),
         state.prefill_chunk,
     );
-    let mut router = crate::routing::Router::open(state.route, &state.our_peer_id).await;
     let mut client_guard = state.client.lock().await;
+    let mut router =
+        crate::routing::Router::open(state.route, &*client_guard, &state.our_peer_id).await;
     let mut failed_peers: std::collections::HashSet<libp2p::PeerId> =
         std::collections::HashSet::new();
     let mut unreached = state.unreached.lock().await;
 
     // Pin peer path for this request so KV-caches stay coherent.
     let mut pinned_path = match crate::shard_cmd::pin_and_dial(
-        &mut client_guard,
+        &mut *client_guard,
         &state.chain,
         state.total_blocks,
         &failed_peers,
@@ -301,7 +304,7 @@ async fn run_inference(
 
         let logits_bytes = match router
             .forward(
-                &mut client_guard,
+                &mut *client_guard,
                 &pinned_path,
                 state.total_blocks,
                 cur.session_id,
@@ -320,7 +323,7 @@ async fn run_inference(
             Err(e) => {
                 // Try rebuilding path excluding failed peer
                 match crate::shard_cmd::pin_and_dial(
-                    &mut client_guard,
+                    &mut *client_guard,
                     &state.chain,
                     state.total_blocks,
                     &failed_peers,
@@ -793,7 +796,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     use kwaai_inference::tokenizer::Tokenizer as _;
 
     // Guard before any expensive work (DHT discovery, tokenizer load)
-    if crate::daemon::port_in_use(args.port, crate::net::configured_ipv6_mode()) {
+    if crate::daemon::port_in_use(args.port, crate::config_ext::configured_ipv6_mode()) {
         print_warning(&format!(
             "Port {} is already in use — shard API may already be running.",
             args.port
@@ -830,7 +833,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
 
     // Connect to p2pd
     let daemon_addr = daemon_socket();
-    let mut client = match P2PClient::connect(&daemon_addr).await {
+    let mut client = match SocketPeerRpc::connect(&daemon_addr).await {
         Ok(c) => c,
         Err(_) => {
             print_error("Cannot connect to the KwaaiNet node — is it running?");
@@ -842,8 +845,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         }
     };
 
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let our_peer_id = PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse peer ID")?;
+    let our_peer_id = client.identify().await.context("identify peer")?;
 
     let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
         NetworkConfig::with_petals_bootstrap().bootstrap_peers
@@ -1012,9 +1014,9 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
         .route("/v1/completions", post(completions))
         .with_state(state);
 
-    let ipv6 = crate::net::configured_ipv6_mode();
-    let listeners =
-        crate::net::bind_dual_stack(crate::net::Scope::Any, args.port, ipv6)?.into_tokio()?;
+    let ipv6 = crate::config_ext::configured_ipv6_mode();
+    let listeners = kwaai_rpc::net::bind_dual_stack(kwaai_rpc::net::Scope::Any, args.port, ipv6)?
+        .into_tokio()?;
 
     // Advertise our port so the shard-proxy P2P handler can find us.
     let _ = std::fs::create_dir_all(crate::config::run_dir());
@@ -1044,7 +1046,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     println!();
     print_separator();
 
-    crate::api::serve_all(listeners, app).await?;
+    kwaai_rpc::net::serve_all(listeners, app).await?;
     let _ = std::fs::remove_file(crate::shard_cmd::shard_api_port_file());
     Ok(())
 }

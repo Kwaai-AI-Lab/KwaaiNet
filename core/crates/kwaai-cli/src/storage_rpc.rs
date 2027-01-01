@@ -18,6 +18,7 @@
 //! Each operation serialises its inputs/outputs as msgpack inside the
 //! `payload` field, keeping the outer envelope stable regardless of op.
 
+use crate::routing::forward_chain::serve::Unary;
 use anyhow::{bail, Context, Result};
 use kwaai_p2p_daemon::{self, P2PClient};
 use kwaai_storage::{SearchResult, StorageDb, TenantInfo, TenantManager, VectorStore};
@@ -481,14 +482,14 @@ fn encode_ok<T: Serialize>(val: &T) -> StorageResponse {
 // Public API for Bob nodes — Phase 2/3 vpk tenant commands will call these.
 
 /// Generic one-shot RPC call to an Eve node.
-async fn call_storage(
-    client: &P2PClient,
+async fn call_storage<U: Unary + ?Sized>(
+    client: &U,
     peer_id: &PeerId,
     req: StorageRequest,
 ) -> Result<StorageResponse> {
     let req_bytes = rmp_serde::to_vec_named(&req).context("serialise StorageRequest")?;
     let resp_bytes = client
-        .call_unary_handler(&peer_id.to_bytes(), STORAGE_PROTO, &req_bytes)
+        .call(&peer_id.to_bytes(), STORAGE_PROTO, req_bytes)
         .await
         .context("call_unary_handler storage")?;
     let resp: StorageResponse =
@@ -499,7 +500,8 @@ async fn call_storage(
     Ok(resp)
 }
 
-pub async fn rpc_health(client: &P2PClient, peer_id: &PeerId) -> Result<HealthPayload> {
+/// Any [`Unary`]: the node's own handle in the daemon, the socket elsewhere.
+pub async fn rpc_health<U: Unary + ?Sized>(client: &U, peer_id: &PeerId) -> Result<HealthPayload> {
     let resp = call_storage(
         client,
         peer_id,

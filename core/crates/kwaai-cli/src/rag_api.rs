@@ -1,3 +1,4 @@
+use crate::config_ext::NodeConfigExt as _;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -63,16 +64,16 @@ struct RagState {
 /// banner has always claimed (`http://localhost:{port}`). Serving other
 /// machines (OpenWebUI on another box is the design doc's use case) is an
 /// explicit operator choice: set `KWAAI_RAG_BIND_NON_LOOPBACK=1`.
-pub fn rag_bind_scope(non_loopback_env: Option<&str>) -> crate::net::Scope {
+pub fn rag_bind_scope(non_loopback_env: Option<&str>) -> kwaai_rpc::net::Scope {
     match non_loopback_env.map(str::trim) {
         Some(v)
             if v.eq_ignore_ascii_case("1")
                 || v.eq_ignore_ascii_case("true")
                 || v.eq_ignore_ascii_case("yes") =>
         {
-            crate::net::Scope::Any
+            kwaai_rpc::net::Scope::Any
         }
-        _ => crate::net::Scope::Loopback,
+        _ => kwaai_rpc::net::Scope::Loopback,
     }
 }
 
@@ -173,10 +174,10 @@ pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> 
         print_box_header("RAG Server");
         let scope = rag_bind_scope(std::env::var("KWAAI_RAG_BIND_NON_LOOPBACK").ok().as_deref());
         match scope {
-            crate::net::Scope::Loopback => {
+            kwaai_rpc::net::Scope::Loopback => {
                 println!("  Listening on http://localhost:{port}");
             }
-            crate::net::Scope::Any => {
+            kwaai_rpc::net::Scope::Any => {
                 println!("  Listening on ALL interfaces, port {port}");
                 println!("  WARNING: these endpoints are unauthenticated — every device");
                 println!("           on this network can ingest, delete, and read this KB.");
@@ -186,11 +187,11 @@ pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> 
         println!("  Tenant:     {tenant_id}");
         print_separator();
 
-        let ipv6 = crate::net::configured_ipv6_mode();
-        let listeners = crate::net::bind_dual_stack(scope, port, ipv6)
+        let ipv6 = crate::config_ext::configured_ipv6_mode();
+        let listeners = kwaai_rpc::net::bind_dual_stack(scope, port, ipv6)
             .with_context(|| format!("binding port {port}"))?
             .into_tokio()?;
-        crate::api::serve_all(listeners, app).await?;
+        kwaai_rpc::net::serve_all(listeners, app).await?;
         Ok(())
     }
 }
@@ -200,7 +201,7 @@ pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> 
 #[cfg(test)]
 mod bind_scope_tests {
     use super::rag_bind_scope;
-    use crate::net::Scope;
+    use kwaai_rpc::net::Scope;
 
     /// F-018: `rag serve` exposed unauthenticated ingest/delete/search to
     /// every interface while the banner said `http://localhost:{port}`.

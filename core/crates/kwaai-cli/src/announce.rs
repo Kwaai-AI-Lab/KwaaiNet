@@ -8,8 +8,8 @@
 //!
 //! Every announce writes the same four kinds, all with a 360 s TTL,
 //! `in_cache = false`, and a **real subkey** (`msgpack(peer_id_base58)` — never
-//! [`kwaai_hivemind_dht::IS_REGULAR_VALUE`] or
-//! [`kwaai_hivemind_dht::IS_DICTIONARY`]), which is what lets many servers
+//! [`kwaai_p2p::hivemind::IS_REGULAR_VALUE`] or
+//! [`kwaai_p2p::hivemind::IS_DICTIONARY`]), which is what lets many servers
 //! accumulate under one key rather than overwrite each other:
 //!
 //! | key | subkey | value |
@@ -20,16 +20,14 @@
 //! | `_kwaai.vpk.nodes` (VPK nodes only) | msgpack(peer b58) | msgpack VPK map |
 
 use anyhow::{Context, Result};
-use kwaai_hivemind_dht::protocol::{NodeInfo, RequestAuthInfo, StoreRequest, StoreResponse};
-use kwaai_hivemind_dht::value::get_dht_time;
+use kwaai_p2p::hivemind::protocol::{NodeInfo, RequestAuthInfo, StoreRequest, StoreResponse};
+use kwaai_p2p::hivemind::value::get_dht_time;
 use kwaai_p2p::{NetworkHandle, PeerId};
 use libp2p::Multiaddr;
 use prost::Message;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use tracing::{info, warn};
-
-use crate::config::KwaaiNetConfig;
 
 /// TTL applied to every announced record, in seconds.
 ///
@@ -163,7 +161,8 @@ pub struct DHTServerInfo {
     /// A signed RFC 0003 peer record naming the multiaddrs a peer can dial us
     /// on, protobuf-encoded as a `SignedEnvelope`. Empty for a node with no
     /// reachable address yet, and for every path that does not fill it in —
-    /// see [`crate::node_native::NativeNode::announce`], which populates it.
+    /// see `NativeNode::announce` in the node start-up code (the `kwaainet`
+    /// package), which populates it.
     ///
     /// # Why the record has to carry this
     ///
@@ -234,7 +233,7 @@ impl DHTServerInfo {
         peer_id_b58: String,
     ) -> Self {
         Self {
-            state: KwaaiNetConfig::announce_state(),
+            state: crate::config_ext::announce_state(),
             throughput,
             start_block: start,
             end_block: end,
@@ -249,7 +248,7 @@ impl DHTServerInfo {
             vpk_info,
             peer_id_b58,
             lease_v1: true,
-            shard_loading: KwaaiNetConfig::announce_shard_loading(),
+            shard_loading: crate::config_ext::announce_shard_loading(),
             // Filled in per-announce from the live swarm rather than here: the
             // set changes as reservations rotate, and a value captured at
             // startup would be wrong by the first re-announce.
@@ -913,7 +912,7 @@ pub fn sign_records(
                 .in_cache
                 .get(i)
                 .context("record missing tier for signature")?;
-            let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+            let payload = kwaai_p2p::hivemind::validator::signed_record_payload(
                 key, subkey, value, expiration, in_cache,
             );
             signatures.push(signer.sign(&payload));
@@ -984,7 +983,7 @@ pub async fn send_records_via_handle(
             }
 
             match handle
-                .call_unary_handler(bp, kwaai_hivemind_dht::PROTOCOL_STORE, &bytes)
+                .call_unary_handler(bp, kwaai_p2p::hivemind::PROTOCOL_STORE, &bytes)
                 .await
             {
                 Ok(resp_bytes) => match StoreResponse::decode(&resp_bytes[..]) {
@@ -1174,7 +1173,7 @@ pub async fn send_records_decentralized(
                 let ok = match handle
                     .call_unary_handler(
                         candidate.peer_id,
-                        kwaai_hivemind_dht::PROTOCOL_STORE,
+                        kwaai_p2p::hivemind::PROTOCOL_STORE,
                         &bytes,
                     )
                     .await
@@ -1246,7 +1245,7 @@ pub async fn send_records_decentralized(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kwaai_hivemind_dht::{IS_DICTIONARY, IS_REGULAR_VALUE};
+    use kwaai_p2p::hivemind::{IS_DICTIONARY, IS_REGULAR_VALUE};
 
     fn peer() -> PeerId {
         "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN"
@@ -1879,7 +1878,7 @@ mod tests {
     /// bootstrap's acceptance rules.
     #[test]
     fn tombstone_replaces_the_live_record_in_a_real_store() {
-        use kwaai_hivemind_dht::DHTStorage;
+        use kwaai_p2p::hivemind::DHTStorage;
 
         // F-009: records under a peer subkey must be signed by that peer —
         // the store validates them, so this test walks the production path
@@ -1912,12 +1911,12 @@ mod tests {
 
         // The key still exists — a store can never delete — but its value is now
         // the offline ServerInfo.
-        let found = storage.handle_find(kwaai_hivemind_dht::protocol::FindRequest {
+        let found = storage.handle_find(kwaai_p2p::hivemind::protocol::FindRequest {
             auth: Some(RequestAuthInfo::new()),
             keys: vec![announced[0].keys[0].clone()],
             peer: None,
         });
-        let dict = kwaai_hivemind_dht::parse_dictionary(&found.results[0].value).unwrap();
+        let dict = kwaai_p2p::hivemind::parse_dictionary(&found.results[0].value).unwrap();
         let subkey = rmp_serde::to_vec(&p.to_base58()).unwrap();
         assert_eq!(
             dict.entries[&subkey].0, withdrawn[0].values[0],
@@ -2350,7 +2349,7 @@ mod tests {
                 // The receiving node's validator must accept each element
                 // as-is (peer subkeys by signature; the catalog subkey by
                 // exemption).
-                kwaai_hivemind_dht::validator::validate_element(
+                kwaai_p2p::hivemind::validator::validate_element(
                     &record.keys[i],
                     subkey,
                     &record.values[i],
@@ -2361,5 +2360,30 @@ mod tests {
                 .unwrap_or_else(|e| panic!("element {i} must validate: {e}"));
             }
         }
+    }
+
+    /// The names shard and storage hand the record listing must hash to the
+    /// same `SHA1(msgpack(name))` ids this module publishes under, or every
+    /// row comes back unnamed.
+    #[test]
+    fn dht_key_names_cover_the_registries_and_agree_with_announce() {
+        use crate::config_ext::NodeConfigExt as _;
+        let config = crate::config::KwaaiNetConfig::default();
+        let mut names = crate::shard_cmd::dht_key_names(&config);
+        names.extend(crate::vpk::dht_key_names());
+        let keys = crate::dht_records::known_keys(names);
+
+        let by_name = |n: &str| keys.iter().find(|k| k.name == n).cloned();
+        for name in [
+            PETALS_MODELS_KEY,
+            VPK_NODES_KEY,
+            crate::shard_cmd::INFERENCE_NODES_DHT_KEY,
+        ] {
+            let found = by_name(name).unwrap_or_else(|| panic!("{name} must be nameable"));
+            assert_eq!(found.key_id, hex::encode(dht_id(name)));
+        }
+
+        let block0 = format!("{}.0", config.effective_dht_prefix());
+        assert!(by_name(&block0).is_some(), "block keys must be nameable");
     }
 }

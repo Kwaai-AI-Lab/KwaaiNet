@@ -7,7 +7,7 @@ use kwaai_rpc::v1::{
     ClientFrame, Done, GenerateRequest, InferenceEvent, InferenceHop, InferencePhase, PingReply,
     PingRequest, ServerFrame, ShardRunRequest, StatusReply, StatusRequest,
 };
-use prost013::Message as _;
+use prost::Message as _;
 
 // ============================================================================
 // Helpers
