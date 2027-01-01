@@ -998,3 +998,202 @@ fn p2p_commands_against_a_sealed_node() {
         .is_some()));
     reaper.reaped = Some(pid);
 }
+
+/// Stands in for the node's control socket: counts every connection made to
+/// it and drops each at once, so a client that dials it fails.
+struct SocketSpy {
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SocketSpy {
+    fn bind(path: &std::path::Path) -> Self {
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind the spy");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        Self { hits }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// One `Session` op on the node's gRPC socket, collected to its Done or Error.
+fn session_op(
+    home: &Home,
+    body: kwaai_rpc::v1::client_frame::Body,
+) -> Vec<kwaai_rpc::v1::server_frame::Body> {
+    use futures::StreamExt as _;
+    use kwaai_rpc::v1::{kwaai_net_client::KwaaiNetClient, server_frame, ClientFrame};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // The client reads the token from the run directory it is handed.
+        let conn = kwaai_rpc::connect(&home.file("run"))
+            .await
+            .expect("connect to the node's gRPC socket");
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(ClientFrame {
+            id: 1,
+            body: Some(body),
+        })
+        .await
+        .unwrap();
+        let mut inbound = KwaaiNetClient::new(conn)
+            .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .expect("open Session")
+            .into_inner();
+        let mut out = Vec::new();
+        let collect = async {
+            while let Some(Ok(frame)) = inbound.next().await {
+                let body = frame.body.expect("a body");
+                let end = matches!(
+                    body,
+                    server_frame::Body::Done(_) | server_frame::Body::Error(_)
+                );
+                out.push(body);
+                if end {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), collect)
+            .await
+            .expect("the op ended");
+        drop(tx);
+        out
+    })
+}
+
+/// Neither the node's own work nor the commands moved onto the `Network`
+/// service dial the control socket. The socket is replaced by a listener that
+/// counts connections; everything that used to dial it runs and must leave it
+/// at zero. The positive control is a command still on the socket, which the
+/// listener must see, so a spy that counted nothing cannot pass.
+#[test]
+fn the_node_and_the_moved_commands_never_dial_the_control_socket() {
+    use kwaai_rpc::v1::{
+        client_frame, server_frame, BlockCoverageRequest, DhtRecordsRequest, NetworkRequest,
+        StorageDiscoveryRequest,
+    };
+    const ALPHA: &str = "12D3KooWQ8vrERR8bnPByEjjtqV6hTWehaf8TmK7qR1cUsyrPpfZ";
+
+    let home = Home::sealed();
+    let mut reaper = Reaper {
+        home: &home,
+        child: Some(spawn_run_node(&home)),
+        pids: vec![],
+        detached: false,
+        reaped: None,
+    };
+    let pid = reaper.child.as_ref().unwrap().id();
+    wait_until_running(&home, pid, 1);
+
+    let sock = home.file("ctl.sock");
+    std::fs::remove_file(&sock).expect("the node bound its control socket");
+    let spy = SocketSpy::bind(&sock);
+
+    // The moved commands, each answering as it does with the socket there.
+    home.run(&["p2p", "info"])
+        .ok()
+        .stdout_has("Peer ID:  12D3KooW")
+        .stdout_has("[direct] /ip4/127.0.0.1/tcp/");
+    support::assert_golden(
+        "p2p_peers_list_empty.txt",
+        &home.run(&["p2p", "peers", "list"]).ok().stdout,
+    );
+    support::assert_golden(
+        "p2p_peers_find_not_found.txt",
+        &home
+            .run(&["p2p", "peers", "find", ALPHA, "--timeout", "7"])
+            .ok()
+            .stdout,
+    );
+    let addr = format!("/ip4/127.0.0.1/tcp/1/p2p/{ALPHA}");
+    home.run(&["p2p", "peers", "connect", "--addr", &addr])
+        .ok()
+        .stderr_has("connect_peer failed");
+    let send = [
+        "p2p",
+        "peers",
+        "send",
+        "--peer",
+        ALPHA,
+        "--message",
+        "hi",
+        "--timeout",
+        "2",
+    ];
+    home.run(&send).ok().stderr_has("call_unary_handler failed");
+    let probe = [
+        "p2p",
+        "probe",
+        "--peer",
+        ALPHA,
+        "--count",
+        "1",
+        "--timeout",
+        "2",
+    ];
+    home.run(&probe).ok().stderr_has("could not reach the peer");
+    home.run(&["node-health"])
+        .ok()
+        .stdout_has("p2p node        : ✅ running");
+
+    // The node's own requests that used to dial it: each must answer.
+    let ops = [
+        client_frame::Body::BlockCoverage(BlockCoverageRequest {
+            subscribe: false,
+            ..Default::default()
+        }),
+        client_frame::Body::StorageDiscovery(StorageDiscoveryRequest {
+            subscribe: false,
+            skip_probes: true,
+            ..Default::default()
+        }),
+        client_frame::Body::Network(NetworkRequest {
+            subscribe: false,
+            interval_secs: 0,
+        }),
+        client_frame::Body::DhtRecords(DhtRecordsRequest::default()),
+    ];
+    for op in ops {
+        let what = format!("{op:?}");
+        let frames = session_op(&home, op);
+        assert!(
+            matches!(frames.last(), Some(server_frame::Body::Done(_))),
+            "{what} did not complete: {frames:?}"
+        );
+    }
+
+    assert_eq!(
+        spy.hits(),
+        0,
+        "something dialled the control socket; the node log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
+
+    // Positive control: a command still on the control socket is seen. It
+    // fails, since the spy drops the connection; only the dial matters.
+    home.run(&["vpk", "discover"]);
+    assert!(
+        wait_for(Duration::from_secs(5), || spy.hits() > 0),
+        "the spy saw no connection from a command that dials the socket"
+    );
+
+    home.run(&["stop"]).ok();
+    let mut child = reaper.child.take().unwrap();
+    assert!(wait_for(SHUTDOWN, || child
+        .try_wait()
+        .ok()
+        .flatten()
+        .is_some()));
+    reaper.reaped = Some(pid);
+}

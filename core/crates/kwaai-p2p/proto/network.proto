@@ -186,8 +186,8 @@ message DhtLookupRequest {
 }
 
 message DhtLookupReply {
-    // Without a trailing /p2p/<peer>. Empty when the peer is in the DHT
-    // but advertised no addresses.
+    // Without a trailing /p2p/<peer>. Never empty: a lookup that finds no
+    // address is NOT_FOUND.
     repeated string addrs = 1;
 }
 

@@ -83,8 +83,9 @@ candle-core = { workspace = true }
 # config.yaml: read, checked and edited only through this crate.
 kwaai-config = { workspace = true }
 # No default features from either (set at the workspace level): our own `ipv6`
-# feature is the only thing that turns kwaai-p2p's on.
-kwaai-p2p = { workspace = true, features = ["tcp"] }
+# feature is the only thing that turns kwaai-p2p's on. `grpc` is the Network
+# service's client, which the p2p commands and node-health call.
+kwaai-p2p = { workspace = true, features = ["tcp", "grpc"] }
 kwaai-p2p-daemon = { workspace = true }
 kwaai-inference = { workspace = true }
 kwaai-trust = { workspace = true }

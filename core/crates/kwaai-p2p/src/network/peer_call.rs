@@ -39,8 +39,8 @@ pub const PROBE_PROTO: &str = "/kwaai/probe-unrouted/1.0.0";
 pub const ALLOWED_PROTOCOLS: &[&str] = &[
     HELLO_PROTO,
     PROBE_PROTO,
-    "DHTProtocol.rpc_ping",
-    "DHTProtocol.rpc_find",
+    crate::hivemind::PROTOCOL_PING,
+    crate::hivemind::PROTOCOL_FIND,
 ];
 
 /// The largest payload a `PeerCall` sends. Every listed protocol's requests
