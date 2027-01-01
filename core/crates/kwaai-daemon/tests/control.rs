@@ -516,3 +516,121 @@ async fn a_worker_that_needs_the_node_waits_until_it_is_ready() {
     .await;
     node.control.stop_workers().await;
 }
+
+/// Like `OneWorker::serving`, needing the node, and never ready: whatever
+/// state it reaches is the supervisor's doing, not a readiness probe's.
+struct WaitsForNode {
+    log: &'static str,
+}
+
+impl Workers for WaitsForNode {
+    fn workers(&self) -> Vec<Worker> {
+        let mut w = OneWorker::serving("worker", self.log).workers();
+        w[0].needs_node = true;
+        w[0].ready = Box::new(|| false);
+        w
+    }
+}
+
+/// `Node::start` with a short wait for the node.
+fn start_waiting(log: &'static str, wait: Duration) -> Node {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, BASE).unwrap();
+    let file = kwaai_config::ops::check_text("config.yaml", BASE)
+        .1
+        .expect("BASE is a valid config");
+    let store = ConfigStore::new(file.clone(), file, path.clone());
+    let control =
+        Arc::new(Control::new(Arc::new(store), &WaitsForNode { log }).with_node_wait(wait));
+    control.start_workers();
+    Node {
+        _dir: dir,
+        path,
+        control,
+    }
+}
+
+/// A node that never says it is ready: the worker waiting for it is reported
+/// as failing, with the wait as its reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_whose_node_never_becomes_ready_is_failing_and_says_why() {
+    let node = start_waiting("never-ready.log", Duration::from_millis(300));
+    node.write(&BASE.replace("storage: false", "storage: true"));
+    node.control.reload().unwrap();
+    node.wait_for("failing", Duration::from_secs(20), |s| {
+        matches!(s, WorkerState::Failing { .. })
+    })
+    .await;
+    let WorkerState::Failing {
+        failure, failures, ..
+    } = node.worker()
+    else {
+        unreachable!()
+    };
+    assert_eq!(failure.kind, FailureKind::Spawn);
+    assert!(
+        failure.detail.contains("the node was not ready after"),
+        "the reason names the wait: {failure:?}"
+    );
+    assert_eq!(failures, 1);
+    // It is spawned anyway, and still says why it is failing.
+    node.wait_for("spawned", Duration::from_secs(20), |s| {
+        matches!(s, WorkerState::Failing { pid: Some(_), .. })
+    })
+    .await;
+    let WorkerState::Failing { failure, .. } = node.worker() else {
+        unreachable!()
+    };
+    assert!(failure.detail.contains("the node was not ready after"));
+    node.control.stop_workers().await;
+}
+
+/// A stop while a worker waits for the node does not wait out the wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_while_a_worker_waits_for_the_node_returns_promptly() {
+    let node = start_waiting("stop-waiting.log", Duration::from_secs(600));
+    node.write(&BASE.replace("storage: false", "storage: true"));
+    node.control.reload().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(node.worker(), WorkerState::Starting { pid: None });
+    let t = Instant::now();
+    node.control.stop_workers().await;
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "the stop waited {:?}",
+        t.elapsed()
+    );
+}
+
+/// A reload that turns a waiting worker off ends its wait: nothing is
+/// spawned, or reported, once the wait would have run out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_to_off_while_a_worker_waits_for_the_node_leaves_nothing_behind() {
+    let log = "reload-off-waiting.log";
+    let log_path = kwaai_config::log_dir().join(log);
+    let _ = std::fs::remove_file(&log_path);
+    let node = start_waiting(log, Duration::from_millis(300));
+    node.write(&BASE.replace("storage: false", "storage: true"));
+    node.control.reload().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    node.write(BASE);
+    let r = node.control.reload().unwrap();
+    assert_eq!(r.workers[0].action, WorkerAction::Stopped);
+    // Well past the wait: a task still waiting would now spawn, which
+    // creates the log, and report itself failing.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        matches!(node.worker(), WorkerState::Off { .. }),
+        "{:?}",
+        node.worker()
+    );
+    assert!(
+        !log_path.exists(),
+        "the stopped worker was spawned: {}",
+        log_path.display()
+    );
+    let t = Instant::now();
+    node.control.stop_workers().await;
+    assert!(t.elapsed() < Duration::from_secs(5));
+}

@@ -92,7 +92,7 @@ kwaainet p2p peers  [subcommand required]
 kwaainet p2p peers list
 kwaainet p2p peers find
     <peer_id>  [required; Set]
-    --timeout <TIMEOUT>  [default=10; Set; accepts=0,1,-1,65535,65536,4294967296]
+    --timeout <TIMEOUT>  [default=10; Set; accepts=1,65535,65536,4294967296]
 kwaainet p2p peers connect
     --addr <ADDR>  [Set; conflicts=peer; accepts='',0,1,-1,65535,65536,4294967296,1.5,x]
     --peer <PEER>  [Set; conflicts=addr; accepts='',0,1,-1,65535,65536,4294967296,1.5,x]

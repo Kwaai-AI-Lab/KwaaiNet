@@ -38,8 +38,9 @@ const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A child that lived this long before exiting gets a fresh backoff.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
-/// How long a worker waits for the node before it is spawned anyway.
-const READY_WAIT: Duration = Duration::from_secs(60);
+/// How long a worker waits for the node, by default, before it is reported
+/// as failing and spawned anyway ([`Supervisor::with_node_wait`]).
+pub const READY_WAIT: Duration = Duration::from_secs(60);
 const TERM_GRACE: Duration = Duration::from_secs(5);
 /// How often a started worker is asked whether it is ready yet.
 const READY_POLL: Duration = Duration::from_secs(1);
@@ -180,6 +181,8 @@ pub struct WorkerChange {
 pub struct Supervisor {
     slots: Mutex<Vec<Slot>>,
     node_ready: watch::Sender<bool>,
+    /// How long a worker that needs the node waits for it.
+    node_wait: Duration,
 }
 
 struct Slot {
@@ -218,7 +221,15 @@ impl Supervisor {
         Self {
             slots: Mutex::new(slots),
             node_ready: watch::channel(false).0,
+            node_wait: READY_WAIT,
         }
+    }
+
+    /// Wait `wait`, not [`READY_WAIT`], for the node before a worker that
+    /// needs it is reported as failing and spawned anyway.
+    pub fn with_node_wait(mut self, wait: Duration) -> Self {
+        self.node_wait = wait;
+        self
     }
 
     /// The node can serve its workers now: those with [`Worker::needs_node`]
@@ -243,7 +254,7 @@ impl Supervisor {
             let name = slot.worker.name;
             match ((slot.worker.decide)(cfg), slot.run.is_some()) {
                 (Decision::Start, false) => {
-                    slot.launch(self.node_ready.subscribe());
+                    slot.launch(self.node_ready.subscribe(), self.node_wait);
                     info!("{name}: starting");
                     out.push(WorkerChange {
                         name,
@@ -252,7 +263,7 @@ impl Supervisor {
                 }
                 (Decision::Start, true) if touches(&slot.worker.settings, changed) => {
                     slot.halt();
-                    slot.launch(self.node_ready.subscribe());
+                    slot.launch(self.node_ready.subscribe(), self.node_wait);
                     info!("{name}: restarting, a setting it reads changed");
                     out.push(WorkerChange {
                         name,
@@ -316,7 +327,7 @@ impl Supervisor {
 }
 
 impl Slot {
-    fn launch(&mut self, node_ready: watch::Receiver<bool>) {
+    fn launch(&mut self, node_ready: watch::Receiver<bool>, node_wait: Duration) {
         let (stop, rx) = watch::channel(false);
         let before = std::mem::take(&mut self.stopping);
         *lock(&self.state) = WorkerState::Starting { pid: None };
@@ -325,6 +336,7 @@ impl Slot {
             self.state.clone(),
             rx,
             node_ready,
+            node_wait,
             before,
         ));
         self.run = Some(Run { stop, task });
@@ -407,6 +419,7 @@ async fn supervise(
     state: Arc<Mutex<WorkerState>>,
     stop: watch::Receiver<bool>,
     node_ready: watch::Receiver<bool>,
+    node_wait: Duration,
     before: Vec<JoinHandle<()>>,
 ) {
     let state = StateWriter {
@@ -429,16 +442,39 @@ async fn supervise(
     if let Some(stop_orphan) = worker.stop_orphan {
         sweep_orphan(name, stop_orphan).await;
     }
-    if worker.needs_node {
-        tokio::select! {
-            _ = wait_for_node(name, node_ready) => {}
-            _ = &mut stopping => return,
-        }
-    }
-
     let mut backoff = BACKOFF_MIN;
     let mut failures = 0u32;
     let mut last: Option<Failure> = None;
+    if worker.needs_node {
+        let waited = tokio::select! {
+            w = wait_for_node(node_ready, node_wait) => w,
+            _ = &mut stopping => return,
+        };
+        match waited {
+            NodeWait::Ready => {}
+            // The supervisor, and with it the stop flag, is gone.
+            NodeWait::Gone => return,
+            NodeWait::TimedOut => {
+                // Reported as a failure to start, with the reason, until the
+                // worker is ready; spawned anyway, so a node that is slow
+                // rather than broken still gets its worker.
+                let detail = format!("the node was not ready after {node_wait:?}");
+                warn!("{name}: {detail}; spawning anyway");
+                let failure = Failure {
+                    kind: FailureKind::Spawn,
+                    detail,
+                };
+                failures = 1;
+                state.set(WorkerState::Failing {
+                    failure: failure.clone(),
+                    failures,
+                    pid: None,
+                    retry_at: None,
+                });
+                last = Some(failure);
+            }
+        }
+    }
     loop {
         let started = Instant::now();
         let log = log_dir().join(worker.log);
@@ -631,12 +667,20 @@ async fn terminate(
     info!("{name} killed");
 }
 
-/// Gives up after [`READY_WAIT`] and lets the spawn/backoff loop cope.
-async fn wait_for_node(name: &str, mut ready: watch::Receiver<bool>) {
-    match tokio::time::timeout(READY_WAIT, ready.wait_for(|up| *up)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(_)) => warn!("{name}: the node stopped before it was ready"),
-        Err(_) => warn!("{name}: the node is not ready after {READY_WAIT:?}; spawning anyway"),
+/// How a wait for the node ended.
+enum NodeWait {
+    Ready,
+    TimedOut,
+    /// The sender, which the supervisor owns, was dropped.
+    Gone,
+}
+
+/// Waits up to `wait` for [`Supervisor::node_ready`].
+async fn wait_for_node(mut ready: watch::Receiver<bool>, wait: Duration) -> NodeWait {
+    match tokio::time::timeout(wait, ready.wait_for(|up| *up)).await {
+        Ok(Ok(_)) => NodeWait::Ready,
+        Ok(Err(_)) => NodeWait::Gone,
+        Err(_) => NodeWait::TimedOut,
     }
 }
 

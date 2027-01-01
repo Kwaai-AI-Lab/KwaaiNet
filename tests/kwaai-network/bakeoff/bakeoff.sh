@@ -22,10 +22,14 @@
 # Usage:
 #   ./bakeoff.sh --arms arms.tsv --targets targets.tsv --rounds 40
 #
-# arms.tsv    TAB-separated: label<TAB>socket<TAB>binary<TAB>node_pid
+# arms.tsv    TAB-separated: label<TAB>socket<TAB>binary<TAB>node_pid<TAB>home
 #             `socket` is a path (unix) or multiaddr (Windows), or the literal
 #             word `default` to use the platform default socket.
 #             `node_pid` may be `-` to skip resource sampling for that arm.
+#             `home` is the arm's KWAAINET_HOME, or `-` (or absent) for the
+#             ambient one. `p2p info`, `p2p peers` and `p2p probe` find their
+#             node through KWAAINET_HOME, not KWAAINET_SOCKET, so every arm
+#             needs a home of its own: the run refuses two arms that share one.
 # targets.tsv TAB-separated: os<TAB>name<TAB>peer_id   (extra columns ignored)
 
 set -uo pipefail
@@ -84,14 +88,21 @@ esc() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 emit() { printf '%s\n' "$1" >> "$RESULTS"; }
 
 # ---- load arms and targets --------------------------------------------------
-ARM_LABEL=(); ARM_SOCK=(); ARM_BIN=(); ARM_PID=()
-while IFS=$'\t' read -r label sock bin pid; do
+ARM_LABEL=(); ARM_SOCK=(); ARM_BIN=(); ARM_PID=(); ARM_HOME=()
+while IFS=$'\t' read -r label sock bin pid home; do
     case "$label" in ''|\#*) continue ;; esac
     ARM_LABEL+=("$label"); ARM_SOCK+=("$sock")
-    ARM_BIN+=("${bin:-kwaainet}"); ARM_PID+=("${pid:--}")
+    ARM_BIN+=("${bin:-kwaainet}"); ARM_PID+=("${pid:--}"); ARM_HOME+=("${home:--}")
 done < "$ARMS"
 NARMS=${#ARM_LABEL[@]}
 [ "$NARMS" -ge 2 ] || { echo "need at least 2 arms (a control and a candidate)" >&2; exit 2; }
+# Two arms on one home would both be answered by the same node.
+DUP_HOME=$(printf '%s\n' "${ARM_HOME[@]}" | sort | uniq -d | head -1)
+[ -z "$DUP_HOME" ] || {
+    echo "two arms share the home '$DUP_HOME' ('-' is the ambient KWAAINET_HOME);" \
+         "give each arm its own KWAAINET_HOME in the fifth column of $ARMS" >&2
+    exit 2
+}
 
 TGT="$OUT/targets.resolved"
 grep -vE '^\s*(#|$)' "$TARGETS" | awk -F'\t' 'NF>=3 {print $1"\t"$2"\t"$3}' > "$TGT"
@@ -120,12 +131,15 @@ echo "  NOTE: the first arm listed is treated as the control by scorecard.py"
 # Defined before first use — the meta capture below calls it.
 arm_run() {
     local i=$1; shift
-    local sock=${ARM_SOCK[$i]} bin=${ARM_BIN[$i]}
+    local sock=${ARM_SOCK[$i]} bin=${ARM_BIN[$i]} home=${ARM_HOME[$i]}
+    local env_args=()
     if [ "$sock" = "default" ]; then
-        env -u KWAAINET_SOCKET "$bin" "$@" 2>&1
+        env_args+=(-u KWAAINET_SOCKET)
     else
-        KWAAINET_SOCKET="$sock" "$bin" "$@" 2>&1
+        env_args+=("KWAAINET_SOCKET=$sock")
     fi
+    [ "$home" = "-" ] || env_args+=("KWAAINET_HOME=$home")
+    env "${env_args[@]}" "$bin" "$@" 2>&1
 }
 
 _arms_json=""; _self_json=""; _unknown=0

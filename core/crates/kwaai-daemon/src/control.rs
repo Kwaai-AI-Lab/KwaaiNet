@@ -184,6 +184,13 @@ impl Control {
         }
     }
 
+    /// Wait `wait` for the node before a worker that needs it is reported as
+    /// failing ([`Supervisor::with_node_wait`]).
+    pub fn with_node_wait(mut self, wait: std::time::Duration) -> Self {
+        self.supervisor = self.supervisor.with_node_wait(wait);
+        self
+    }
+
     /// Start the workers the running config turns on. Needs a tokio runtime.
     pub fn start_workers(&self) {
         self.supervisor.start(&self.store.snapshot());

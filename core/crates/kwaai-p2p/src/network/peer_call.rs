@@ -47,6 +47,12 @@ pub const ALLOWED_PROTOCOLS: &[&str] = &[
 /// are small; this keeps the node from forwarding a client's bulk.
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
+/// The largest reply a `PeerCall` or `PeerHello` hands back. A peer may send
+/// up to the unary frame (10 MiB), which the client's gRPC decoder would
+/// refuse with an untyped status; this turns that into a typed `TOO_LARGE`
+/// well under it. Every listed protocol's replies are far smaller.
+pub const MAX_REPLY_BYTES: usize = 1024 * 1024;
+
 /// Ceiling on a client's `timeout_ms`.
 pub const MAX_TIMEOUT_MS: u32 = 600_000;
 
@@ -77,6 +83,17 @@ pub fn admit_request(protocol: &str, payload_len: usize) -> Result<(), NetworkEr
         });
     }
     Ok(())
+}
+
+/// Refuses a peer's reply over [`MAX_REPLY_BYTES`].
+pub fn admit_reply(reply: Vec<u8>) -> Result<Vec<u8>, NetworkError> {
+    if reply.len() > MAX_REPLY_BYTES {
+        return Err(NetworkError::TooLarge {
+            len: reply.len(),
+            max: MAX_REPLY_BYTES,
+        });
+    }
+    Ok(reply)
 }
 
 /// The budget the node applies: the client's, capped; or `default` for 0.
