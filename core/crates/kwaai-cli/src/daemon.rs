@@ -3,7 +3,7 @@
 //! Handles PID files, lock files, status files, start/stop/restart,
 //! and process health queries via sysinfo.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -123,7 +123,7 @@ impl DaemonManager {
         match flock(file.as_raw_fd(), FlockArg::LockExclusiveNonblock) {
             Ok(()) => Ok(Some(file)),
             Err(nix::errno::Errno::EWOULDBLOCK) => Ok(None),
-            Err(e) => bail!("flock: {}", e),
+            Err(e) => anyhow::bail!("flock: {}", e),
         }
     }
 
