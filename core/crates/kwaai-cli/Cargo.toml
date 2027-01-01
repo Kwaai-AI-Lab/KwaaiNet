@@ -38,8 +38,6 @@ tokio-util = { version = "0.7", features = ["compat"] }
 
 # HTTP (IP detection, health check, update check)
 reqwest = { workspace = true }
-# OS trust store, for the updater's clients only: loading it takes 100-300 ms.
-rustls-native-certs = "0.8"
 
 # Logging
 tracing = { workspace = true }
@@ -69,7 +67,6 @@ getrandom = "0.2"
 rmpv = "1.0"
 # Marker-level msgpack scanning; already in the tree via rmpv / rmp-serde.
 rmp = "0.8"
-zip = { version = "2", default-features = false, features = ["deflate"] }
 half = { workspace = true }
 unicode-width = "0.1"
 
@@ -82,6 +79,8 @@ candle-core = { workspace = true }
 # KwaaiNet crates
 # config.yaml: read, checked and edited only through this crate.
 kwaai-config = { workspace = true }
+# Running the node in the background: its PID file, workers, service and updates.
+kwaai-daemon = { workspace = true }
 # No default features from either (set at the workspace level): our own `ipv6`
 # feature is the only thing that turns kwaai-p2p's on. `grpc` is the Network
 # service's client, which the p2p commands and node-health call.
@@ -93,7 +92,7 @@ kwaai-storage = { workspace = true, optional = true }
 kwaai-rag = { workspace = true, optional = true, features = ["pdf"] }
 uuid = { workspace = true, optional = true }
 # Where `rag_ingest` spools an uploaded document for the parsers, which read
-# files, and the updater's private work directory beside the install.
+# files.
 tempfile = "3"
 
 # Trust graph dependencies
@@ -101,12 +100,6 @@ dirs = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.27", features = ["signal", "process", "fs"] }
-# Updater archive extraction, in-process (findings F-002/F-003): every
-# artifact we publish is `.tar.xz` (cargo-dist unix tarballs, the CUDA
-# archives), so one pure-Rust xz decoder covers the lot and keeps the musl
-# static targets building. Replaces `sh <installer>` and the system `tar`.
-tar = "0.4"
-lzma-rs = "0.3"
 
 # llama.cpp local inference — auto-detects Metal (macOS), CUDA (Linux/Windows), or CPU.
 llama-cpp-2 = { version = "0.1", optional = true }

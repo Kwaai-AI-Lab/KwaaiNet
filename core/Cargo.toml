@@ -8,6 +8,7 @@ members = [
     "crates/kwaai-p2p-daemon",
     "crates/kwaai-cli",
     "crates/kwaai-config",
+    "crates/kwaai-daemon",
     "crates/kwaainet",
     "crates/kwaai-trust",
     "crates/kwaai-storage",
@@ -21,7 +22,12 @@ members = [
 exclude = ["patches/multistream-select", "crates/summit-server"]
 # Both halves of the CLI, so a bare `cargo build` or `cargo test` covers
 # the binary and the commands it runs, as it did when they were one crate.
-default-members = ["crates/kwaainet", "crates/kwaai-cli", "crates/kwaai-config"]
+default-members = [
+    "crates/kwaainet",
+    "crates/kwaai-cli",
+    "crates/kwaai-config",
+    "crates/kwaai-daemon",
+]
 
 # Hivemind protocol IDs are bare handler names (`DHTProtocol.rpc_store`, no
 # leading slash). The wire supports them — go-libp2p negotiates them today,
@@ -62,6 +68,7 @@ kwaai-rag          = { path = "crates/kwaai-rag",          version = "0.7.4" }
 kwaai-rpc          = { path = "crates/kwaai-rpc",          version = "0.7.4" }
 # Unpublished, like kwaai-cli and kwaainet, its only users.
 kwaai-config       = { path = "crates/kwaai-config" }
+kwaai-daemon       = { path = "crates/kwaai-daemon" }
 
 # Async runtime
 tokio = { version = "1.35", features = ["full"] }

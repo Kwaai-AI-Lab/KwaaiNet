@@ -23,8 +23,16 @@ use crate::display::*;
 
 pub async fn run(args: VpkArgs) -> Result<()> {
     match args.action {
-        VpkAction::Enable { mode, port } => enable(mode, port),
-        VpkAction::Disable => disable(),
+        VpkAction::Enable { mode, port } => {
+            enable(mode, port)?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
+        VpkAction::Disable => {
+            disable()?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
         VpkAction::Status => status().await,
         VpkAction::Discover { json } => discover(json).await,
         VpkAction::Shard { kb_id, eve_count } => shard(kb_id, eve_count).await,
