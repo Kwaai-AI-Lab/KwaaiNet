@@ -170,3 +170,4 @@ tests/kwaai-knowledge/ontologies/D6.yaml
 tests/kwaai-knowledge/rag-bench/*questions.json
 tests/kwaai-knowledge/results/*[Dd]6*
 core/crates/kwaai-rag/tests/kwaai-knowledge/
+/live-test-out/

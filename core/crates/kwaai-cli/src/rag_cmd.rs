@@ -1756,13 +1756,8 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
             || inference_url.starts_with("p2p://")
             || inference_url.starts_with("mux://")
         {
-            use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-            let sock = std::env::var("KWAAINET_SOCKET")
-                .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-            #[cfg(unix)]
-            let addr = format!("/unix/{sock}");
-            #[cfg(not(unix))]
-            let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+            use kwaai_p2p_daemon::P2PClient;
+            let addr = crate::shard_cmd::daemon_socket();
             let p2p = std::sync::Arc::new(
                 P2PClient::connect(&addr)
                     .await
@@ -3024,13 +3019,8 @@ async fn cmd_rebuild(
                 .iter()
                 .any(|u| u.starts_with("p2p://") || u.starts_with("mux://"));
             let (_proxy_handles, resolved_urls) = if has_p2p {
-                use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                let sock = std::env::var("KWAAINET_SOCKET")
-                    .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                #[cfg(unix)]
-                let addr = format!("/unix/{sock}");
-                #[cfg(not(unix))]
-                let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+                use kwaai_p2p_daemon::P2PClient;
+                let addr = crate::shard_cmd::daemon_socket();
                 let p2p = Arc::new(
                     P2PClient::connect(&addr)
                         .await
@@ -3175,13 +3165,8 @@ async fn cmd_reembed_vectors(embed_url: Option<String>, kb: String) -> Result<()
         let mut _proxy_handles: Vec<tokio::task::JoinHandle<()>> = vec![];
         let embed_url = match embed_url {
             Some(url) if url.starts_with("p2p://") || url.starts_with("mux://") => {
-                use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                let sock = std::env::var("KWAAINET_SOCKET")
-                    .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                #[cfg(unix)]
-                let addr = format!("/unix/{sock}");
-                #[cfg(not(unix))]
-                let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+                use kwaai_p2p_daemon::P2PClient;
+                let addr = crate::shard_cmd::daemon_socket();
                 let p2p = std::sync::Arc::new(
                     P2PClient::connect(&addr)
                         .await
@@ -3784,13 +3769,8 @@ async fn cmd_graph(action: GraphAction, kb: String) -> Result<()> {
                     .iter()
                     .any(|u| u.starts_with("p2p://") || u.starts_with("mux://"));
                 let (_proxy_handles, resolved_all) = if has_p2p {
-                    use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                    let sock = std::env::var("KWAAINET_SOCKET")
-                        .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                    #[cfg(unix)]
-                    let addr = format!("/unix/{sock}");
-                    #[cfg(not(unix))]
-                    let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+                    use kwaai_p2p_daemon::P2PClient;
+                    let addr = crate::shard_cmd::daemon_socket();
                     let p2p = Arc::new(
                         P2PClient::connect(&addr)
                             .await
@@ -6214,13 +6194,8 @@ async fn cmd_coref(
     let inference_url: String = if inference_url.starts_with("p2p://")
         || inference_url.starts_with("mux://")
     {
-        use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-        let sock =
-            std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-        #[cfg(unix)]
-        let addr = format!("/unix/{sock}");
-        #[cfg(not(unix))]
-        let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+        use kwaai_p2p_daemon::P2PClient;
+        let addr = crate::shard_cmd::daemon_socket();
         let p2p = std::sync::Arc::new(
             P2PClient::connect(&addr)
                 .await
@@ -7041,13 +7016,8 @@ async fn cmd_extract_relations(
     let inference_url: String = if inference_url.starts_with("p2p://")
         || inference_url.starts_with("mux://")
     {
-        use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-        let sock =
-            std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-        #[cfg(unix)]
-        let addr = format!("/unix/{sock}");
-        #[cfg(not(unix))]
-        let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+        use kwaai_p2p_daemon::P2PClient;
+        let addr = crate::shard_cmd::daemon_socket();
         let p2p = std::sync::Arc::new(
             P2PClient::connect(&addr)
                 .await
@@ -8365,13 +8335,8 @@ async fn cmd_dream(action: DreamAction, kb: String) -> Result<()> {
                     .iter()
                     .any(|u| u.starts_with("p2p://") || u.starts_with("mux://"));
                 let (_proxy_handles, urls) = if has_p2p {
-                    use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                    let sock = std::env::var("KWAAINET_SOCKET")
-                        .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                    #[cfg(unix)]
-                    let addr = format!("/unix/{sock}");
-                    #[cfg(not(unix))]
-                    let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+                    use kwaai_p2p_daemon::P2PClient;
+                    let addr = crate::shard_cmd::daemon_socket();
                     let p2p = std::sync::Arc::new(
                         P2PClient::connect(&addr)
                             .await
@@ -8904,13 +8869,8 @@ async fn cmd_eval(
             || inference_url.starts_with("p2p://")
             || inference_url.starts_with("mux://")
         {
-            use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-            let sock = std::env::var("KWAAINET_SOCKET")
-                .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-            #[cfg(unix)]
-            let addr = format!("/unix/{sock}");
-            #[cfg(not(unix))]
-            let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+            use kwaai_p2p_daemon::P2PClient;
+            let addr = crate::shard_cmd::daemon_socket();
             let p2p = std::sync::Arc::new(
                 P2PClient::connect(&addr)
                     .await
@@ -9901,13 +9861,8 @@ async fn cmd_enrich_entities(
             .iter()
             .any(|u| u.starts_with("p2p://") || u.starts_with("mux://"))
         {
-            use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-            let sock = std::env::var("KWAAINET_SOCKET")
-                .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-            #[cfg(unix)]
-            let addr = format!("/unix/{sock}");
-            #[cfg(not(unix))]
-            let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+            use kwaai_p2p_daemon::P2PClient;
+            let addr = crate::shard_cmd::daemon_socket();
             let p2p = std::sync::Arc::new(
                 P2PClient::connect(&addr)
                     .await
@@ -11009,13 +10964,8 @@ async fn cmd_graph_timeline(action: TimelineAction, kb: &str) -> Result<()> {
 
                 // Resolve p2p:// / mux:// URLs to local HTTP proxies.
                 let resolved_urls = {
-                    use kwaai_p2p_daemon::{P2PClient, DEFAULT_SOCKET_NAME};
-                    let sock = std::env::var("KWAAINET_SOCKET")
-                        .unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-                    #[cfg(unix)]
-                    let addr = format!("/unix/{sock}");
-                    #[cfg(not(unix))]
-                    let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+                    use kwaai_p2p_daemon::P2PClient;
+                    let addr = crate::shard_cmd::daemon_socket();
                     let p2p = std::sync::Arc::new(
                         P2PClient::connect(&addr)
                             .await
