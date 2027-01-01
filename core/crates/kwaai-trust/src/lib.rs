@@ -30,6 +30,7 @@ pub mod reputation;
 pub mod storage;
 pub mod trust_score;
 pub mod verify;
+pub mod wallet;
 
 // Convenient re-exports
 pub use credential::{
