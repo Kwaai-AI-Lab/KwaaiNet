@@ -1,16 +1,16 @@
 //! Dual-stack binds for the node's own local servers.
 //!
-//! The swarm's listeners are libp2p's problem; these are ours — the gRPC
-//! control port, the OpenAI-compatible HTTP APIs, the storage health endpoint.
-//! Every one of them bound a single IPv4 socket, so a client reaching for
+//! The peer-to-peer listeners are another crate's problem; these are the
+//! node's local ones — the gRPC port, the OpenAI-compatible HTTP APIs, the
+//! health endpoints. Every one of them bound a single IPv4 socket, so a client reaching for
 //! `localhost` on a host where that resolves to `::1` first got connection
 //! refused from a daemon that was running perfectly well.
 //!
 //! Two sockets rather than one v6 socket accepting mapped v4: `IPV6_V6ONLY`
 //! defaults differ across platforms (Windows and most BSDs force it on), so a
 //! dual-stack socket is portable only in the direction that does not help us.
-//! Binding both explicitly is the same shape libp2p-tcp uses, and it is why
-//! both sockets can share one port number.
+//! Binding both explicitly is the usual shape for a portable dual-stack
+//! listener, and it is why both sockets can share one port number.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
@@ -202,6 +202,23 @@ pub fn port_is_free(port: u16, mode: Ipv6Mode) -> bool {
             .chain()
             .any(|c| c.downcast_ref::<std::io::Error>().is_some_and(in_use)),
     }
+}
+
+/// Serve `app` on every listener, one `axum::serve` each: a web router that
+/// start-up was handed, on the pair [`Bound::into_tokio`] returns. Any listener erroring ends the server, which is what a single
+/// `axum::serve` did.
+pub async fn serve_all(
+    listeners: Vec<tokio::net::TcpListener>,
+    app: axum::Router,
+) -> std::io::Result<()> {
+    use std::future::IntoFuture;
+    futures::future::try_join_all(
+        listeners
+            .into_iter()
+            .map(|l| axum::serve(l, app.clone()).into_future()),
+    )
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]

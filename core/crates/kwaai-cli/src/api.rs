@@ -455,22 +455,6 @@ pub async fn run_api_server(
     println!("      -d '{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello!\"}}]}}'", model_id);
     println!();
 
-    serve_all(listeners, app).await?;
+    kwaai_rpc::net::serve_all(listeners, app).await?;
     Ok(())
-}
-
-/// Run one `axum::serve` per bound listener. Any listener erroring ends the
-/// server, which is what a single `axum::serve` did.
-pub(crate) async fn serve_all(
-    listeners: Vec<tokio::net::TcpListener>,
-    app: axum::Router,
-) -> std::io::Result<()> {
-    use std::future::IntoFuture;
-    futures::future::try_join_all(
-        listeners
-            .into_iter()
-            .map(|l| axum::serve(l, app.clone()).into_future()),
-    )
-    .await
-    .map(|_| ())
 }

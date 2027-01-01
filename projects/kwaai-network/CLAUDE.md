@@ -14,7 +14,7 @@ logic, storage, or identity — it uses them.
 | `kwaai-p2p` | `core/crates/kwaai-p2p/` | libp2p stack, DHT, relay, transport |
 | `kwaai-p2p-daemon` | `core/crates/kwaai-p2p-daemon/` | Long-running p2pd process |
 | `kwaai-hivemind-dht` | `core/crates/kwaai-hivemind-dht/` | Hivemind DHT compatibility layer |
-| `kwaai-rpc` | `core/crates/kwaai-rpc/` | RPC protocol definitions |
+| `kwaai-rpc` | `core/crates/kwaai-rpc/` | Carries gRPC between local programs and the daemon: sockets, token, connections. Knows no domain; keeps the old `kwaai.proto` (`Session`) for existing clients |
 
 CLI entry points in `core/crates/kwaai-cli/src/`:
 - `p2p_cmd.rs` — `kwaainet p2p` subcommands

@@ -191,7 +191,7 @@ pub async fn run(port: u16, inference_url: String, top_k: usize, kb: String) -> 
         let listeners = kwaai_rpc::net::bind_dual_stack(scope, port, ipv6)
             .with_context(|| format!("binding port {port}"))?
             .into_tokio()?;
-        crate::api::serve_all(listeners, app).await?;
+        kwaai_rpc::net::serve_all(listeners, app).await?;
         Ok(())
     }
 }

@@ -1045,7 +1045,7 @@ pub async fn run(args: ShardApiArgs) -> Result<()> {
     println!();
     print_separator();
 
-    crate::api::serve_all(listeners, app).await?;
+    kwaai_rpc::net::serve_all(listeners, app).await?;
     let _ = std::fs::remove_file(crate::shard_cmd::shard_api_port_file());
     Ok(())
 }

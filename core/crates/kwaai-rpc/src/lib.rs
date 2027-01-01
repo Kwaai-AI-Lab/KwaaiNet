@@ -1,32 +1,39 @@
-//! kwaai-rpc — gRPC IPC surface for the `kwaainet` daemon.
+//! Carries gRPC between local programs and the daemon: sockets, token, connections.
 //!
-//! The proto definitions live in [`proto/kwaai.proto`]; this crate just
-//! re-exports the generated tonic code under a stable path so callers don't
-//! have to reach into `tonic::include_proto!` themselves.
+//! It knows no domain. Start-up creates each domain, wraps it in that
+//! domain's gRPC adapter, and hands the resulting `tonic` service to
+//! [`Server`]; a command calls [`connect`] and gives the connection to the
+//! domain's generated client.
 //!
-//! ## Usage (server, inside the daemon)
-//!
-//! ```ignore
-//! use kwaai_rpc::v1::{kwaai_net_server::KwaaiNetServer, KwaaiNetService};
-//! tonic::transport::Server::builder()
-//!     .add_service(KwaaiNetServer::new(MyImpl))
-//!     .serve(addr).await?;
-//! ```
-//!
-//! ## Usage (client, e.g. the Flutter GUI talking over Unix socket)
+//! ## Server, inside the daemon
 //!
 //! ```ignore
-//! use kwaai_rpc::v1::kwaai_net_client::KwaaiNetClient;
-//! let channel = tonic::transport::Endpoint::try_from("http://[::]:8093")?
-//!     .connect().await?;
-//! let token = kwaai_rpc::auth::client_token(&run_dir)?;
-//! let mut client = KwaaiNetClient::with_interceptor(
-//!     channel,
-//!     kwaai_rpc::auth::BearerAuth::new(&token)?,
-//! );
+//! let handle = kwaai_rpc::Server::new(run_dir)
+//!     .tcp_port(port, explicit)
+//!     .add_service(SomeDomainServer::new(domain))
+//!     .spawn()?;
+//! // Serving until `handle` is dropped.
 //! ```
+//!
+//! Every service gets the same token check ([`auth`]). A service or method
+//! that was not added answers `UNIMPLEMENTED`.
+//!
+//! ## Client, a local program
+//!
+//! ```ignore
+//! let conn = kwaai_rpc::connect(&run_dir).await?;      // Error::NotRunning
+//! let mut client = SomeDomainClient::new(conn);
+//! client.call(req).await.map_err(kwaai_rpc::Error::from)?; // Error::NodeTooOld
+//! ```
+//!
+//! ## The one exception
+//!
+//! [`v1`] is the old `Session` service from `proto/kwaai.proto`. It stays here
+//! because existing clients and `gui-protoc` read the file from this path; the
+//! code that answers it lives with the start-up code, in `kwaainet`.
 
-/// Generated protobuf + tonic code for the `kwaai.v1` package.
+/// Generated protobuf + tonic code for the `kwaai.v1` package, the `Session`
+/// service that predates per-domain services.
 ///
 /// Re-exported under `v1` so callers write `kwaai_rpc::v1::ChatMessage`
 /// rather than the (longer, less discoverable) `kwaai_rpc::kwaai::v1::…`
@@ -38,8 +45,20 @@ pub mod v1 {
 /// Bearer-token auth shared by the daemon and its Rust clients.
 pub mod auth;
 
-/// Dual-stack binds for the node's own local servers.
+/// Finding the running node and connecting to it.
+pub mod client;
+
+/// Dual-stack binds for the node's own local servers, and serving web routers
+/// on them.
 pub mod net;
+
+/// Serving the services start-up hands over.
+pub mod server;
+
+pub use client::{connect, Connection, Error};
+pub use server::{
+    port_file, resolve_tcp_port, socket_path, Server, ServerHandle, DEFAULT_TCP_PORT, PORT_ENV,
+};
 
 // Re-export tonic so downstream crates don't have to add their own
 // dependency on the exact tonic version we generated against. This keeps
