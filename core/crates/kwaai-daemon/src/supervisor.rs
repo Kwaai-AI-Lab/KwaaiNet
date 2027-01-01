@@ -483,8 +483,13 @@ async fn supervise(
                 _ = poll.tick(), if !ready => {
                     let w = worker.clone();
                     if tokio::task::spawn_blocking(move || (w.ready)()).await.unwrap_or(false) {
+                        // The count of failures in a row is left alone: it
+                        // is reset, like the backoff, only by a run that
+                        // lasts. A readiness probe can be fooled (another
+                        // process's listener on the worker's port answers
+                        // it), and a worker that exits straight after must
+                        // still count as failing again.
                         ready = true;
-                        failures = 0;
                         last = None;
                         state.set(WorkerState::Running { pid: pid.unwrap_or(0) });
                         info!("{name} is ready");
