@@ -47,6 +47,8 @@ kwaai-trust = { workspace = true }
 # The gRPC service in grpc_server.rs.
 kwaai-rpc = { workspace = true }
 kwaai-config = { workspace = true }
+# The node's own process: PID file, workers, auto-update.
+kwaai-daemon = { workspace = true }
 tonic = { workspace = true }
 async-stream = "0.3"
 tokio-stream = { version = "0.1", features = ["net"] }

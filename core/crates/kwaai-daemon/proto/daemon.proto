@@ -1,0 +1,114 @@
+// The node's own process, for local programs: is it up, what is it running,
+// stop it, and take a changed config.yaml.
+//
+// Served by `kwaainet run-node` beside the other services, behind the same
+// socket and token (kwaai-rpc). It reports the process and its workers only;
+// what the node knows of peers, shards and models is other services' to say.
+//
+// Errors are gRPC status codes. A refused reload is FAILED_PRECONDITION with
+// a google.rpc.ErrorInfo (domain "kwaai.daemon", reason CONFIG_INVALID or
+// CONFIG_UNREADABLE, metadata "path") and, for an invalid file, a
+// google.rpc.BadRequest naming each key and what is wrong with it.
+syntax = "proto3";
+
+package kwaai.daemon.v1;
+
+service Daemon {
+    // Answers as soon as the node's local server is up.
+    rpc Ping(PingRequest) returns (PingReply);
+    // The process and each of its workers.
+    rpc Status(StatusRequest) returns (StatusReply);
+    // Stop the node the way SIGTERM does: unannounce, stop the workers, exit.
+    // Returns once the stop has begun, not once the process has gone.
+    rpc Shutdown(ShutdownRequest) returns (ShutdownReply);
+    // Re-read config.yaml, as SIGHUP does, and start or stop any worker
+    // whose setting changed.
+    rpc ReloadConfig(ReloadConfigRequest) returns (ReloadConfigReply);
+}
+
+message PingRequest {}
+
+message PingReply {
+    // The node's version, e.g. "0.7.7".
+    string version = 1;
+    uint32 pid = 2;
+}
+
+message StatusRequest {}
+
+message StatusReply {
+    uint32 pid = 1;
+    string version = 2;
+    // Unix seconds.
+    uint64 started_at = 3;
+    uint64 uptime_secs = 4;
+    repeated Worker workers = 5;
+    // Keys whose value in config.yaml waits for a restart.
+    repeated string restart_pending = 6;
+}
+
+message Worker {
+    // What it is called in logs and in `kwaainet status`, e.g. "storage serve".
+    string name = 1;
+    WorkerState state = 2;
+    // The worker's process, while there is one.
+    uint32 pid = 3;
+    // OFF: why it is not running. FAILING: what went wrong last.
+    string reason = 4;
+    // FAILING only.
+    FailureKind failure = 5;
+    // FAILING only: consecutive failed starts.
+    uint32 failures = 6;
+    // FAILING only: when the next start is due, in milliseconds from now;
+    // 0 while a start is under way.
+    uint64 retry_in_ms = 7;
+}
+
+enum WorkerState {
+    WORKER_STATE_UNSPECIFIED = 0;
+    // Started and ready.
+    WORKER_STATE_RUNNING = 1;
+    // Config does not turn it on, or something it needs is missing.
+    WORKER_STATE_OFF = 2;
+    // It could not start, or it exited; it is retried with a delay.
+    WORKER_STATE_FAILING = 3;
+    // Started, and not ready yet.
+    WORKER_STATE_STARTING = 4;
+}
+
+enum FailureKind {
+    FAILURE_KIND_UNSPECIFIED = 0;
+    // The process could not be created.
+    FAILURE_KIND_SPAWN = 1;
+    // The process exited; `reason` holds its last log line.
+    FAILURE_KIND_EXITED = 2;
+}
+
+message ShutdownRequest {}
+
+message ShutdownReply {}
+
+message ReloadConfigRequest {}
+
+message ReloadConfigReply {
+    // Keys whose value in the file differs from what the node last read.
+    repeated string changed = 1;
+    // The part of `changed` the node only picks up on a restart.
+    repeated string restart_required = 2;
+    // Every key now waiting for a restart, from this reload or an earlier one.
+    repeated string restart_pending = 3;
+    // Workers this reload started, stopped or restarted.
+    repeated WorkerChange workers = 4;
+}
+
+message WorkerChange {
+    string name = 1;
+    WorkerAction action = 2;
+}
+
+enum WorkerAction {
+    WORKER_ACTION_UNSPECIFIED = 0;
+    WORKER_ACTION_STARTED = 1;
+    WORKER_ACTION_STOPPED = 2;
+    WORKER_ACTION_RESTARTED = 3;
+}
