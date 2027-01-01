@@ -13,6 +13,7 @@ mod config;
 mod daemon;
 mod dht_records;
 mod display;
+mod downloads;
 #[cfg(feature = "rag")]
 mod eval_dump;
 mod grpc_server;
