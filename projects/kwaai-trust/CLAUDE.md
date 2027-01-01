@@ -17,7 +17,7 @@ It does **not** handle P2P transport, inference, or storage.
 keeps the one live reputation store and serves it as the `Trust` gRPC service
 (`proto/trust.proto`: `ListReputation`, `ResetReputation`, each for one peer or all);
 it is the only process that writes `reputation.json`, apart from `shard run` in the
-CLI until R14. With no node running, `reputation list` and `show` read the file and
+CLI until R14. The node saves every 60 s, on every reset and when it stops, so a crash loses at most the last minute. While both write, the last writer wins: `shard run` can write back a peer the node just reset, and the node's next save drops `shard run`'s observations. With no node running, `reputation list` and `show` read the file and
 `reset` says to start the node.
 
 CLI entry points in `core/crates/kwaai-cli/src/` (argument parsing and output only):

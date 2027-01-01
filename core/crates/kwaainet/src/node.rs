@@ -175,17 +175,19 @@ pub async fn run_node(
         &control_ready,
     )
     .await;
+    // What the node observed since the last save, whatever way it stopped,
+    // and before the children's shutdown spends `stop`'s grace period: a
+    // node still stopping when that runs out is killed, unsaved.
+    save_reputation(&trust);
     children.shutdown().await;
-    // What the node observed since the last save, whatever way it stopped.
-    reputation_saver.abort();
-    if let Err(e) = trust.flush() {
-        warn!("could not save the reputation store: {e:#}");
-    }
     let pending_update = node_result?;
 
     daemon_mgr.remove_pid();
     // The successor needs the lock, and our run/ files must go before it writes its own.
     drop(grpc_handle);
+    // Session requests could still record until the server stopped.
+    reputation_saver.abort();
+    save_reputation(&trust);
     drop(instance_lock);
     respawn_after_update(pending_update, overrides);
     info!("KwaaiNet node stopped");
@@ -196,8 +198,16 @@ pub async fn run_node(
 /// observation reaches the Trust service at once and the file within this.
 const REPUTATION_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Save the reputation store now, if it changed; a failure is logged.
+fn save_reputation(trust: &LocalTrust) {
+    if let Err(e) = trust.flush() {
+        warn!("could not save the reputation store: {e:#}");
+    }
+}
+
 /// Save the reputation store every [`REPUTATION_SAVE_INTERVAL`] while it has
-/// changes. Shutdown saves once more after aborting this.
+/// changes. Shutdown saves as soon as the node stops, and once more after
+/// the gRPC server has gone and this is aborted.
 fn spawn_reputation_saver(trust: Arc<LocalTrust>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(REPUTATION_SAVE_INTERVAL);

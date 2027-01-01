@@ -224,13 +224,14 @@ impl ReputationStore {
     /// Write the store to `path`, in the format [`load`](Self::load) reads.
     ///
     /// Written to a temporary file beside it and renamed into place, so a
-    /// reader never sees half a file.
+    /// reader never sees half a file. The temporary name carries the process
+    /// id: the node and `shard run` (until R14) may save at the same moment.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, json).context("write reputation file")?;
         std::fs::rename(&tmp, path).context("replace reputation file")
     }
