@@ -147,6 +147,25 @@ async fn launch_daemon(
     Ok(())
 }
 
+/// Restart the node through launchd or systemd if a service there owns it: a
+/// daemon of our own would lose the instance lock to the service's node.
+/// Returns false, having done nothing, if none does.
+async fn restart_through_service(old_node: Option<u32>) -> Result<bool> {
+    let svc = service::get_service_manager();
+    if !service::owns_node(&*svc, old_node, || DaemonManager::new().home_in_use()) {
+        return Ok(false);
+    }
+    let binary = std::env::current_exe().context("finding own executable")?;
+    let pid = service::restart_node(&*svc, old_node, &binary)
+        .await
+        .context("restarting through the auto-start service")?;
+    print_success(&format!(
+        "Node restarted by its auto-start service (PID {pid})"
+    ));
+    print_separator();
+    Ok(true)
+}
+
 /// Children a pre-supervision binary spawned detached, or that outlived a
 /// SIGKILLed daemon before the parent watch noticed. Normally there are none.
 /// Returns whether it stopped any.
@@ -371,10 +390,20 @@ async fn main() -> Result<()> {
             print_box_header("🛑 Stopping KwaaiNet Node");
             // The daemon stops its own children on the way down. Stopping
             // them first would only have the supervisor restart them.
-            let daemon = mgr.stop_process();
-            if daemon.is_ok() {
-                print_success("KwaaiNet daemon stopped");
-            }
+            let svc = service::get_service_manager();
+            let daemon = if service::owns_node(&*svc, mgr.running_pid(), || mgr.home_in_use()) {
+                service::stop_node(&*svc)?;
+                print_success("KwaaiNet and its auto-start service stopped");
+                print_info("The service starts again at your next login.");
+                print_info("Start it now: kwaainet service restart");
+                Ok(())
+            } else {
+                let daemon = mgr.stop_process();
+                if daemon.is_ok() {
+                    print_success("KwaaiNet daemon stopped");
+                }
+                daemon
+            };
             DaemonManager::remove_start_args();
             // Orphans can outlive the daemon's PID file, so "no daemon" is
             // an error only when there was nothing else to stop either.
@@ -391,19 +420,24 @@ async fn main() -> Result<()> {
             let mgr = DaemonManager::new();
             print_box_header("🔄 Restarting KwaaiNet Node");
 
-            // Daemon first (it takes its children with it), then any orphans
-            // an older binary left behind, so the new daemon's children do
-            // not hit port-in-use guards.
-            let was_running = mgr.is_running();
-            if was_running {
-                mgr.stop_process()?;
-            }
-            stop_orphaned_children(was_running);
-
             // The same instance: config.yaml plus the flags it was started with.
+            // Read before stopping, so a broken file leaves the running node up.
             let overrides = DaemonManager::read_start_args();
             let mut cfg = KwaaiNetConfig::load_or_create()?;
             overrides.apply_to(&mut cfg);
+
+            // Daemon first (it takes its children with it), then any orphans
+            // an older binary left behind, so the new daemon's children do
+            // not hit port-in-use guards.
+            let old_node = mgr.running_pid();
+            if restart_through_service(old_node).await? {
+                return Ok(());
+            }
+            if old_node.is_some() {
+                mgr.stop_process()?;
+            }
+            stop_orphaned_children(old_node.is_some());
+
             launch_daemon(&cfg, &overrides, "restarted").await?;
         }
 
@@ -486,7 +520,7 @@ async fn main() -> Result<()> {
                         println!("  🟢 Storage: Running (PID {}, port {})", storage_pid, port);
                     } else {
                         println!("  🔴 Storage: Not running");
-                        print_info("Restart node: kwaainet stop && kwaainet start --daemon");
+                        print_info("Restart node: kwaainet restart");
                     }
                 }
 
@@ -754,7 +788,11 @@ async fn main() -> Result<()> {
         Command::Reconnect => {
             print_box_header("🔄 P2P Network Reconnection");
             let mgr = DaemonManager::new();
-            if mgr.is_running() {
+            let old_node = mgr.running_pid();
+            if restart_through_service(old_node).await? {
+                return Ok(());
+            }
+            if old_node.is_some() {
                 mgr.stop_process()?;
                 let pid =
                     DaemonManager::spawn_daemon_child(&DaemonManager::read_start_args().to_argv())?;
@@ -885,6 +923,14 @@ async fn main() -> Result<()> {
                     } else if step == updater::NextStep::CheckOnly {
                         print_info("Run 'kwaainet update' (without --check) to install");
                     } else {
+                        // Stopping a node that launchd or systemd owns has the
+                        // old binary back before the new one is downloaded. It
+                        // runs on instead, and the service restarts it after.
+                        let svc = service::get_service_manager();
+                        let node = DaemonManager::new();
+                        let old_node = node.running_pid();
+                        let by_service = service::owns_node(&*svc, old_node, || node.home_in_use());
+
                         // Gracefully stop tracked services so the daemon can
                         // unannounce from DHT before the binary swap.
                         #[cfg(windows)]
@@ -904,7 +950,7 @@ async fn main() -> Result<()> {
                         #[cfg(not(windows))]
                         let daemon_was_running = {
                             let dm = DaemonManager::new();
-                            let running = dm.is_running();
+                            let running = !by_service && dm.is_running();
                             if running {
                                 print_info("Stopping daemon before swap…");
                                 let _ = dm.stop_process();
@@ -912,101 +958,104 @@ async fn main() -> Result<()> {
                             }
                             running
                         };
-                        #[cfg(windows)]
-                        {
-                            let install_dir = std::env::current_exe()
-                                .ok()
-                                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                                .unwrap_or_else(|| {
-                                    dirs::home_dir()
-                                        .map(|h| h.join(".cargo").join("bin"))
-                                        .unwrap_or_default()
-                                });
-
-                            if let Err(e) = checker.install_update(&info.version).await {
-                                if daemon_was_running {
-                                    let _ = std::process::Command::new(
-                                        install_dir.join("kwaainet.exe"),
-                                    )
-                                    .args(DaemonManager::relaunch_args())
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .spawn();
-                                }
-                                print_error(&format!("Update failed: {e:#}"));
-                                print_separator();
-                                return Ok(());
-                            }
-
-                            println!();
-                            if daemon_was_running {
-                                match std::process::Command::new(install_dir.join("kwaainet.exe"))
-                                    .args(DaemonManager::relaunch_args())
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .spawn()
-                                {
-                                    Ok(_) => print_success(&format!(
-                                        "Updated to v{} — daemon restarted with new binary.",
-                                        info.version
-                                    )),
-                                    Err(e) => print_warning(&format!(
-                                        "Updated to v{} but daemon restart failed ({e}).\n  Run: kwaainet start --daemon",
-                                        info.version
-                                    )),
-                                }
-                            } else {
-                                print_success(&format!(
-                                    "Updated to v{}. Run 'kwaainet start --daemon' to start the node.",
-                                    info.version
-                                ));
-                            }
-                        }
-                        #[cfg(not(windows))]
                         let current_bin = updater::current_exe_path()
                             .unwrap_or_else(|| std::path::PathBuf::from("kwaainet"));
-
-                        #[cfg(not(windows))]
-                        let restart_daemon = |label: &str| {
-                            let _ = std::process::Command::new(&current_bin)
-                                .args(DaemonManager::relaunch_args())
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .spawn();
-                            println!("  {label}");
+                        // Before the install replaces a symlink with the binary.
+                        let superseded = current_bin
+                            .canonicalize()
+                            .unwrap_or_else(|_| current_bin.clone());
+                        let outcome = checker.install_update(&info.version).await;
+                        let followed = match &outcome {
+                            Ok(bin) => service::follow_update(&*svc, by_service, &superseded, bin),
+                            Err(_) => Ok(false),
                         };
-
-                        #[cfg(not(windows))]
-                        match checker.install_update(&info.version).await {
-                            Ok(()) => {
-                                println!();
-                                #[cfg(not(windows))]
-                                if daemon_was_running {
-                                    restart_daemon(&format!(
-                                        "✅ Updated to v{} — daemon restarted with new binary.",
+                        let restarted = daemon_was_running.then(|| {
+                            updater::relaunch_after_update(
+                                &outcome,
+                                &current_bin,
+                                &DaemonManager::relaunch_args(),
+                            )
+                        });
+                        println!();
+                        match &followed {
+                            Ok(false) => {}
+                            Ok(true) => print_info("The auto-start service now starts the new binary."),
+                            Err(e) => print_warning(&format!(
+                                "The auto-start service still starts the old version: {e:#}.\n  Edit its file to start the new binary, then run 'kwaainet service restart'."
+                            )),
+                        }
+                        match outcome {
+                            Ok(installed) => {
+                                let stale = updater::stale_binary_warning(&current_bin, &installed);
+                                let flags = service::flags_in_the_way(&*svc, old_node);
+                                // A bare `kwaainet` can still be the old copy.
+                                let command = match stale {
+                                    Some(_) => installed.display().to_string(),
+                                    None => "kwaainet".to_string(),
+                                };
+                                match restarted {
+                                    None if by_service && followed.is_err() => {
+                                        print_warning(&format!(
+                                            "v{} is installed, but the node was not restarted.",
+                                            info.version
+                                        ))
+                                    }
+                                    None if by_service && flags.is_some() => {
+                                        print_warning(&format!(
+                                            "v{} is installed, but the running node is still the old version: {}.",
+                                            info.version,
+                                            flags.unwrap_or_default()
+                                        ))
+                                    }
+                                    None if by_service => {
+                                        match service::restart_updated_node(
+                                            &*svc, old_node, &installed,
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => print_success(&format!(
+                                                "Updated to v{} — the service is running it from {}.",
+                                                info.version,
+                                                installed.display()
+                                            )),
+                                            Err(e) => print_warning(&format!(
+                                                "v{} is installed, but the service restart failed: {e:#}.\n  Check: {command} logs\n  Run:   {command} service restart",
+                                                info.version
+                                            )),
+                                        }
+                                    }
+                                    None => print_success(&format!(
+                                        "Updated to v{}. Run '{command} start --daemon' to start the node.",
                                         info.version
-                                    ));
-                                } else {
-                                    print_success(&format!(
-                                        "Updated to v{}. Run 'kwaainet start --daemon' to start the node.",
+                                    )),
+                                    Some(Ok(_)) => print_success(&format!(
+                                        "Updated to v{} — restarting the daemon from {}.",
+                                        info.version,
+                                        installed.display()
+                                    )),
+                                    Some(Err(e)) => print_warning(&format!(
+                                        "Updated to v{} but daemon restart failed ({e}).\n  Run: {command} start --daemon",
                                         info.version
-                                    ));
+                                    )),
+                                }
+                                if let Some(stale) = stale {
+                                    print_warning(&stale);
                                 }
                             }
                             Err(e) => {
-                                println!();
-                                print_error(&format!("Update failed: {e}"));
-                                // Restart daemon with the EXISTING binary — the install was
-                                // aborted (e.g. CUDA archive not yet published), so the binary
-                                // on disk is unchanged and safe to run.
-                                #[cfg(not(windows))]
-                                if daemon_was_running {
-                                    restart_daemon(
-                                        "Restarting daemon with existing binary — GPU inference preserved.",
-                                    );
+                                print_error(&format!("Update failed: {e:#}"));
+                                match restarted {
+                                    None if by_service => {
+                                        print_info("The node was not stopped.")
+                                    }
+                                    None => {}
+                                    Some(Ok(_)) => print_info(&format!(
+                                        "Restarting the daemon from {}.",
+                                        current_bin.display()
+                                    )),
+                                    Some(Err(e)) => print_warning(&format!(
+                                        "Daemon restart failed ({e}).\n  Run: kwaainet start --daemon"
+                                    )),
                                 }
                             }
                         }

@@ -178,9 +178,9 @@ impl P2PClient {
             }
             #[cfg(not(unix))]
             {
-                return Err(Error::Connection(
+                Err(Error::Connection(
                     "Unix sockets not supported on this platform".to_string(),
-                ));
+                ))
             }
         } else {
             Err(Error::Connection(format!(

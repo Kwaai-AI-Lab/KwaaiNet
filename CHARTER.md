@@ -291,10 +291,13 @@ everyone, add it to CLAUDE.md. Where it is about how we work, add it here.
 - **Working:** one thread at a time (9). Verify before claiming (1). Ask before
   any action on shared or outward-facing systems.
 - **Closing ("wrap up"):**
-  1. Write `projects/kwaai-platform/plans/Session-YYYY-MM-DD-handoff.md`: state
-     left behind, what was done, open decisions, lessons.
+  1. Write the hand-off: state left behind, what was done, open decisions,
+     lessons. This repository is public, so choose its home by content (21):
+     - Public work: `projects/kwaai-platform/plans/Session-YYYY-MM-DD-handoff.md`.
+     - Private work: the private repository it belongs to, or private memory.
+       If a session did both, the public hand-off leaves the private part out.
   2. Fold the lessons into this charter: merge with existing principles rather
-     than append.
+     than append. A lesson that would reveal private work stays with that work.
   3. Move durable results out of scratch space.
 
 ## Trust

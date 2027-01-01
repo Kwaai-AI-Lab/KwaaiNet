@@ -3,7 +3,7 @@
 //! Handles PID files, lock files, status files, start/stop/restart,
 //! and process health queries via sysinfo.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -74,6 +74,11 @@ impl DaemonManager {
         let _ = std::fs::remove_file(&self.pid_file);
     }
 
+    /// The PID of the node that is running, if one is.
+    pub fn running_pid(&self) -> Option<u32> {
+        self.read_pid().filter(|_| self.is_running())
+    }
+
     /// Signal the running daemon to re-read config and re-announce its block
     /// range to DHT.  Called by `shard serve` after updating config.yaml.
     ///
@@ -123,7 +128,7 @@ impl DaemonManager {
         match flock(file.as_raw_fd(), FlockArg::LockExclusiveNonblock) {
             Ok(()) => Ok(Some(file)),
             Err(nix::errno::Errno::EWOULDBLOCK) => Ok(None),
-            Err(e) => bail!("flock: {}", e),
+            Err(e) => anyhow::bail!("flock: {}", e),
         }
     }
 
@@ -219,6 +224,11 @@ impl DaemonManager {
     }
 
     // -----------------------------------------------------------------------
+    /// Does a node hold this home's lock? Still right when its PID file is gone.
+    pub fn home_in_use(&self) -> bool {
+        matches!(self.acquire_instance_lock(), Ok(None))
+    }
+
     // Stop
     // -----------------------------------------------------------------------
 
@@ -229,7 +239,8 @@ impl DaemonManager {
         let pid = self.read_pid().context("No daemon is running")?;
         info!("Stopping daemon PID {}", pid);
         stop_pid(pid, NODE_STOP_GRACE);
-        self.remove_pid();
+        // Another node may have started, and written its own PID, meanwhile.
+        remove_pid_file_if_ours(&self.pid_file, pid);
         Ok(())
     }
 
@@ -587,6 +598,49 @@ mod own_pid_file_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod stop_process_tests {
+    use super::*;
+
+    /// Under launchd the next node is up, and has written its PID, before
+    /// `stop_process` is done with the last one. Removing that hid a running
+    /// node from `status` and `stop`.
+    #[test]
+    fn stopping_a_node_keeps_the_next_ones_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DaemonManager {
+            pid_file: dir.path().join("kwaainet.pid"),
+            lock_file: dir.path().join("kwaainet.lock"),
+            status_file: dir.path().join("kwaainet.status"),
+        };
+        let ready = dir.path().join("ready");
+        for successor in [None, Some(4_000_000)] {
+            let on_term = match successor {
+                Some(pid) => format!("echo {pid} > '{}'; exit", mgr.pid_file.display()),
+                None => "exit".to_string(),
+            };
+            let mut node = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "trap \"{on_term}\" TERM; : > '{}'; while :; do sleep 0.1; done",
+                    ready.display()
+                ))
+                .spawn()
+                .unwrap();
+            mgr.write_pid(node.id()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !ready.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::remove_file(&ready).expect("the node never started");
+
+            mgr.stop_process().unwrap();
+            let _ = node.wait(); // already reaped by stop_process
+            assert_eq!(mgr.read_pid(), successor);
+        }
+    }
+}
+
 #[cfg(test)]
 mod instance_lock_tests {
     use super::*;
@@ -608,10 +662,16 @@ mod instance_lock_tests {
             "a held lock refuses a second node"
         );
         drop(first);
-        assert!(
-            mgr().acquire_instance_lock().unwrap().is_some(),
-            "dropping the holder frees it"
-        );
+        // A process another test is starting holds a copy of the lock until it
+        // execs, so the release can take a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mgr().acquire_instance_lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dropping the holder frees it"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
