@@ -180,12 +180,15 @@ impl Workers for NodeWorkers {
     }
 }
 
-/// Whether the storage API answers on its local port.
+/// Whether the storage API answers on its local port. The port is the one
+/// `storage serve` read when it started: the file's, as the node last checked
+/// it, which may differ from the running copy until a restart.
 fn storage_api_answers() -> bool {
-    let port = KwaaiNetConfig::load()
-        .ok()
-        .and_then(|c| c.vpk_local_port)
-        .unwrap_or(7432);
+    let file = match crate::config::store::installed() {
+        Some(store) => Some(store.file()),
+        None => KwaaiNetConfig::load().ok(),
+    };
+    let port = file.and_then(|c| c.vpk_local_port).unwrap_or(7432);
     let probe = std::time::Duration::from_millis(300);
     [
         std::net::IpAddr::from([127, 0, 0, 1]),
