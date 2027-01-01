@@ -12,8 +12,8 @@ use kwaai_rpc::tonic::{self, service::interceptor::InterceptedService, transport
 use kwaai_rpc::v1::error::Code as ErrorCode;
 use kwaai_rpc::v1::media_worker_client::MediaWorkerClient;
 use kwaai_rpc::v1::{
-    media_chunk, server_frame, worker_in, worker_out, MediaOpen, MediaStatus, MediaStatusRequest,
-    ServerFrame, WorkerIn, WorkerOut,
+    media_chunk, media_open, server_frame, worker_in, worker_out, MediaOpen, MediaStatus,
+    MediaStatusRequest, ServerFrame, WorkerIn, WorkerOut,
 };
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tonic::Status;
@@ -22,8 +22,11 @@ use crate::grpc_server::{done_frame, error_frame};
 
 /// Frames queued for the worker per op: ~6 s of 100 ms microphone chunks.
 const INPUT_QUEUE: usize = 64;
+/// Text is not live: a whole reply may arrive while the voice still loads.
+const TEXT_QUEUE: usize = 4096;
 /// Largest payload one `media_chunk` may carry: 2 s of 16 kHz mono s16.
-/// With both queues full that bounds an op's buffered input near 8 MiB.
+/// With both queues full that bounds an op's buffered input near 8 MiB;
+/// only an audio op, with the shorter queue, is given chunks.
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 /// Text one TTS op may be given in all, across its `media_text` frames.
 const MAX_TTS_TEXT_BYTES: usize = 256 * 1024;
@@ -56,6 +59,11 @@ impl Op {
             ended: false,
             text_bytes: 0,
         }
+    }
+
+    /// A TTS op: its queue holds text, which may arrive faster than real time.
+    fn takes_text(&self) -> bool {
+        self.input.max_capacity() == TEXT_QUEUE
     }
 
     fn abort(&mut self, code: ErrorCode, msg: String) {
@@ -124,9 +132,16 @@ fn reply(id: u64, out: WorkerOut) -> Option<ServerFrame> {
     })
 }
 
+fn queue_len(open: &MediaOpen) -> usize {
+    match open.task {
+        Some(media_open::Task::Tts(_)) => TEXT_QUEUE,
+        _ => INPUT_QUEUE,
+    }
+}
+
 /// `media_open`: starts the op; replies flow until Done or Error.
 pub async fn open(id: u64, open: MediaOpen, ops: MediaOps, out_tx: OutTx, cancels: Cancels) {
-    let (input, rx) = mpsc::channel(INPUT_QUEUE);
+    let (input, rx) = mpsc::channel(queue_len(&open));
     let (abort, mut abort_rx) = oneshot::channel();
     let refused = {
         let mut map = ops.0.lock().await;
@@ -218,6 +233,15 @@ pub async fn route(id: u64, body: worker_in::Body, ops: &MediaOps) {
         return;
     };
     let (end, too_big) = match &body {
+        // A text op's queue is long enough that chunks in it would escape
+        // the bound below; the worker refuses them on a TTS op anyway.
+        worker_in::Body::Chunk(_) if op.takes_text() => {
+            op.abort(
+                ErrorCode::InvalidArgument,
+                "text-to-speech takes media_text, not media_chunk".into(),
+            );
+            return;
+        }
         worker_in::Body::Chunk(c) => {
             let bytes = match &c.payload {
                 Some(media_chunk::Payload::Data(d)) => d.len(),
@@ -246,7 +270,10 @@ pub async fn route(id: u64, body: worker_in::Body, ops: &MediaOps) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => op.abort(
             ErrorCode::InvalidArgument,
-            format!("media input overran the {INPUT_QUEUE}-chunk queue: the engine is slower than real time"),
+            format!(
+                "media input overran the {}-message queue: the engine is slower than real time",
+                op.input.max_capacity()
+            ),
         ),
         // The op is ending; its task reports how.
         Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -314,7 +341,30 @@ pub async fn end_session(ops: &MediaOps) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kwaai_rpc::v1::MediaChunk;
+    use kwaai_rpc::v1::{MediaChunk, SttTask, TtsTask};
+
+    #[test]
+    fn only_live_audio_is_held_to_real_time() {
+        let open = |task| MediaOpen { task: Some(task) };
+        let stt = open(media_open::Task::Stt(SttTask::default()));
+        let tts = open(media_open::Task::Tts(TtsTask::default()));
+        assert_eq!(queue_len(&stt), INPUT_QUEUE);
+        assert_eq!(queue_len(&tts), TEXT_QUEUE);
+    }
+
+    #[tokio::test]
+    async fn a_text_op_refuses_chunks_before_queueing_them() {
+        let ops = MediaOps::default();
+        let (input, mut queue) = mpsc::channel(TEXT_QUEUE);
+        let (abort, mut abort_rx) = oneshot::channel();
+        ops.0.lock().await.insert(9, Op::new(input, abort));
+
+        route(9, worker_in::Body::Chunk(MediaChunk::default()), &ops).await;
+        let (code, msg) = abort_rx.try_recv().expect("a chunk aborts a text op");
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        assert!(msg.contains("media_text"), "{msg}");
+        assert!(queue.try_recv().is_err(), "the chunk was not queued");
+    }
 
     #[tokio::test]
     async fn input_past_the_queue_aborts_the_op() {
