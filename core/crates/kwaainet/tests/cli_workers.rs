@@ -18,6 +18,9 @@ const SHUTDOWN: Duration = Duration::from_secs(20);
 const WORKER: &str = "storage serve";
 const RUNNING: &str = "KwaaiNet node running";
 const RUN_FILES: [&str; 3] = ["run/kwaainet.grpc", "run/kwaai.sock", "ctl.sock"];
+/// What the node logs when `stop` reaches it through `Daemon.Shutdown`; the
+/// signal fallback prints the same "stopped" line, so only this tells them apart.
+const SHUTDOWN_LOGGED: &str = "Shutdown requested over the Daemon service";
 
 /// As the product decides it: an unreaped zombie is not alive.
 fn alive(pid: u32) -> bool {
@@ -153,6 +156,25 @@ fn node_pid(reaper: &Reaper) -> u32 {
     reaper.node.as_ref().unwrap().id()
 }
 
+/// `kwaainet stop`, asserting the node went and was asked over the `Daemon`
+/// service rather than signalled.
+fn stop_over_the_daemon_service(home: &Home, reaper: &mut Reaper) {
+    home.run(&["stop"])
+        .ok()
+        .stdout_has("KwaaiNet daemon stopped");
+    let mut child = reaper.node.take().unwrap();
+    assert!(
+        wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
+        "the node outlived stop; log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
+    assert!(
+        home.read("logs/kwaainet.log").contains(SHUTDOWN_LOGGED),
+        "stop did not go through Daemon.Shutdown; log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
+}
+
 #[test]
 fn contribute_storage_on_and_off_starts_and_stops_the_worker_without_a_restart() {
     let home = Home::sealed();
@@ -205,15 +227,7 @@ fn contribute_storage_on_and_off_starts_and_stops_the_worker_without_a_restart()
         "flags stay out of config"
     );
 
-    home.run(&["stop"])
-        .ok()
-        .stdout_has("KwaaiNet daemon stopped");
-    let mut child = reaper.node.take().unwrap();
-    assert!(wait_for(SHUTDOWN, || child
-        .try_wait()
-        .ok()
-        .flatten()
-        .is_some()));
+    stop_over_the_daemon_service(&home, &mut reaper);
 }
 
 #[test]
@@ -256,15 +270,7 @@ fn a_worker_whose_port_is_taken_is_retried_and_the_node_stays_up() {
     reaper.workers.push(w["pid"].as_u64().unwrap() as u32);
     assert_eq!(home.recorded_pid(), Some(node), "the same node throughout");
 
-    home.run(&["stop"])
-        .ok()
-        .stdout_has("KwaaiNet daemon stopped");
-    let mut child = reaper.node.take().unwrap();
-    assert!(wait_for(SHUTDOWN, || child
-        .try_wait()
-        .ok()
-        .flatten()
-        .is_some()));
+    stop_over_the_daemon_service(&home, &mut reaper);
 }
 
 #[test]
@@ -311,5 +317,41 @@ fn a_killed_node_ends_its_workers_and_a_second_start_is_refused_while_it_runs() 
     assert!(
         wait_for(SHUTDOWN, || !alive(pid)),
         "{WORKER} (PID {pid}) outlived its killed node"
+    );
+}
+
+/// With the PID file gone there is nothing to signal, but the node still
+/// holds the home and answers: `stop` asks it to stop, and never mistakes its
+/// own supervised worker for an orphan.
+#[test]
+fn stop_without_a_pid_file_asks_the_node_and_leaves_its_workers_to_it() {
+    let home = Home::sealed();
+    let port = free_port();
+    let mut reaper = node_with_storage(&home, port);
+
+    home.run(&["config", "set", "contribute.storage", "true"])
+        .ok();
+    let w = wait_worker(&home, "running", |w| w["state"] == "running");
+    let pid = w["pid"].as_u64().unwrap() as u32;
+    reaper.workers.push(pid);
+
+    std::fs::remove_file(home.pid_file()).expect("remove run/kwaainet.pid");
+    let out = home.run(&["stop"]);
+    assert!(
+        !out.stdout.contains("Orphaned"),
+        "stop called the node's own worker an orphan:\n{}",
+        out.stdout
+    );
+    let _ = out.ok().stdout_has("KwaaiNet daemon stopped");
+    let mut child = reaper.node.take().unwrap();
+    assert!(
+        wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
+        "the node outlived stop; log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
+    assert!(home.read("logs/kwaainet.log").contains(SHUTDOWN_LOGGED));
+    assert!(
+        wait_for(SHUTDOWN, || !alive(pid)),
+        "{WORKER} outlived its node"
     );
 }

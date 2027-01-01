@@ -20,6 +20,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -178,6 +179,10 @@ pub struct WorkerChange {
 /// too (a closed channel reads as a stop); nothing then waits for them to go.
 pub struct Supervisor {
     slots: Mutex<Vec<Slot>>,
+    /// Set by [`Supervisor::shutdown`], read and written only under `slots`:
+    /// the node's gRPC server still serves while it waits for its workers to
+    /// stop, and a reload in that window must not start them again.
+    closed: AtomicBool,
 }
 
 struct Slot {
@@ -215,6 +220,7 @@ impl Supervisor {
             .collect();
         Self {
             slots: Mutex::new(slots),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -225,10 +231,14 @@ impl Supervisor {
 
     /// Decide every worker again under `cfg`: start what should run and does
     /// not, stop what runs and should not, and restart what runs if `changed`
-    /// holds one of its settings. Returns what it did. Needs a tokio runtime.
+    /// holds one of its settings. Returns what it did. Does nothing once
+    /// [`Supervisor::shutdown`] has begun. Needs a tokio runtime.
     pub fn reconcile(&self, cfg: &KwaaiNetConfig, changed: &[String]) -> Vec<WorkerChange> {
         let mut out = Vec::new();
         let mut slots = lock(&self.slots);
+        if self.closed.load(Ordering::SeqCst) {
+            return out;
+        }
         for slot in slots.iter_mut() {
             slot.stopping.retain(|t| !t.is_finished());
             let name = slot.worker.name;
@@ -286,14 +296,19 @@ impl Supervisor {
     }
 
     /// Terminate every worker (lifeline, SIGTERM, then kill after a grace
-    /// period) and wait for them to go.
+    /// period) and wait for them to go. No worker starts again afterwards.
     pub async fn shutdown(&self) {
         let tasks: Vec<JoinHandle<()>> = {
             let mut slots = lock(&self.slots);
+            self.closed.store(true, Ordering::SeqCst);
             slots
                 .iter_mut()
                 .flat_map(|slot| {
                     slot.halt();
+                    // After the stop is sent, so the task cannot overwrite it.
+                    *lock(&slot.state) = WorkerState::Off {
+                        reason: "the node is stopping".into(),
+                    };
                     std::mem::take(&mut slot.stopping)
                 })
                 .collect()

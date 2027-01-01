@@ -415,6 +415,34 @@ async fn stopping_the_node_ends_its_workers() {
     );
 }
 
+/// The gRPC server still serves while the node awaits its workers' stop, so a
+/// `config set` can reload in that window. It must not start them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_after_the_workers_stop_starts_none_again() {
+    let node = Node::start(&OneWorker::serving("storage serve", "closed.log"));
+    let data = node.path.with_file_name("store-closed");
+    node.write(&with_storage(true, &data.display().to_string()));
+    node.control.reload().unwrap();
+    let pid = node.running_pid().await;
+    node.control.stop_workers().await;
+    assert!(gone(pid, Duration::from_secs(20)).await);
+
+    let other = node.path.with_file_name("store-closed-b");
+    node.write(&with_storage(true, &other.display().to_string()));
+    let r = node.control.reload().expect("a valid file still reloads");
+    assert!(
+        r.workers.is_empty(),
+        "a stopped node started a worker: {r:?}"
+    );
+    // Long enough for a launched worker to be spawned and reported.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        matches!(node.worker(), WorkerState::Off { .. }),
+        "a stopped node lists its worker as off: {:?}",
+        node.worker()
+    );
+}
+
 /// The reload result, and a refused reload's reason, over the `Daemon`
 /// service: what `config set` on a running node prints from.
 #[tokio::test(flavor = "multi_thread")]

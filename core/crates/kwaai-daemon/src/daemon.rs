@@ -259,6 +259,19 @@ impl DaemonManager {
         true
     }
 
+    /// After a node with no PID file was asked to stop: wait up to `grace`
+    /// for it to let go of this home's lock. Returns whether it did.
+    pub fn wait_for_home_release(&self, grace: Duration) -> bool {
+        let deadline = std::time::Instant::now() + grace;
+        while self.home_in_use() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        true
+    }
+
     // -----------------------------------------------------------------------
     // Daemonize
     // -----------------------------------------------------------------------
@@ -662,6 +675,85 @@ mod stop_process_tests {
             let _ = node.wait(); // already reaped by stop_process
             assert_eq!(mgr.read_pid(), successor);
         }
+    }
+
+    fn manager(dir: &std::path::Path) -> DaemonManager {
+        DaemonManager {
+            pid_file: dir.join("kwaainet.pid"),
+            lock_file: dir.join("kwaainet.lock"),
+            status_file: dir.join("kwaainet.status"),
+        }
+    }
+
+    /// A node that accepted `Daemon.Shutdown` but has not gone: `stop` must
+    /// see it is still there and fall back, with its PID file kept.
+    #[test]
+    fn waiting_on_a_live_node_gives_up_after_the_grace_and_keeps_its_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(dir.path());
+        let mut node = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        mgr.write_pid(node.id()).unwrap();
+
+        let asked = std::time::Instant::now();
+        assert!(!mgr.wait_for_exit(node.id(), Duration::from_millis(600)));
+        assert!(
+            asked.elapsed() >= Duration::from_millis(600),
+            "waited the grace"
+        );
+        assert_eq!(
+            mgr.read_pid(),
+            Some(node.id()),
+            "a live node keeps its file"
+        );
+
+        let _ = node.kill();
+        let _ = node.wait();
+    }
+
+    /// A node that went: its PID file goes with it, but never a successor's.
+    #[test]
+    fn waiting_on_an_exited_node_removes_only_a_pid_file_that_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(dir.path());
+        let mut node = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = node.id();
+        node.wait().unwrap();
+
+        mgr.write_pid(pid).unwrap();
+        assert!(mgr.wait_for_exit(pid, Duration::from_secs(5)));
+        assert_eq!(mgr.read_pid(), None, "its own PID file is removed");
+
+        mgr.write_pid(4_000_000).unwrap();
+        assert!(mgr.wait_for_exit(pid, Duration::from_secs(5)));
+        assert_eq!(mgr.read_pid(), Some(4_000_000), "a successor's is kept");
+    }
+
+    /// With no PID file to go by, the home's lock is how `stop` knows the
+    /// node went.
+    #[test]
+    fn waiting_for_the_home_follows_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(dir.path());
+        assert!(
+            mgr.wait_for_home_release(Duration::from_millis(100)),
+            "a free home"
+        );
+
+        let held = mgr.acquire_instance_lock().unwrap().expect("take the lock");
+        // A second open file description, as another process would have.
+        assert!(!manager(dir.path()).wait_for_home_release(Duration::from_millis(600)));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(manager(dir.path()).wait_for_home_release(Duration::from_secs(10)));
+        release.join().unwrap();
     }
 }
 
