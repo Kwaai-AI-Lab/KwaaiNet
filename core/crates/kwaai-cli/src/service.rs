@@ -3,6 +3,9 @@
 //! macOS: launchd plist at ~/Library/LaunchAgents/ai.kwaai.kwaainet.plist
 //! Linux: systemd user unit at ~/.config/systemd/user/kwaainet.service
 
+// Windows has only the stub manager, which needs none of the imports.
+#![cfg_attr(windows, allow(unused_imports))]
+
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use tracing::info;

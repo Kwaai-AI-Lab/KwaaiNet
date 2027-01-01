@@ -16,7 +16,7 @@
 //! Use `mux://PEER_ID` in `--inference-urls` to activate.
 
 use anyhow::{Context, Result};
-use kwaai_p2p_daemon::{P2PClient, P2PStream, DEFAULT_SOCKET_NAME};
+use kwaai_p2p_daemon::{P2PClient, P2PStream};
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -500,12 +500,7 @@ impl InferenceMuxClient {
     /// comment (only a transport-level failure trips it; a healthy
     /// `Denied*` answer does not).
     pub async fn connect(peer_id: PeerId, breaker: Arc<CircuitBreaker>) -> Result<Arc<Self>> {
-        let sock =
-            std::env::var("KWAAINET_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_NAME.to_string());
-        #[cfg(unix)]
-        let addr = format!("/unix/{sock}");
-        #[cfg(not(unix))]
-        let addr = "/ip4/127.0.0.1/tcp/5005".to_string();
+        let addr = crate::shard_cmd::daemon_socket();
 
         let p2p = P2PClient::connect(&addr)
             .await

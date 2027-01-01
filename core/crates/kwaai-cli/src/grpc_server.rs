@@ -42,7 +42,6 @@ use kwaai_p2p::{
     NetworkHandle,
 };
 use kwaai_rpc::auth::RequireBearer;
-use kwaai_rpc::tonic::service::interceptor::InterceptedService;
 use kwaai_rpc::v1::{
     client_frame,
     error::Code as ErrorCode,
@@ -3633,7 +3632,11 @@ pub fn grpc_token_file() -> PathBuf {
 }
 
 /// The service as both transports serve it: every RPC needs the token.
-type AuthedService = InterceptedService<KwaaiNetServer<KwaaiNetService>, RequireBearer>;
+#[cfg(unix)] // only `serve_unix` has to name it
+type AuthedService = kwaai_rpc::tonic::service::interceptor::InterceptedService<
+    KwaaiNetServer<KwaaiNetService>,
+    RequireBearer,
+>;
 
 /// Resolve the TCP port: explicit request, then [`GRPC_PORT_ENV`], then the
 /// `grpc_port` config key, then the default. The env var sits above the file
@@ -4025,7 +4028,10 @@ mod tests {
     async fn authed_client(
         port: u16,
     ) -> kwaai_rpc::v1::kwaai_net_client::KwaaiNetClient<
-        InterceptedService<tonic::transport::Channel, kwaai_rpc::auth::BearerAuth>,
+        kwaai_rpc::tonic::service::interceptor::InterceptedService<
+            tonic::transport::Channel,
+            kwaai_rpc::auth::BearerAuth,
+        >,
     > {
         let token = kwaai_rpc::auth::read_token_file(&grpc_token_file()).expect("token file");
         let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
