@@ -16,12 +16,21 @@ pub async fn run(args: StorageArgs) -> Result<()> {
             capacity_gb,
             port,
             data_dir,
-        } => init(capacity_gb, port, data_dir).await,
+        } => {
+            init(capacity_gb, port, data_dir).await?;
+            // A running node starts its storage worker now.
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
         StorageAction::Status => status().await,
         StorageAction::Serve => serve().await,
         StorageAction::Start => start(),
         StorageAction::Stop => stop(),
-        StorageAction::Destroy { yes } => destroy(yes),
+        StorageAction::Destroy { yes } => {
+            destroy(yes)?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
     }
 }
 
@@ -195,9 +204,17 @@ async fn serve() -> Result<()> {
     let capacity_gb = storage.capacity_gb;
 
     let mgr = crate::daemon::StorageApiManager::new();
-    if mgr.is_running()
-        || crate::config_ext::port_in_use(vpk_port, crate::config_ext::listener_ipv6(cfg.ipv6()))
-    {
+    let port_taken =
+        crate::config_ext::port_in_use(vpk_port, crate::config_ext::listener_ipv6(cfg.ipv6()));
+    // Under the supervisor a port it cannot have is a failure, not a server
+    // already up: exit non-zero with the reason, which the node shows in
+    // `kwaainet status` while it retries.
+    if port_taken && crate::supervisor::is_supervised() {
+        anyhow::bail!(
+            "Storage API port {vpk_port} is already in use; free it or set vpk_local_port"
+        );
+    }
+    if mgr.is_running() || port_taken {
         print_warning(&format!(
             "Storage API is already running on port {}.",
             vpk_port

@@ -91,6 +91,26 @@ async fn restart_through_service(old_node: Option<u32>) -> Result<bool> {
     Ok(true)
 }
 
+/// Stop a plain daemon (not a service's): `Daemon.Shutdown` first, the same
+/// clean stop SIGTERM gives and the only one Windows has, then today's
+/// signal or kill if the node cannot be asked or does not go in time.
+async fn stop_daemon(mgr: &DaemonManager) -> Result<()> {
+    if let Some(pid) = mgr.running_pid() {
+        match crate::node_control::shutdown().await {
+            Ok(()) => {
+                if mgr.wait_for_exit(pid, crate::daemon::NODE_STOP_GRACE) {
+                    return Ok(());
+                }
+                print_warning("The node did not stop in time after being asked to — stopping it");
+            }
+            // An older node, or one whose local server is not up: stop it
+            // the way `stop` always has.
+            Err(e) => tracing::debug!("Daemon.Shutdown unavailable ({e}); signalling"),
+        }
+    }
+    mgr.stop_process()
+}
+
 /// Children a pre-supervision binary spawned detached, or that outlived a
 /// SIGKILLed daemon before the parent watch noticed. Normally there are none.
 /// Returns whether it stopped any.
@@ -326,7 +346,7 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                 print_info("Start it now: kwaainet service restart");
                 Ok(())
             } else {
-                let daemon = mgr.stop_process();
+                let daemon = stop_daemon(&mgr).await;
                 if daemon.is_ok() {
                     print_success("KwaaiNet daemon stopped");
                 }
@@ -378,6 +398,13 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
             let shard_mgr = ShardManager::new();
             let shard_running = shard_mgr.is_running();
             let shard_pid = shard_mgr.read_pid();
+            // The node's own account of its workers; an older node, or one
+            // whose local server is not up yet, leaves the PID-file view.
+            let daemon = if status.running {
+                Some(crate::node_control::status().await)
+            } else {
+                None
+            };
 
             if args.json {
                 #[derive(serde::Serialize)]
@@ -389,7 +416,16 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                     memory_mb: Option<f64>,
                     shard_running: bool,
                     shard_pid: Option<u32>,
+                    /// Absent when no node answers the `Daemon` service.
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    workers: Option<Vec<crate::node_control::WorkerJson>>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    restart_pending: Option<Vec<String>>,
                 }
+                let answered = match &daemon {
+                    Some(Ok(d)) => Some(d),
+                    _ => None,
+                };
                 let out = StatusJson {
                     running: status.running,
                     pid: status.pid,
@@ -398,6 +434,8 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                     memory_mb: status.memory_mb,
                     shard_running,
                     shard_pid,
+                    workers: answered.map(crate::node_control::workers_json),
+                    restart_pending: answered.map(|d| d.restart_pending.clone()),
                 };
                 println!("{}", serde_json::to_string(&out).unwrap_or_default());
             } else {
@@ -429,26 +467,38 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                 }
 
                 println!();
-                if shard_running {
-                    println!("  🟢 Shard:   Running (PID {})", shard_pid.unwrap_or(0));
-                } else {
-                    println!("  ⚫ Shard:   Not running");
-                    print_info("Block-shard serving is opt-in — enable with: kwaainet start --daemon --shard");
-                    print_info("Or persist it: kwaainet config set contribute.shards true");
-                }
+                match &daemon {
+                    Some(Ok(d)) => crate::node_control::print_workers(d),
+                    other => {
+                        if let Some(Err(e @ kwaai_rpc::Error::NodeTooOld)) = other {
+                            print_info(&e.to_string());
+                            println!();
+                        }
+                        if shard_running {
+                            println!("  🟢 Shard:   Running (PID {})", shard_pid.unwrap_or(0));
+                        } else {
+                            println!("  ⚫ Shard:   Not running");
+                            print_info("Block-shard serving is opt-in — enable with: kwaainet start --daemon --shard");
+                            print_info("Or persist it: kwaainet config set contribute.shards true");
+                        }
 
-                // Show storage API status (only when storage is configured)
-                let storage_mgr = StorageApiManager::new();
-                let cfg = KwaaiNetConfig::load_or_create().unwrap_or_default();
-                if cfg.storage.is_some() {
-                    println!();
-                    if storage_mgr.is_running() {
-                        let storage_pid = storage_mgr.read_pid().unwrap_or(0);
-                        let port = cfg.vpk_local_port.unwrap_or(7432);
-                        println!("  🟢 Storage: Running (PID {}, port {})", storage_pid, port);
-                    } else {
-                        println!("  🔴 Storage: Not running");
-                        print_info("Restart node: kwaainet restart");
+                        // Show storage API status (only when storage is configured)
+                        let storage_mgr = StorageApiManager::new();
+                        let cfg = KwaaiNetConfig::load_or_create().unwrap_or_default();
+                        if cfg.storage.is_some() {
+                            println!();
+                            if storage_mgr.is_running() {
+                                let storage_pid = storage_mgr.read_pid().unwrap_or(0);
+                                let port = cfg.vpk_local_port.unwrap_or(7432);
+                                println!(
+                                    "  🟢 Storage: Running (PID {}, port {})",
+                                    storage_pid, port
+                                );
+                            } else {
+                                println!("  🔴 Storage: Not running");
+                                print_info("Restart node: kwaainet restart");
+                            }
+                        }
                     }
                 }
 
@@ -599,7 +649,9 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                         cli::config_set_request(&set_args, &unset).unwrap_or_else(|e| e.exit());
                     let legacy_pair =
                         unset.is_empty() && set_args.len() == 2 && !set_args[0].contains('=');
-                    refuse_config_edit_while_running(args.json, &path)?;
+                    // A running node is asked to reload afterwards, and says
+                    // itself what it took and what waits for a restart.
+                    let node_up = DaemonManager::new().is_running();
                     // A fresh home gets its default config first, as `config
                     // set` always has. A file that exists is left to `ops::set`,
                     // which reports one that does not parse as `invalid_file`.
@@ -612,12 +664,18 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                         if !report.errors.is_empty() {
                             std::process::exit(1);
                         }
+                        if !report.changed.is_empty() {
+                            crate::node_control::reload_after_edit(true).await;
+                        }
                     } else if !report.errors.is_empty() {
                         anyhow::bail!("{}", ops::describe(&report.errors));
                     } else if legacy_pair {
                         let (key, value) = &req.entries[0];
                         print_box_header("⚙️  Configuration Updated");
                         print_success(&format!("Set {} = {}", key, value));
+                        if !report.changed.is_empty() {
+                            crate::node_control::reload_after_edit(false).await;
+                        }
                         print_separator();
                     } else {
                         print_box_header("⚙️  Configuration Updated");
@@ -627,7 +685,9 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                         for key in &report.changed {
                             print_success(&format!("Changed {key}"));
                         }
-                        if !report.restart_required.is_empty() {
+                        if node_up && !report.changed.is_empty() {
+                            crate::node_control::reload_after_edit(false).await;
+                        } else if !report.restart_required.is_empty() {
                             print_info(&format!(
                                 "Needs a restart to take effect: {}",
                                 report.restart_required.join(", ")
@@ -637,12 +697,14 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                     }
                 }
                 Some(ConfigAction::Replace { file }) => {
-                    refuse_config_edit_while_running(true, &path)?;
                     let text = json_or_err(true, &path, read_file_or_stdin(&file))?;
                     let report = ops::replace(&path, &text);
                     print_json(&report);
                     if !report.errors.is_empty() {
                         std::process::exit(1);
+                    }
+                    if !report.changed.is_empty() {
+                        crate::node_control::reload_after_edit(true).await;
                     }
                 }
                 Some(ConfigAction::Migrate) => {
@@ -686,16 +748,16 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
             let mut cfg = KwaaiNetConfig::load_or_create()?;
             cfg.health_monitoring.enabled = true;
             cfg.save()?;
-            print_success("Health monitoring enabled. Restart the node to apply: kwaainet restart");
+            print_success("Health monitoring enabled.");
+            crate::node_control::reload_after_edit(false).await;
         }
 
         Command::HealthDisable => {
             let mut cfg = KwaaiNetConfig::load_or_create()?;
             cfg.health_monitoring.enabled = false;
             cfg.save()?;
-            print_success(
-                "Health monitoring disabled. Restart the node to apply: kwaainet restart",
-            );
+            print_success("Health monitoring disabled.");
+            crate::node_control::reload_after_edit(false).await;
         }
 
         Command::NodeHealth => {
@@ -1159,7 +1221,11 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                         "Applied {} profile: blocks = {}",
                         apply, new_blocks
                     ));
-                    print_info("Restart the node to use the new setting: kwaainet restart");
+                    if DaemonManager::new().is_running() {
+                        crate::node_control::reload_after_edit(false).await;
+                    } else {
+                        print_info("Restart the node to use the new setting: kwaainet restart");
+                    }
                 } else {
                     print_error(&format!(
                         "Unknown profile '{}'. Use: min, recommended, or max",

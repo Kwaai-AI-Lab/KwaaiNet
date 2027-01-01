@@ -145,12 +145,12 @@ fn run_node_holds_the_home_until_stop() {
         "the refused node left the PID file alone"
     );
 
-    // Config edits wait for the node to stop.
-    let before = home.read("config.yaml");
+    // A config edit is written, and the running node reloads it and names
+    // what waits for a restart.
     home.run(&["config", "set", "public_name", "bob"])
-        .code(1)
-        .stderr_has("kwaainet is running — stop it first");
-    assert_eq!(home.read("config.yaml"), before);
+        .ok()
+        .stdout_has("Needs a restart to take effect: public_name");
+    assert!(home.read("config.yaml").contains("bob"));
 
     home.run(&["stop"])
         .ok()
@@ -491,7 +491,7 @@ fn status_and_node_health_report_a_running_node() {
         .stdout_has("Status:  Running")
         .stdout_has(&format!("PID:     {pid}"))
         .stdout_has(" MB")
-        .stdout_has("Shard:   Not running");
+        .stdout_has("shard serve:    off");
 
     home.run(&["node-health"])
         .ok()

@@ -30,6 +30,7 @@ pub mod inference_mux;
 pub mod llama_local;
 pub mod map;
 pub mod monitor;
+pub mod node_control;
 pub mod ollama;
 pub mod ollama_proxy;
 pub mod p2p_cmd;

@@ -75,11 +75,19 @@ pub async fn run(args: RagArgs) -> Result<()> {
             embed_model,
             rag_dir,
             graph,
-        } => cmd_init(kb, embed_model, rag_dir, graph).await,
+        } => {
+            cmd_init(kb, embed_model, rag_dir, graph).await?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
 
         RagAction::List => cmd_list().await,
 
-        RagAction::ConnectEve { peer_id, url, kb } => cmd_connect_eve(peer_id, url, kb).await,
+        RagAction::ConnectEve { peer_id, url, kb } => {
+            cmd_connect_eve(peer_id, url, kb).await?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
 
         RagAction::Ingest {
             file,
@@ -193,7 +201,11 @@ pub async fn run(args: RagArgs) -> Result<()> {
 
         RagAction::DeleteDoc { name, yes, kb } => cmd_delete_doc(name, yes, kb).await,
 
-        RagAction::Destroy { yes, kb } => cmd_destroy(yes, kb).await,
+        RagAction::Destroy { yes, kb } => {
+            cmd_destroy(yes, kb).await?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
 
         RagAction::ReembedVectors { embed_url, kb } => cmd_reembed_vectors(embed_url, kb).await,
 

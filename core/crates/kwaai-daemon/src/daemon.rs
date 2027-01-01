@@ -244,6 +244,21 @@ impl DaemonManager {
         Ok(())
     }
 
+    /// After the node was asked to stop some other way (`Daemon.Shutdown`):
+    /// wait up to `grace` for process `pid` to go, then drop its PID file if
+    /// it still records it. Returns whether it went.
+    pub fn wait_for_exit(&self, pid: u32, grace: Duration) -> bool {
+        let deadline = std::time::Instant::now() + grace;
+        while process_alive(pid) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        remove_pid_file_if_ours(&self.pid_file, pid);
+        true
+    }
+
     // -----------------------------------------------------------------------
     // Daemonize
     // -----------------------------------------------------------------------
@@ -544,6 +559,22 @@ pub fn remove_own_child_state() {
         let _ = std::fs::remove_file(ShardManager::ready_file());
     }
     remove_pid_file_if_ours(&StorageApiManager::new().pid_file, me);
+}
+
+/// Whether process `pid` is still there. On Windows a PID probe reads a dead
+/// process as alive while anyone holds a handle to it, so this is right there
+/// only for a process this one did not start — the node, from a command.
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        pid_alive(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut sys = System::new();
+        sys.refresh_process(Pid::from_u32(pid));
+        sys.process(Pid::from_u32(pid)).is_some()
+    }
 }
 
 /// Whether `pid` is a live, non-zombie process. Unix only: on Windows a PID
