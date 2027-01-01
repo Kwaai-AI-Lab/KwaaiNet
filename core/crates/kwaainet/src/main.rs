@@ -89,8 +89,10 @@ async fn main() -> Result<()> {
         // -------------------------------------------------------------------
         // Internal: run the native node (used in daemon mode)
         // -------------------------------------------------------------------
+        // It reads config.yaml without creating it: a bootstrap or a
+        // container runs with no config file, and is not given one.
         Command::RunNode(args) => {
-            let mut cfg = KwaaiNetConfig::load_or_create()?;
+            let mut cfg = KwaaiNetConfig::load()?;
             args.overrides.apply_to(&mut cfg);
             node::run_node(&cfg, &args.overrides).await?;
         }

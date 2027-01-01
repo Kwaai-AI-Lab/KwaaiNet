@@ -673,11 +673,12 @@ pub async fn run_native_node(
 
     loop {
         tokio::select! {
-            // SIGHUP (Unix) — re-read config and re-announce. `shard serve`
-            // signals a block-range change this way.
+            // SIGHUP (Unix) — reload config, checked, and re-announce.
+            // `shard serve` signals a block-range change this way. An invalid
+            // file is refused and logged, and the node keeps what it has.
             _ = sighup.recv() => {
                 info!("SIGHUP received — re-reading config");
-                reload_block_range(&mut config);
+                reload_config(&mut config);
                 refresh_server_info(&mut server_info, &config).await;
                 if config.announce_self {
                     if let Err(e) = node.announce(&ctx, &mut server_info, bootstrap_peers).await {
@@ -694,12 +695,13 @@ pub async fn run_native_node(
 
             // Periodic re-announcement.
             _ = &mut next_announce => {
-                reload_block_range(&mut config);
+                // No SIGHUP here: `signal_reannounce` leaves a flag instead.
                 #[cfg(not(unix))]
                 {
                     let flag = crate::config::run_dir().join("reannounce.flag");
                     if flag.exists() {
                         let _ = std::fs::remove_file(&flag);
+                        reload_config(&mut config);
                     }
                 }
 
@@ -715,7 +717,7 @@ pub async fn run_native_node(
                 crate::node::refresh_vpk_info(&mut server_info, &config, public_name).await;
 
                 // Auto-update — installs a new binary when available (pre-v1.0).
-                let auto_update = KwaaiNetConfig::load_or_create()
+                let auto_update = KwaaiNetConfig::load()
                     .map(|c| c.contribute_policy().auto_update)
                     .unwrap_or(false);
                 // On its own thread: a slow download or a blocking install
@@ -930,24 +932,30 @@ fn configured_announce_addr(config: &KwaaiNetConfig) -> Option<String> {
     })
 }
 
-/// Re-read the on-disk config for a block-range change written by
-/// `shard serve` (via `signal_reannounce`) or `kwaainet config set`.
-fn reload_block_range(config: &mut KwaaiNetConfig) {
-    let Ok(fresh) = KwaaiNetConfig::load_or_create() else {
+/// Reload config.yaml into the node's checked copy, then take the block
+/// range it holds: `shard serve` writes a new range and signals
+/// (`signal_reannounce`) for exactly this. A file that does not pass the
+/// check is refused — `reload` logs why — and nothing changes.
+fn reload_config(config: &mut KwaaiNetConfig) {
+    let Some(store) = crate::config::store::installed() else {
         return;
     };
-    if fresh.start_block == config.start_block && fresh.blocks == config.blocks {
+    if store.reload().is_err() {
+        return;
+    }
+    let (start_block, blocks, _auto) = store.follow_block_range();
+    if start_block == config.start_block && blocks == config.blocks {
         return;
     }
     info!(
         "Block range updated: [{}–{}) → [{}–{})",
         config.start_block(),
         config.effective_end_block(),
-        fresh.start_block(),
-        fresh.start_block() + fresh.blocks,
+        start_block.unwrap_or(0),
+        start_block.unwrap_or(0) + blocks,
     );
-    config.start_block = fresh.start_block;
-    config.blocks = fresh.blocks;
+    config.start_block = start_block;
+    config.blocks = blocks;
 }
 
 /// The block range this node announces, given the `state` it announces.
