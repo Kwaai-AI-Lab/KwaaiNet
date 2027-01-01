@@ -10,7 +10,8 @@ description = "Runs the node as a background process: start, stop, reload, updat
 publish = false
 
 # No KwaaiNet crate but kwaai-config: which workers to run, and how, is the
-# start-up code's to say, and a guard test holds this list to that.
+# start-up code's to say. Not kwaai-rpc either: start-up hands the Daemon
+# service to the transport, and commands hand the generated client a channel.
 [dependencies]
 kwaai-config = { workspace = true }
 

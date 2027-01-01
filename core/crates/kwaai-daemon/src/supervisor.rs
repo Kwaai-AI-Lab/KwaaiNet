@@ -375,8 +375,21 @@ async fn stopping(mut rx: watch::Receiver<bool>) {
     }
 }
 
-fn set(state: &Mutex<WorkerState>, to: WorkerState) {
-    *lock(state) = to;
+/// What a supervise task writes to its worker's state: nothing once it has
+/// been told to stop, because by then the state is the next owner's — `Off`
+/// from [`Supervisor::reconcile`], or a restarted copy's.
+struct StateWriter {
+    state: Arc<Mutex<WorkerState>>,
+    stop: watch::Receiver<bool>,
+}
+
+impl StateWriter {
+    fn set(&self, to: WorkerState) {
+        let mut state = lock(&self.state);
+        if !*self.stop.borrow() {
+            *state = to;
+        }
+    }
 }
 
 async fn supervise(
@@ -385,6 +398,10 @@ async fn supervise(
     stop: watch::Receiver<bool>,
     before: Vec<JoinHandle<()>>,
 ) {
+    let state = StateWriter {
+        state,
+        stop: stop.clone(),
+    };
     // One future for the whole task: a signal listener made afresh per
     // `select!` would miss a signal delivered between two of them.
     let stopping = stopping(stop);
@@ -424,15 +441,12 @@ async fn supervise(
                     kind: FailureKind::Spawn,
                     detail: format!("{e:#}"),
                 };
-                set(
-                    &state,
-                    WorkerState::Failing {
-                        failure: failure.clone(),
-                        failures,
-                        pid: None,
-                        retry_at: Some(Instant::now() + backoff),
-                    },
-                );
+                state.set(WorkerState::Failing {
+                    failure: failure.clone(),
+                    failures,
+                    pid: None,
+                    retry_at: Some(Instant::now() + backoff),
+                });
                 last = Some(failure);
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
@@ -444,18 +458,15 @@ async fn supervise(
         };
         let pid = child.id();
         info!("{name} started (PID {})", pid.unwrap_or(0));
-        set(
-            &state,
-            match &last {
-                Some(failure) => WorkerState::Failing {
-                    failure: failure.clone(),
-                    failures,
-                    pid,
-                    retry_at: None,
-                },
-                None => WorkerState::Starting { pid },
+        state.set(match &last {
+            Some(failure) => WorkerState::Failing {
+                failure: failure.clone(),
+                failures,
+                pid,
+                retry_at: None,
             },
-        );
+            None => WorkerState::Starting { pid },
+        });
         // The write end of the child's lifeline. Held, never written: the
         // child reads EOF when it closes, by our hand or by our death.
         let lifeline = child.stdin.take();
@@ -475,13 +486,13 @@ async fn supervise(
                         ready = true;
                         failures = 0;
                         last = None;
-                        set(&state, WorkerState::Running { pid: pid.unwrap_or(0) });
+                        state.set(WorkerState::Running { pid: pid.unwrap_or(0) });
                         info!("{name} is ready");
                     } else if last.is_some() && started.elapsed() >= STABLE_AFTER {
                         // Up for a while: whatever failed before is past.
                         failures = 0;
                         last = None;
-                        set(&state, WorkerState::Starting { pid });
+                        state.set(WorkerState::Starting { pid });
                     }
                 }
             }
@@ -507,15 +518,12 @@ async fn supervise(
             kind: FailureKind::Exited,
             detail,
         };
-        set(
-            &state,
-            WorkerState::Failing {
-                failure: failure.clone(),
-                failures,
-                pid: None,
-                retry_at: Some(Instant::now() + backoff),
-            },
-        );
+        state.set(WorkerState::Failing {
+            failure: failure.clone(),
+            failures,
+            pid: None,
+            retry_at: Some(Instant::now() + backoff),
+        });
         last = Some(failure);
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
