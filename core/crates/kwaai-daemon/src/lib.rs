@@ -11,10 +11,13 @@
 #![allow(clippy::new_without_default)]
 
 pub mod auto_update;
+pub mod control;
 pub mod daemon;
+pub mod grpc;
 pub mod service;
 pub mod start_args;
 pub mod supervisor;
 pub mod updater;
 
+pub use control::{Control, DaemonApi};
 pub use start_args::StartOverrides;

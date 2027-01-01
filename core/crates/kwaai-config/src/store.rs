@@ -10,15 +10,17 @@
 //! `config set`, a hand edit, a half-finished write. Read per request, a
 //! broken file would fail requests on a live node and keys would change with
 //! nobody asking. Now a file change reaches the node only on
-//! [`reload`](ConfigStore::reload) (SIGHUP, until R6 adds a gRPC request),
-//! which checks the new file first and keeps the old copy, logging why, if
+//! [`reload`](ConfigStore::reload) (SIGHUP, or the `Daemon` service's
+//! `ReloadConfig` that `config set` sends), which checks the new file first and keeps the old copy, logging why, if
 //! the file does not parse or does not pass [`validate`](crate::ops::validate).
 //!
 //! A reload takes only the [live keys](crate::keys::LIVE_KEYS) into the copy.
 //! A restart-required key keeps its running value, so nothing in the node
 //! reports a port or a model it is not using; [`Change`] says which keys wait
-//! for a restart. The start-up flags only touch restart-required keys, so
-//! they stay applied across a reload and never reach `config.yaml`.
+//! for a restart. The start-up flags stay applied across a reload and never
+//! reach `config.yaml`: most touch only restart-required keys, and the
+//! [overlay](ConfigStore::with_overlay) puts back the ones that touch a live
+//! key (`--no-contribute`, `--shard`).
 //!
 //! Until R13 and R18 the node still writes two things to the file itself —
 //! the block range and the knowledge base list. Those go through
@@ -59,10 +61,14 @@ pub enum ReloadError {
     },
 }
 
+/// Applied to the copy after every change: the start flags, for this run.
+type Overlay = Box<dyn Fn(&mut KwaaiNetConfig) + Send + Sync>;
+
 /// The node's config copy and the only way to change it.
 pub struct ConfigStore {
     path: PathBuf,
     state: RwLock<State>,
+    overlay: Option<Overlay>,
 }
 
 struct State {
@@ -87,7 +93,27 @@ impl ConfigStore {
                 started: file.clone(),
                 file,
             }),
+            overlay: None,
         }
+    }
+
+    /// Apply `overlay` to the copy after every reload and absorbed write, so
+    /// what it sets outlasts a change to the file. Start-up passes this run's
+    /// flags: `--no-contribute` must keep the workers off however often
+    /// `contribute.storage` is reloaded.
+    pub fn with_overlay(
+        mut self,
+        overlay: impl Fn(&mut KwaaiNetConfig) + Send + Sync + 'static,
+    ) -> Self {
+        self.overlay = Some(Box::new(overlay));
+        self
+    }
+
+    fn overlaid(&self, mut cfg: KwaaiNetConfig) -> KwaaiNetConfig {
+        if let Some(overlay) = &self.overlay {
+            overlay(&mut cfg);
+        }
+        cfg
     }
 
     /// The file this store reloads from.
@@ -176,7 +202,7 @@ impl ConfigStore {
             .filter(|k| restart_required(k))
             .cloned()
             .collect();
-        state.running = Arc::new(merge_live(&state.running, &fresh));
+        state.running = Arc::new(self.overlaid(merge_live(&state.running, &fresh)));
         state.file = fresh;
         Change {
             changed,
@@ -213,7 +239,7 @@ impl ConfigStore {
             return;
         }
         let mut state = self.write();
-        let running = apply_ops(&state.running, ops);
+        let running = self.overlaid(apply_ops(&state.running, ops));
         let file = apply_ops(&state.file, ops);
         state.running = Arc::new(running);
         state.file = file;

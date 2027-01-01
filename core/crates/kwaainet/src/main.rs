@@ -25,7 +25,6 @@ use kwaai_cli::reputation;
 use kwaai_cli::routing;
 use kwaai_cli::shard_cmd;
 use kwaai_cli::storage_rpc;
-use kwaai_cli::supervisor;
 use kwaai_cli::throughput;
 use kwaai_cli::updater;
 use kwaai_cli::vpk;

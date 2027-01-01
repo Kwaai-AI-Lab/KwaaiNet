@@ -1,11 +1,21 @@
-//! Which workers this node runs, and why not the others: the decisions about
-//! shard and storage serving that the daemon's supervisor acts on. They read
-//! the model caches and the machine's memory, which the daemon crate must
-//! not depend on, so they stay with the commands and start-up.
+//! Which workers this node runs, and why not the others: the list the
+//! daemon's supervisor runs ([`NodeWorkers`]), and the decisions about shard
+//! and storage serving behind it. They read the model caches and the
+//! machine's memory, which the daemon crate must not depend on, so they stay
+//! with the commands and start-up. A new worker is one more entry in
+//! [`NodeWorkers::workers`].
 
 use crate::cli::StartOverrides;
 use crate::config::KwaaiNetConfig;
-use crate::supervisor::{ChildPlan, Decision};
+use crate::daemon::{ShardManager, StorageApiManager};
+use crate::supervisor::{Decision, Worker, Workers};
+
+/// What `start` tells the operator the daemon will do with each worker.
+#[derive(Debug, Clone)]
+pub struct ChildPlan {
+    pub shard: Decision,
+    pub storage: Decision,
+}
 
 const SHARD_MIN_RAM_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
@@ -29,15 +39,29 @@ pub fn plan(cfg: &KwaaiNetConfig, overrides: &StartOverrides) -> ChildPlan {
     )
 }
 
-/// The decision given the probes' answers. `--shard` waives the model-present
-/// and RAM gates: the operator asked, so the node tries. A synthetic shard
-/// has no weights, so it waives them too.
+/// The decisions given the probes' answers.
 fn plan_with(
     cfg: &KwaaiNetConfig,
     overrides: &StartOverrides,
     model_available: bool,
     total_ram: u64,
 ) -> ChildPlan {
+    ChildPlan {
+        shard: shard_decision(cfg, overrides, model_available, total_ram),
+        storage: storage_decision(cfg),
+    }
+}
+
+/// Whether `shard serve` runs. `--shard` waives the model-present and RAM
+/// gates: the operator asked, so the node tries. A synthetic shard has no
+/// weights, so it waives them too. `overrides` must already be applied to
+/// `cfg`; they are passed again only to word the reason.
+fn shard_decision(
+    cfg: &KwaaiNetConfig,
+    overrides: &StartOverrides,
+    model_available: bool,
+    total_ram: u64,
+) -> Decision {
     let policy = cfg.contribute_policy();
     #[cfg(feature = "synthetic")]
     let explicit = overrides.shard || cfg.shard.synthetic.is_some();
@@ -46,7 +70,7 @@ fn plan_with(
     let available = explicit || model_available;
     let enough_ram = explicit || total_ram >= SHARD_MIN_RAM_BYTES;
 
-    let shard = if policy.shards && available && enough_ram {
+    if policy.shards && available && enough_ram {
         Decision::Start
     } else if policy.shards && available {
         Decision::Skip(
@@ -73,9 +97,14 @@ fn plan_with(
         Decision::Skip("Contribution disabled for this instance (--no-contribute).".into())
     } else {
         Decision::Skip("Shard serving is off (contribute.shards).".into())
-    };
+    }
+}
 
-    let storage = if !cfg!(feature = "storage") {
+/// Whether `storage serve` runs: on once `storage init` has run, unless
+/// `contribute.storage` or `--no-contribute` turns it off.
+fn storage_decision(cfg: &KwaaiNetConfig) -> Decision {
+    let policy = cfg.contribute_policy();
+    if !cfg!(feature = "storage") {
         Decision::Skip("Built without the storage feature.".into())
     } else if policy.storage && cfg.storage.is_some() {
         Decision::Start
@@ -83,9 +112,87 @@ fn plan_with(
         Decision::Skip("Storage not initialised — skipping. Run: kwaainet storage init".into())
     } else {
         Decision::Skip("Storage serving is off (contribute.storage / --no-contribute).".into())
-    };
+    }
+}
 
-    ChildPlan { shard, storage }
+/// The workers a node runs, for the daemon's supervisor: `shard serve` and
+/// `storage serve`, decided as [`plan`] decides them, with this run's flags.
+pub struct NodeWorkers {
+    overrides: StartOverrides,
+}
+
+impl NodeWorkers {
+    pub fn new(overrides: StartOverrides) -> Self {
+        Self { overrides }
+    }
+}
+
+impl Workers for NodeWorkers {
+    fn workers(&self) -> Vec<Worker> {
+        // Both register their protocols over the control socket.
+        let control = crate::shard_cmd::daemon_socket();
+        let overrides = self.overrides.clone();
+        let shard = Worker {
+            name: "shard serve",
+            args: vec!["shard".into(), "serve".into(), "--auto-rebalance".into()],
+            log: "shard.log",
+            decide: Box::new(move |cfg| {
+                shard_decision(
+                    cfg,
+                    &overrides,
+                    model_is_locally_available(&cfg.model),
+                    system_total_ram_bytes(),
+                )
+            }),
+            // A loaded block shard, or, on a Mac, the whole model through
+            // Ollama: `shard serve` picks the mode, and either is serving.
+            ready: Box::new(|| {
+                ShardManager::shard_is_ready() || ShardManager::whole_model_is_ready()
+            }),
+            wait_for: Some(control.clone()),
+            settings: Vec::new(),
+            stop_orphan: Some(|| {
+                let m = ShardManager::new();
+                m.is_running() && {
+                    m.stop_process();
+                    true
+                }
+            }),
+        };
+        let storage = Worker {
+            name: "storage serve",
+            args: vec!["storage".into(), "serve".into()],
+            log: "storage_serve.log",
+            decide: Box::new(storage_decision),
+            ready: Box::new(storage_api_answers),
+            wait_for: Some(control),
+            // What it serves from: a new `storage init` restarts it.
+            settings: vec!["storage"],
+            stop_orphan: Some(|| {
+                let m = StorageApiManager::new();
+                m.is_running() && {
+                    m.stop_process();
+                    true
+                }
+            }),
+        };
+        vec![shard, storage]
+    }
+}
+
+/// Whether the storage API answers on its local port.
+fn storage_api_answers() -> bool {
+    let port = KwaaiNetConfig::load()
+        .ok()
+        .and_then(|c| c.vpk_local_port)
+        .unwrap_or(7432);
+    let probe = std::time::Duration::from_millis(300);
+    [
+        std::net::IpAddr::from([127, 0, 0, 1]),
+        std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+    ]
+    .into_iter()
+    .any(|ip| std::net::TcpStream::connect_timeout(&(ip, port).into(), probe).is_ok())
 }
 
 #[cfg(test)]

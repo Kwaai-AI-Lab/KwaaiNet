@@ -526,6 +526,7 @@ pub async fn run_native_node(
     trust_attestations: Vec<String>,
     sighup: &mut SigHup,
     grpc: &crate::grpc_server::GrpcServerHandle,
+    control: &kwaai_daemon::Control,
 ) -> Result<Option<crate::updater::InstalledUpdate>> {
     info!("[1/4] Starting the native p2p stack...");
     let mut node = NativeNode::start(config, bootstrap_peers).await?;
@@ -674,16 +675,26 @@ pub async fn run_native_node(
 
     loop {
         tokio::select! {
-            // SIGHUP (Unix) — reload config, checked, and re-announce.
-            // `shard serve` signals a block-range change this way. An invalid
-            // file is refused and logged, and the node keeps what it has.
+            // SIGHUP (Unix) — the same checked reload as `Daemon.ReloadConfig`,
+            // which also starts or stops workers; the re-announce follows in
+            // the `reloaded` arm. `shard serve` signals a block-range change
+            // this way, so this path alone also takes the range the file now
+            // holds. An invalid file is refused and logged, and the node keeps
+            // what it has.
             _ = sighup.recv() => {
                 info!("SIGHUP received — re-reading config");
-                reload_config(&mut config);
+                if control.reload().is_ok() {
+                    follow_block_range(&mut config);
+                }
+            }
+
+            // Any reload, by SIGHUP or by `Daemon.ReloadConfig` (`config set`):
+            // re-announce, so what changed reaches the DHT now.
+            _ = control.reloaded() => {
                 refresh_server_info(&mut server_info, &config).await;
                 if config.announce_self {
                     if let Err(e) = node.announce(&ctx, &mut server_info, bootstrap_peers).await {
-                        warn!("Re-announce after SIGHUP failed: {e:#}");
+                        warn!("Re-announce after a config reload failed: {e:#}");
                     }
                 }
             }
@@ -702,7 +713,9 @@ pub async fn run_native_node(
                     let flag = crate::config::run_dir().join("reannounce.flag");
                     if flag.exists() {
                         let _ = std::fs::remove_file(&flag);
-                        reload_config(&mut config);
+                        if control.reload().is_ok() {
+                            follow_block_range(&mut config);
+                        }
                     }
                 }
 
@@ -829,6 +842,13 @@ pub async fn run_native_node(
                 info!("Shutdown signal received");
                 break;
             }
+
+            // `Daemon.Shutdown` (`kwaainet stop`): the same clean stop as
+            // SIGTERM, and the only clean one Windows has.
+            _ = control.shutdown_requested() => {
+                info!("Shutdown requested");
+                break;
+            }
         }
     }
     let stopping_since = tokio::time::Instant::now();
@@ -933,17 +953,14 @@ fn configured_announce_addr(config: &KwaaiNetConfig) -> Option<String> {
     })
 }
 
-/// Reload config.yaml into the node's checked copy, then take the block
-/// range it holds: `shard serve` writes a new range and signals
-/// (`signal_reannounce`) for exactly this. A file that does not pass the
-/// check is refused — `reload` logs why — and nothing changes.
-fn reload_config(config: &mut KwaaiNetConfig) {
+/// After a reload, take the block range the file holds: `shard serve`
+/// writes a new range and signals (`signal_reannounce`) for exactly this.
+/// Only that signal does: a range typed with `config set` waits for a
+/// restart, because the running shard does not serve it.
+fn follow_block_range(config: &mut KwaaiNetConfig) {
     let Some(store) = crate::config::store::installed() else {
         return;
     };
-    if store.reload().is_err() {
-        return;
-    }
     let (start_block, blocks, _auto) = store.follow_block_range();
     if start_block == config.start_block && blocks == config.blocks {
         return;

@@ -3028,6 +3028,7 @@ dependencies = [
  "kwaai-config",
  "lzma-rs",
  "nix 0.27.1",
+ "prost 0.13.5",
  "reqwest",
  "rustls-native-certs",
  "serde",
@@ -3037,6 +3038,9 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tonic",
+ "tonic-build",
+ "tonic-types",
  "tracing",
  "zip 2.4.2",
 ]
@@ -6733,6 +6737,17 @@ dependencies = [
  "prost-types",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tonic-types"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0081d8ee0847d01271392a5aebe960a4600f5d4da6c67648a6382a0940f8b367"
+dependencies = [
+ "prost 0.13.5",
+ "prost-types",
+ "tonic",
 ]
 
 [[package]]

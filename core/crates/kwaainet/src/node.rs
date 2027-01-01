@@ -23,7 +23,7 @@ pub async fn run_node(
     overrides: &crate::cli::StartOverrides,
 ) -> Result<()> {
     let grpc_port = overrides.grpc_port;
-    install_config_store(config);
+    let store = install_config_store(config, overrides);
     // Register the SIGHUP handler BEFORE writing the PID file — see
     // [`SigHup::register`] for why the ordering is load-bearing.
     let mut sighup = SigHup::register();
@@ -59,7 +59,14 @@ pub async fn run_node(
     //
     // The native path also hands it the swarm once that exists, which is what
     // lets the Network op serve; see `attach_network`.
-    let grpc_handle = crate::grpc_server::spawn(config.clone(), grpc_port)?;
+    //
+    // The `Daemon` service beside it answers status, shutdown and reload from
+    // the start; its workers start further down.
+    let control = std::sync::Arc::new(kwaai_daemon::Control::new(
+        store,
+        &kwaai_cli::workers::NodeWorkers::new(overrides.clone()),
+    ));
+    let grpc_handle = crate::grpc_server::spawn(config.clone(), grpc_port, Some(control.clone()))?;
 
     // -----------------------------------------------------------------------
     // Persistent identity — load or generate the keypair so the PeerId is
@@ -145,12 +152,10 @@ pub async fn run_node(
         warn!("`native_p2p: false` in config.yaml is ignored — the Go p2pd path was removed; delete the key");
     }
 
-    // The shard and storage children are this process's: spawned once the
-    // control socket answers, restarted on exit, stopped before we return.
-    let children = crate::supervisor::Supervisor::start(
-        &kwaai_cli::workers::plan(config, overrides),
-        &crate::shard_cmd::daemon_socket(),
-    );
+    // The workers are this process's: spawned once the control socket
+    // answers, restarted on exit, started or stopped by a reload, and stopped
+    // before we return.
+    control.start_workers();
 
     // The node's whole lifecycle lives in `node_native`.
     let node_result = crate::node_native::run_native_node(
@@ -160,9 +165,10 @@ pub async fn run_node(
         trust_attestations,
         &mut sighup,
         &grpc_handle,
+        &control,
     )
     .await;
-    children.shutdown().await;
+    control.stop_workers().await;
     let pending_update = node_result?;
 
     daemon_mgr.remove_pid();
@@ -175,10 +181,15 @@ pub async fn run_node(
 }
 
 /// Make `config` — the file as start-up read it, with the start flags — the
-/// node's one checked copy. From here on nothing in this process reads
-/// config.yaml except a checked reload (SIGHUP); see `kwaai_config::store`.
-fn install_config_store(config: &KwaaiNetConfig) {
-    use crate::config::store::{install, ConfigStore};
+/// node's one checked copy, and return it. From here on nothing in this
+/// process reads config.yaml except a checked reload (SIGHUP or
+/// `Daemon.ReloadConfig`); see `kwaai_config::store`. The flags are laid over
+/// every reload, so a one-off `--no-contribute` holds for the whole run.
+fn install_config_store(
+    config: &KwaaiNetConfig,
+    overrides: &crate::cli::StartOverrides,
+) -> std::sync::Arc<crate::config::store::ConfigStore> {
+    use crate::config::store::{install, installed, ConfigStore};
     let path = crate::config::config_file();
     // Flag-free, to tell later reloads what changed. No file is all defaults,
     // as for a bootstrap or a container; one that no longer parses (it was
@@ -198,13 +209,14 @@ fn install_config_store(config: &KwaaiNetConfig) {
             pending.join(", ")
         );
     }
-    if !install(std::sync::Arc::new(ConfigStore::new(
-        config.clone(),
-        file,
-        path,
-    ))) {
+    let flags = overrides.clone();
+    let store = std::sync::Arc::new(
+        ConfigStore::new(config.clone(), file, path).with_overlay(move |c| flags.apply_to(c)),
+    );
+    if !install(store.clone()) {
         warn!("a config store was already installed in this process; keeping it");
     }
+    installed().cloned().unwrap_or(store)
 }
 
 // ---------------------------------------------------------------------------
