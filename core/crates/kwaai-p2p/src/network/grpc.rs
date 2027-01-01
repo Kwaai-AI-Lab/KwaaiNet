@@ -59,13 +59,27 @@ pub fn code(reason: Reason) -> Code {
     }
 }
 
+/// The `ErrorInfo` metadata key that says which way a `TOO_LARGE` message
+/// was going: [`DIRECTION_REQUEST`] (nothing was sent) or [`DIRECTION_REPLY`]
+/// (the call crossed the network and the peer's reply was dropped). A node
+/// that predates the reply cap sends no direction; that is a request.
+pub const DIRECTION_KEY: &str = "direction";
+pub const DIRECTION_REQUEST: &str = "request";
+pub const DIRECTION_REPLY: &str = "reply";
+
 /// A [`NetworkError`] as a status with its `ErrorInfo`.
 pub fn status(e: &NetworkError) -> Status {
     let reason = e.reason();
     let mut metadata = HashMap::new();
-    if let NetworkError::TooLarge { len, max } = e {
+    let sized = match e {
+        NetworkError::TooLarge { len, max } => Some((len, max, DIRECTION_REQUEST)),
+        NetworkError::ReplyTooLarge { len, max } => Some((len, max, DIRECTION_REPLY)),
+        _ => None,
+    };
+    if let Some((len, max, direction)) = sized {
         metadata.insert("len".to_string(), len.to_string());
         metadata.insert("max".to_string(), max.to_string());
+        metadata.insert(DIRECTION_KEY.to_string(), direction.to_string());
     }
     Status::with_error_details(
         code(reason),
@@ -82,6 +96,17 @@ pub fn reason(status: &Status) -> Option<Reason> {
     (info.domain == ERROR_DOMAIN)
         .then(|| Reason::parse(&info.reason))
         .flatten()
+}
+
+/// Whether a `TOO_LARGE` status is about the peer's reply, so the call did
+/// cross the network. `false` for any other status, and for a `TOO_LARGE`
+/// with no direction (a request, from a node older than the reply cap).
+pub fn reply_too_large(status: &Status) -> bool {
+    reason(status) == Some(Reason::TooLarge)
+        && status
+            .get_details_error_info()
+            .and_then(|info| info.metadata.get(DIRECTION_KEY).cloned())
+            .is_some_and(|d| d == DIRECTION_REPLY)
 }
 
 fn fail(e: NetworkError) -> Status {
@@ -354,6 +379,7 @@ mod tests {
             NetworkError::ProtocolRefused("x".into()),
             NetworkError::OwnPeer,
             NetworkError::TooLarge { len: 2, max: 1 },
+            NetworkError::ReplyTooLarge { len: 2, max: 1 },
             NetworkError::Timeout(Duration::from_secs(1)),
             NetworkError::NotFound("x".into()),
             NetworkError::Unsupported("x".into()),
@@ -374,6 +400,25 @@ mod tests {
         seen.sort_by_key(|r| r.as_str());
         seen.dedup();
         assert_eq!(seen.len(), Reason::ALL.len(), "every reason is exercised");
+    }
+
+    /// The two sides of `TOO_LARGE` stay apart on the wire, and one without a
+    /// direction (an older node's) reads as a request.
+    #[test]
+    fn too_large_says_which_way_the_message_was_going() {
+        let req = status(&NetworkError::TooLarge { len: 2, max: 1 });
+        let rep = status(&NetworkError::ReplyTooLarge { len: 2, max: 1 });
+        assert_eq!(reason(&req), Some(Reason::TooLarge));
+        assert_eq!(reason(&rep), Some(Reason::TooLarge));
+        assert!(!reply_too_large(&req));
+        assert!(reply_too_large(&rep));
+        let old = Status::with_error_details(
+            Code::ResourceExhausted,
+            "x",
+            ErrorDetails::with_error_info("TOO_LARGE", ERROR_DOMAIN, HashMap::new()),
+        );
+        assert!(!reply_too_large(&old));
+        assert!(!reply_too_large(&status(&NetworkError::OwnPeer)));
     }
 
     /// A status from elsewhere carries no reason, rather than a guessed one.

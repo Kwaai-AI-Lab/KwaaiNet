@@ -8,7 +8,7 @@
 
 use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
-use kwaai_p2p::network::grpc::{pb, reason, NetworkClient};
+use kwaai_p2p::network::grpc::{pb, reason, reply_too_large, NetworkClient};
 use kwaai_p2p::network::peer_call::PROBE_PROTO;
 use kwaai_p2p::network::Reason;
 use libp2p::{Multiaddr, PeerId};
@@ -98,12 +98,15 @@ fn failure(status: kwaai_rpc::tonic::Status) -> String {
 }
 
 /// Whether `PeerCall` itself turned the call down — a protocol off its list,
-/// an oversized payload, this node's own peer id — so nothing was sent.
+/// an oversized payload, this node's own peer id — so nothing was sent. An
+/// oversized *reply* is `TOO_LARGE` too, but the call went out and came back:
+/// that is a failed call, not a refusal.
 fn refused_by_policy(status: &kwaai_rpc::tonic::Status) -> bool {
-    matches!(
-        reason(status),
-        Some(Reason::ProtocolRefused | Reason::TooLarge | Reason::OwnPeer)
-    )
+    match reason(status) {
+        Some(Reason::ProtocolRefused | Reason::OwnPeer) => true,
+        Some(Reason::TooLarge) => !reply_too_large(status),
+        _ => false,
+    }
 }
 
 /// A multiaddr string from the node, or a marker when it does not parse.
@@ -842,9 +845,14 @@ async fn probe(args: ProbeArgs) -> Result<()> {
     let mut failures = Vec::new();
     let mut refusals = Vec::new();
     for _ in 0..args.count {
-        // A policy refusal cannot appear here: the warm-up would have had it.
-        let Ok(result) = timed_call(&client, &call).await else {
-            continue;
+        // The warm-up would have had a policy refusal; should one appear
+        // anyway, it is counted as a failed call, never silently dropped.
+        let result = match timed_call(&client, &call).await {
+            Ok(r) => r,
+            Err(status) => {
+                failures.push(failure(status));
+                continue;
+            }
         };
         match result {
             (Sample::Served, ms) => samples.push(ms),
@@ -1086,6 +1094,18 @@ mod tests {
         assert!(!refused_by_policy(&status(&NetworkError::Unsupported(
             "x".into()
         ))));
+    }
+
+    /// An oversized reply crossed the network: it is not a policy refusal,
+    /// and the probe counts it as a failed call rather than dropping it.
+    #[test]
+    fn an_oversized_reply_is_a_failed_call_not_a_refusal() {
+        let s = status(&NetworkError::ReplyTooLarge { len: 2, max: 1 });
+        assert!(!refused_by_policy(&s));
+        match classify(Err(s)) {
+            Sample::NoRoundTrip(e) => assert!(e.contains("reply"), "{e}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The protocol IDs the node sends to peers are the ones the control

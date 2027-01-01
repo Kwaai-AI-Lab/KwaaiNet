@@ -50,10 +50,16 @@ pub enum NetworkError {
     /// `PeerCall` aimed at this node's own peer id. Nothing was sent.
     #[error("peer_call does not call this node's own peer id")]
     OwnPeer,
-    /// A `PeerCall` payload over [`peer_call::MAX_PAYLOAD_BYTES`], or a
-    /// peer's reply over [`peer_call::MAX_REPLY_BYTES`].
-    #[error("{len} bytes is over the {max}-byte limit on a peer call's message")]
+    /// A `PeerCall` or `PeerHello` payload over
+    /// [`peer_call::MAX_PAYLOAD_BYTES`]. Nothing was sent.
+    #[error("the payload is {len} bytes; peer_call sends at most {max}")]
     TooLarge { len: usize, max: usize },
+    /// A peer's reply over [`peer_call::MAX_REPLY_BYTES`]. Unlike
+    /// [`NetworkError::TooLarge`], the call crossed the network; only the
+    /// reply is dropped. Same reason, `TOO_LARGE`, told apart by the
+    /// `direction` entry in its `ErrorInfo`.
+    #[error("the peer's reply is {len} bytes; a peer call hands back at most {max}")]
+    ReplyTooLarge { len: usize, max: usize },
     /// No answer within the budget.
     #[error("no reply within {} ms", .0.as_millis())]
     Timeout(Duration),
@@ -80,7 +86,7 @@ impl NetworkError {
             Self::InvalidArgument(_) => Reason::InvalidArgument,
             Self::ProtocolRefused(_) => Reason::ProtocolRefused,
             Self::OwnPeer => Reason::OwnPeer,
-            Self::TooLarge { .. } => Reason::TooLarge,
+            Self::TooLarge { .. } | Self::ReplyTooLarge { .. } => Reason::TooLarge,
             Self::Timeout(_) => Reason::Timeout,
             Self::NotFound(_) => Reason::NotFound,
             Self::Unsupported(_) => Reason::PeerRefused,
@@ -721,13 +727,15 @@ mod tests {
         let at_cap = net.peer_call(call(0)).await.expect("at the cap");
         assert_eq!(at_cap.len(), peer_call::MAX_REPLY_BYTES);
         match net.peer_call(call(1)).await {
-            Err(NetworkError::TooLarge { len, max }) => {
+            Err(NetworkError::ReplyTooLarge { len, max }) => {
                 assert_eq!((len, max), (max + 1, peer_call::MAX_REPLY_BYTES))
             }
             other => panic!("{:?}", other.map(|r| r.len())),
         }
         match net.peer_hello(&server_id, vec![1]).await {
-            Err(e @ NetworkError::TooLarge { .. }) => assert_eq!(e.reason(), Reason::TooLarge),
+            Err(e @ NetworkError::ReplyTooLarge { .. }) => {
+                assert_eq!(e.reason(), Reason::TooLarge)
+            }
             other => panic!("{:?}", other.map(|r| r.len())),
         }
     }

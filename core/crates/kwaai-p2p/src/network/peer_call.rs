@@ -88,7 +88,7 @@ pub fn admit_request(protocol: &str, payload_len: usize) -> Result<(), NetworkEr
 /// Refuses a peer's reply over [`MAX_REPLY_BYTES`].
 pub fn admit_reply(reply: Vec<u8>) -> Result<Vec<u8>, NetworkError> {
     if reply.len() > MAX_REPLY_BYTES {
-        return Err(NetworkError::TooLarge {
+        return Err(NetworkError::ReplyTooLarge {
             len: reply.len(),
             max: MAX_REPLY_BYTES,
         });
