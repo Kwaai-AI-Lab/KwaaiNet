@@ -95,6 +95,9 @@ async fn restart_through_service(old_node: Option<u32>) -> Result<bool> {
 /// clean stop SIGTERM gives and the only one Windows has, then today's
 /// signal or kill if the node cannot be asked or does not go in time.
 async fn stop_daemon(mgr: &DaemonManager) -> Result<()> {
+    if mgr.running_pid().is_none() && mgr.home_in_use() {
+        return stop_unrecorded_node(mgr).await;
+    }
     if let Some(pid) = mgr.running_pid() {
         match crate::node_control::shutdown().await {
             Ok(()) => {
@@ -109,6 +112,26 @@ async fn stop_daemon(mgr: &DaemonManager) -> Result<()> {
         }
     }
     mgr.stop_process()
+}
+
+/// A node holds this home but its PID file is gone, so there is no PID to
+/// signal: `Daemon.Shutdown` is the only way to ask it, and the home's lock
+/// is how to know it went.
+async fn stop_unrecorded_node(mgr: &DaemonManager) -> Result<()> {
+    crate::node_control::shutdown().await.map_err(|e| {
+        anyhow::anyhow!(
+            "A node is running in this home but its PID file is missing, \
+             and it could not be asked to stop ({e})"
+        )
+    })?;
+    if mgr.wait_for_home_release(crate::daemon::NODE_STOP_GRACE) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "The node was asked to stop but is still running after {:?}; \
+         its PID file is missing, so stop it by hand",
+        crate::daemon::NODE_STOP_GRACE
+    )
 }
 
 /// Children a pre-supervision binary spawned detached, or that outlived a
@@ -354,8 +377,12 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
             };
             DaemonManager::remove_start_args();
             // Orphans can outlive the daemon's PID file, so "no daemon" is
-            // an error only when there was nothing else to stop either.
-            if !stop_orphaned_children(daemon.is_ok()) {
+            // an error only when there was nothing else to stop either. While
+            // a node still holds the home its children are its own, not
+            // orphans: stopping them only has its supervisor restart them.
+            if mgr.home_in_use() {
+                daemon?;
+            } else if !stop_orphaned_children(daemon.is_ok()) {
                 daemon?;
             }
             print_separator();

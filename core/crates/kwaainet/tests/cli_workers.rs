@@ -319,3 +319,39 @@ fn a_killed_node_ends_its_workers_and_a_second_start_is_refused_while_it_runs() 
         "{WORKER} (PID {pid}) outlived its killed node"
     );
 }
+
+/// With the PID file gone there is nothing to signal, but the node still
+/// holds the home and answers: `stop` asks it to stop, and never mistakes its
+/// own supervised worker for an orphan.
+#[test]
+fn stop_without_a_pid_file_asks_the_node_and_leaves_its_workers_to_it() {
+    let home = Home::sealed();
+    let port = free_port();
+    let mut reaper = node_with_storage(&home, port);
+
+    home.run(&["config", "set", "contribute.storage", "true"])
+        .ok();
+    let w = wait_worker(&home, "running", |w| w["state"] == "running");
+    let pid = w["pid"].as_u64().unwrap() as u32;
+    reaper.workers.push(pid);
+
+    std::fs::remove_file(home.pid_file()).expect("remove run/kwaainet.pid");
+    let out = home.run(&["stop"]);
+    assert!(
+        !out.stdout.contains("Orphaned"),
+        "stop called the node's own worker an orphan:\n{}",
+        out.stdout
+    );
+    let _ = out.ok().stdout_has("KwaaiNet daemon stopped");
+    let mut child = reaper.node.take().unwrap();
+    assert!(
+        wait_for(SHUTDOWN, || child.try_wait().ok().flatten().is_some()),
+        "the node outlived stop; log:\n{}",
+        home.read("logs/kwaainet.log")
+    );
+    assert!(home.read("logs/kwaainet.log").contains(SHUTDOWN_LOGGED));
+    assert!(
+        wait_for(SHUTDOWN, || !alive(pid)),
+        "{WORKER} outlived its node"
+    );
+}

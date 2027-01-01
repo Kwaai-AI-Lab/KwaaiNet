@@ -259,6 +259,19 @@ impl DaemonManager {
         true
     }
 
+    /// After a node with no PID file was asked to stop: wait up to `grace`
+    /// for it to let go of this home's lock. Returns whether it did.
+    pub fn wait_for_home_release(&self, grace: Duration) -> bool {
+        let deadline = std::time::Instant::now() + grace;
+        while self.home_in_use() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        true
+    }
+
     // -----------------------------------------------------------------------
     // Daemonize
     // -----------------------------------------------------------------------
@@ -719,6 +732,28 @@ mod stop_process_tests {
         mgr.write_pid(4_000_000).unwrap();
         assert!(mgr.wait_for_exit(pid, Duration::from_secs(5)));
         assert_eq!(mgr.read_pid(), Some(4_000_000), "a successor's is kept");
+    }
+
+    /// With no PID file to go by, the home's lock is how `stop` knows the
+    /// node went.
+    #[test]
+    fn waiting_for_the_home_follows_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(dir.path());
+        assert!(
+            mgr.wait_for_home_release(Duration::from_millis(100)),
+            "a free home"
+        );
+
+        let held = mgr.acquire_instance_lock().unwrap().expect("take the lock");
+        // A second open file description, as another process would have.
+        assert!(!manager(dir.path()).wait_for_home_release(Duration::from_millis(600)));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(manager(dir.path()).wait_for_home_release(Duration::from_secs(10)));
+        release.join().unwrap();
     }
 }
 
