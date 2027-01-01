@@ -741,11 +741,23 @@ mod stop_process_tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(dir.path());
         assert!(
-            mgr.wait_for_home_release(Duration::from_millis(100)),
+            mgr.wait_for_home_release(Duration::from_secs(10)),
             "a free home"
         );
 
-        let held = mgr.acquire_instance_lock().unwrap().expect("take the lock");
+        // A process another test is starting inherits the probe's open lock
+        // until it execs, so taking the lock can need a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let held = loop {
+            if let Some(file) = mgr.acquire_instance_lock().unwrap() {
+                break file;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock of a free home was never free to take"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         // A second open file description, as another process would have.
         assert!(!manager(dir.path()).wait_for_home_release(Duration::from_millis(600)));
         let release = std::thread::spawn(move || {
