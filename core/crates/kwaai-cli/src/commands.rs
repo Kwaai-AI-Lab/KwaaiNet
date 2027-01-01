@@ -786,7 +786,7 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                     .map_err(kwaai_rpc::Error::from)?
                     .into_inner();
                 let peer_id = reply.self_status.unwrap_or_default().peer_id;
-                anyhow::Ok((peer_id, reply.connected.len()))
+                Ok::<_, kwaai_rpc::Error>((peer_id, reply.connected.len()))
             }
             .await;
             match p2p_status {
@@ -795,7 +795,10 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                     println!("  peer ID         : {}", peer_id);
                     println!("  connected peers : {}", peer_count);
                 }
-                Err(_) => println!("  p2p node        : ❌ unreachable"),
+                Err(e) => println!(
+                    "  p2p node        : {}",
+                    crate::p2p_cmd::p2p_unavailable(&e)
+                ),
             }
 
             // Ollama

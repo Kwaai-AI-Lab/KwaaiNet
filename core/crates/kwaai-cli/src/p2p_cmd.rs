@@ -97,6 +97,21 @@ fn failure(status: kwaai_rpc::tonic::Status) -> String {
     }
 }
 
+/// What `node-health` prints for the p2p node when `Network.Peers` failed.
+/// Only a node that is not there (`NotRunning`, or a transport failure with
+/// no `ErrorInfo`) is "unreachable". An older node that does not serve
+/// `Network`, or a refused token, gets kwaai-rpc's own words ("update and
+/// restart the node"), and a typed refusal gets the node's message: the node
+/// is running in all three.
+pub(crate) fn p2p_unavailable(e: &kwaai_rpc::Error) -> String {
+    match e {
+        kwaai_rpc::Error::NotRunning => "❌ unreachable".to_string(),
+        kwaai_rpc::Error::Status(s) if reason(s).is_none() => "❌ unreachable".to_string(),
+        kwaai_rpc::Error::Status(s) => format!("❌ {}", s.message()),
+        other => format!("⚠️  {other}"),
+    }
+}
+
 /// Whether `PeerCall` itself turned the call down — a protocol off its list,
 /// an oversized payload, this node's own peer id — so nothing was sent. An
 /// oversized *reply* is `TOO_LARGE` too, but the call went out and came back:
@@ -1094,6 +1109,28 @@ mod tests {
         assert!(!refused_by_policy(&status(&NetworkError::Unsupported(
             "x".into()
         ))));
+    }
+
+    /// `node-health` against a node that does not serve `Network` (it
+    /// answers UNIMPLEMENTED) says to update and restart it, not that it is
+    /// unreachable; only a node that is not there is unreachable.
+    #[test]
+    fn node_health_tells_an_old_node_from_an_absent_one() {
+        use kwaai_rpc::tonic::Status;
+        let old = p2p_unavailable(&kwaai_rpc::Error::from(Status::unimplemented("")));
+        assert!(old.contains("older than this command"), "{old}");
+        assert!(!old.contains("unreachable"), "{old}");
+        let token = p2p_unavailable(&kwaai_rpc::Error::from(Status::unauthenticated("")));
+        assert!(!token.contains("unreachable"), "{token}");
+        assert_eq!(
+            p2p_unavailable(&kwaai_rpc::Error::NotRunning),
+            "❌ unreachable"
+        );
+        let transport = kwaai_rpc::Error::from(Status::unavailable("connection reset"));
+        assert_eq!(p2p_unavailable(&transport), "❌ unreachable");
+        let starting = kwaai_rpc::Error::from(status(&NetworkError::NotReady));
+        let starting = p2p_unavailable(&starting);
+        assert!(starting.contains("still starting"), "{starting}");
     }
 
     /// An oversized reply crossed the network: it is not a policy refusal,
