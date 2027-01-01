@@ -48,6 +48,7 @@ pub mod run_cmd;
 pub mod service;
 pub mod shard_api;
 pub mod shard_cmd;
+pub mod socket_peer_rpc;
 #[cfg(feature = "storage")]
 pub mod storage;
 #[cfg(feature = "storage")]

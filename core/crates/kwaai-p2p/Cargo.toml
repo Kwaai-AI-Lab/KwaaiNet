@@ -13,6 +13,7 @@ keywords = ["p2p", "dht", "kademlia", "networking", "decentralized"]
 tokio = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
+tokio-util = { version = "0.7", features = ["compat"] }  # raw streams as tokio I/O (peer_rpc.rs)
 
 # P2P
 libp2p = { workspace = true }

@@ -50,6 +50,7 @@ pub mod lan;
 pub mod learned_addrs;
 pub mod peer_cache;
 pub mod peer_record;
+pub mod peer_rpc;
 pub mod peers_view;
 pub mod placement;
 pub mod raw_stream;
@@ -77,11 +78,16 @@ pub use handle::{
 };
 pub use learned_addrs::LearnedAddrs;
 pub use peer_record::verified_addrs;
+pub use peer_rpc::{CallerHandler, PeerConnection, PeerIo, PeerRpc, PeerStream, UnaryRegistration};
 pub use raw_stream::{InboundStream, RawStream, RawStreamError};
 pub use reachability::{
     AnnounceState, Reachability, ReachabilityKind, Source as ReachabilitySource,
 };
 pub use service::NetworkService;
+
+/// The hivemind DHT's record and wire types, so no other crate depends on
+/// `kwaai-hivemind-dht` directly.
+pub use kwaai_hivemind_dht as hivemind;
 
 // Re-exported so downstream crates can name peers and addresses without taking
 // their own libp2p dependency (and version-skewing against ours).
