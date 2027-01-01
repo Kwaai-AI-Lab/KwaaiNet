@@ -436,9 +436,9 @@ pub async fn run_api_server(
         .route("/v1/completions", post(completions))
         .with_state(state);
 
-    let ipv6 = crate::net::configured_ipv6_mode();
+    let ipv6 = crate::config_ext::configured_ipv6_mode();
     let listeners =
-        crate::net::bind_dual_stack(crate::net::Scope::Any, port, ipv6)?.into_tokio()?;
+        kwaai_rpc::net::bind_dual_stack(kwaai_rpc::net::Scope::Any, port, ipv6)?.into_tokio()?;
 
     info!(
         "KwaaiNet OpenAI API server ready — http://localhost:{}/v1  (model: {})",

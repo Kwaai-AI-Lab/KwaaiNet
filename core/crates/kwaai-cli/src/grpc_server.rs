@@ -3695,7 +3695,7 @@ pub(crate) fn spawn_on_tcp_port(config: KwaaiNetConfig, tcp_port: u16) -> GrpcSe
 /// port, coming up without it strands it: a live pid, a written status file,
 /// and nothing listening. That case exits instead, so the caller can retry.
 fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<GrpcServerHandle> {
-    let ipv6 = config.ipv6();
+    let ipv6 = crate::config_ext::listener_ipv6(config.ipv6());
     let (shutdown_tcp_tx, shutdown_tcp_rx) = tokio::sync::broadcast::channel::<()>(1);
     #[cfg(unix)]
     let (shutdown_unix_tx, shutdown_unix_rx) = oneshot::channel::<()>();
@@ -3708,21 +3708,22 @@ fn spawn_bound(config: KwaaiNetConfig, tcp_port: u16, explicit: bool) -> Result<
 
     // Bind up front rather than inside the serve task: a clash has to be
     // visible here, and it is what resolves port 0 to a real number.
-    let bound = match crate::net::bind_dual_stack(crate::net::Scope::Loopback, tcp_port, ipv6) {
-        Ok(b) => Some(b),
-        // `ipv6: true` is a promise; v4 was free, so keeping quiet here would
-        // be a daemon that runs half of it.
-        Err(e @ crate::net::BindError::V6Required(_)) => {
-            return Err(anyhow::anyhow!("binding gRPC TCP port {tcp_port}: {e}"));
-        }
-        Err(e) if explicit => {
-            return Err(anyhow::anyhow!("binding gRPC TCP port {tcp_port}: {e}"));
-        }
-        Err(e) => {
-            warn!("gRPC: could not bind TCP port {tcp_port} ({e}) — TCP disabled");
-            None
-        }
-    };
+    let bound =
+        match kwaai_rpc::net::bind_dual_stack(kwaai_rpc::net::Scope::Loopback, tcp_port, ipv6) {
+            Ok(b) => Some(b),
+            // `ipv6: true` is a promise; v4 was free, so keeping quiet here would
+            // be a daemon that runs half of it.
+            Err(e @ kwaai_rpc::net::BindError::V6Required(_)) => {
+                return Err(anyhow::anyhow!("binding gRPC TCP port {tcp_port}: {e}"));
+            }
+            Err(e) if explicit => {
+                return Err(anyhow::anyhow!("binding gRPC TCP port {tcp_port}: {e}"));
+            }
+            Err(e) => {
+                warn!("gRPC: could not bind TCP port {tcp_port} ({e}) — TCP disabled");
+                None
+            }
+        };
 
     // No other daemon shares this home's run/ — `run_node` holds the instance
     // lock — so a lost default port overwrites nothing but a dead daemon's

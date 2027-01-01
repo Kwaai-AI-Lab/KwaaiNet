@@ -38,6 +38,9 @@ pub mod v1 {
 /// Bearer-token auth shared by the daemon and its Rust clients.
 pub mod auth;
 
+/// Dual-stack binds for the node's own local servers.
+pub mod net;
+
 // Re-export tonic so downstream crates don't have to add their own
 // dependency on the exact tonic version we generated against. This keeps
 // the wire types and the transport pinned together.

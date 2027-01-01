@@ -21,6 +21,40 @@ pub fn p2p_ipv6_mode(mode: Ipv6Mode) -> kwaai_p2p::Ipv6Mode {
     }
 }
 
+/// What the node's local listeners do about IPv6: the `kwaai-p2p` mode once
+/// the build is taken into account, in the terms `kwaai_rpc::net` binds by.
+pub fn listener_ipv6(mode: kwaai_p2p::Ipv6Mode) -> kwaai_rpc::net::Ipv6Mode {
+    match mode.effective() {
+        kwaai_p2p::Ipv6Mode::Auto => kwaai_rpc::net::Ipv6Mode::Auto,
+        kwaai_p2p::Ipv6Mode::On => kwaai_rpc::net::Ipv6Mode::On,
+        kwaai_p2p::Ipv6Mode::Off => kwaai_rpc::net::Ipv6Mode::Off,
+    }
+}
+
+/// The IPv6 mode from the on-disk config, for the servers that are started
+/// outside the node process and so have no config in hand.
+///
+/// `auto` when the config cannot be read: a v6 twin that will not bind is a
+/// warning, never a reason to refuse to serve at all.
+pub fn configured_ipv6_mode() -> kwaai_rpc::net::Ipv6Mode {
+    listener_ipv6(
+        KwaaiNetConfig::load_or_create()
+            .map(|c| p2p_ipv6_mode(c.ipv6))
+            .unwrap_or(kwaai_p2p::Ipv6Mode::Auto),
+    )
+}
+
+/// Whether a host or URL points back at this machine.
+///
+/// Substring matching, which is what the callers that predate this function
+/// did — they compare against a configured `inference_url`, not a parsed one.
+/// A bare `::1` has to be an exact match rather than a substring, or every
+/// address ending `::1<hex>` (`[2606:4700::1111]`) reads as loopback.
+pub fn is_loopback_host(host_or_url: &str) -> bool {
+    let s = host_or_url.trim();
+    s.contains("localhost") || s.contains("127.0.0.1") || s.contains("[::1]") || s == "::1"
+}
+
 /// The `state` field for a DHT announcement: `2` ONLINE, `1` JOINING.
 ///
 /// Not-serving is `1`, not `0`: petals' enum is `OFFLINE = 0, JOINING = 1,
@@ -421,6 +455,28 @@ mod tests {
             "all", &long,
         ] {
             assert!(validate_kb_name(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn loopback_hosts_are_recognised_without_swallowing_global_v6() {
+        for host in [
+            "localhost",
+            "http://localhost:11434",
+            "127.0.0.1",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+            "::1",
+        ] {
+            assert!(is_loopback_host(host), "{host} should read as loopback");
+        }
+        for host in [
+            "p2p://auto",
+            "http://198.18.0.20:8080",
+            // The trap a bare `::1` substring test falls into.
+            "http://[2606:4700::1111]:8080",
+        ] {
+            assert!(!is_loopback_host(host), "{host} should read as remote");
         }
     }
 }
