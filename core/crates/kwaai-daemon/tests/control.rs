@@ -430,7 +430,10 @@ async fn a_reload_after_the_workers_stop_starts_none_again() {
     let other = node.path.with_file_name("store-closed-b");
     node.write(&with_storage(true, &other.display().to_string()));
     let r = node.control.reload().expect("a valid file still reloads");
-    assert!(r.workers.is_empty(), "a stopped node started a worker: {r:?}");
+    assert!(
+        r.workers.is_empty(),
+        "a stopped node started a worker: {r:?}"
+    );
     // Long enough for a launched worker to be spawned and reported.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
