@@ -177,3 +177,18 @@ fn calibrate_with_an_unknown_profile_writes_nothing_and_succeeds() {
         .stderr_has("Unknown profile 'huge'");
     assert_eq!(home.read("config.yaml"), before);
 }
+
+/// `config set --json` answers in JSON even when the file does not parse, and
+/// leaves that file as it was.
+#[test]
+fn config_set_json_reports_a_corrupt_file_as_json() {
+    let home = Home::sealed();
+    let corrupt = "port: [8080\n";
+    std::fs::write(home.file("config.yaml"), corrupt).unwrap();
+    let out = home.run(&["config", "set", "--json", "port=9000"]);
+    assert_eq!(out.status.code(), Some(1), "{}", out.stderr);
+    let v: Value = serde_json::from_str(&out.stdout).expect("stdout is JSON");
+    assert_eq!(v["written"], false);
+    assert_eq!(v["errors"][0]["kind"], "invalid_file");
+    assert_eq!(home.read("config.yaml"), corrupt);
+}

@@ -410,3 +410,52 @@ fn kwaai_config_depends_on_no_other_kwaainet_crate() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A problem the file already had does not block other edits or reloads.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_problem_the_file_already_had_does_not_block_an_edit_of_another_key() {
+    let (_d, path) = home_with("# mine\nlog_level: verbose\nport: 8080\n");
+    let report = ops::set(&path, &set_req(&[("port", "9000")], &[]));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(report.written);
+    assert_eq!(report.warnings[0].key, "log_level");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# mine\nlog_level: verbose\nport: 9000\n"
+    );
+    // Editing the bad key itself to another bad value is still refused.
+    let report = ops::set(&path, &set_req(&[("max_connections", "2")], &[]));
+    assert!(!report.written);
+    assert_eq!(report.errors[0].key, "max_connections");
+}
+
+#[test]
+fn a_reload_goes_ahead_past_a_problem_the_running_node_started_with() {
+    let (_d, path) = home_with("log_level: verbose\nblocks: 4\n");
+    let cfg = KwaaiNetConfig::read_from(&path).unwrap().unwrap();
+    let store = ConfigStore::new(cfg.clone(), cfg, path.clone());
+    std::fs::write(&path, "log_level: verbose\nblocks: 6\n").unwrap();
+    let change = store.reload().expect("the bad log_level was already there");
+    assert_eq!(change.changed, vec!["blocks".to_string()]);
+    let (_, blocks, _) = store.follow_block_range();
+    assert_eq!(blocks, 6);
+}
+
+#[test]
+fn a_knowledge_base_with_a_dot_in_its_name_can_be_edited() {
+    let text = "rag_kbs:\n  docs.v2:\n    top_k: 3\n";
+    let (_d, path) = home_with(text);
+    let before = KwaaiNetConfig::read_from(&path).unwrap().unwrap();
+    let mut after = before.clone();
+    let kbs = serde_json::to_value(&after.rag_kbs).unwrap();
+    assert!(kbs.get("docs.v2").is_some(), "{kbs}");
+    let mut kbs = kbs;
+    kbs["docs.v2"]["top_k"] = json!(5);
+    after.rag_kbs = serde_json::from_value(kbs).unwrap();
+    ops::write_diff(&path, &before, &after).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, "rag_kbs:\n  docs.v2:\n    top_k: 5\n");
+}

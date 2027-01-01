@@ -526,15 +526,32 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                         None => (
                             path.display().to_string(),
                             match std::fs::read_to_string(&path) {
-                                Ok(t) => t,
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                                Err(e) => {
-                                    return Err(e)
-                                        .with_context(|| format!("reading {}", path.display()))
+                                Ok(t) => Ok(t),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    Ok(String::new())
                                 }
+                                Err(e) => Err(anyhow::Error::new(e)
+                                    .context(format!("reading {}", path.display()))),
                             },
                         ),
-                        Some(f) => (f.to_string(), read_file_or_stdin(f)?),
+                        Some(f) => (f.to_string(), read_file_or_stdin(f)),
+                    };
+                    let text = match text {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let report = ops::CheckReport {
+                                file: name,
+                                ok: false,
+                                errors: vec![ops::KeyError::new(
+                                    "",
+                                    ops::ErrorKind::Io,
+                                    format!("{e:#}"),
+                                )],
+                                warnings: Vec::new(),
+                            };
+                            print_json(&report);
+                            std::process::exit(1);
+                        }
                     };
                     let (report, _) = ops::check_text(&name, &text);
                     print_json(&report);
@@ -552,8 +569,11 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                         unset.is_empty() && set_args.len() == 2 && !set_args[0].contains('=');
                     refuse_config_edit_while_running(args.json, &path)?;
                     // A fresh home gets its default config first, as `config
-                    // set` always has; a file that does not parse fails here.
-                    KwaaiNetConfig::load_or_create()?;
+                    // set` always has. A file that exists is left to `ops::set`,
+                    // which reports one that does not parse as `invalid_file`.
+                    if !path.exists() {
+                        json_or_err(args.json, &path, KwaaiNetConfig::load_or_create())?;
+                    }
                     let report = ops::set(&path, &req);
                     if args.json {
                         print_json(&report);
@@ -586,7 +606,7 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                 }
                 Some(ConfigAction::Replace { file }) => {
                     refuse_config_edit_while_running(true, &path)?;
-                    let text = read_file_or_stdin(&file)?;
+                    let text = json_or_err(true, &path, read_file_or_stdin(&file))?;
                     let report = ops::replace(&path, &text);
                     print_json(&report);
                     if !report.errors.is_empty() {
@@ -595,7 +615,7 @@ pub async fn run(command: Command, run_node: RunNode) -> Result<()> {
                 }
                 Some(ConfigAction::Migrate) => {
                     refuse_config_edit_while_running(args.json, &path)?;
-                    let report = kwaai_config::migrate::run(&path)?;
+                    let report = json_or_err(args.json, &path, kwaai_config::migrate::run(&path))?;
                     if args.json {
                         print_json(&report);
                     } else if report.applied.is_empty() {
@@ -1904,14 +1924,35 @@ fn refuse_config_edit_while_running(json: bool, path: &std::path::Path) -> Resul
     }
     let msg = "kwaainet is running — stop it first: kwaainet stop";
     if json {
-        print_json(&serde_json::json!({
-            "file": path.display().to_string(),
-            "written": false,
-            "changed": [],
-            "restart_required": [],
-            "errors": [{ "key": "", "kind": "node_running", "message": msg }],
-        }));
+        print_json(&kwaai_config::ops::WriteReport::refused(
+            path,
+            kwaai_config::ops::ErrorKind::NodeRunning,
+            msg,
+        ));
         std::process::exit(1);
     }
     anyhow::bail!("{msg}");
+}
+
+/// In JSON mode a failure still prints a report, so a script reading stdout
+/// always gets one: `io` when the cause was reading or writing, else
+/// `invalid_file`. Otherwise the error goes up as usual.
+fn json_or_err<T>(json: bool, path: &std::path::Path, r: Result<T>) -> Result<T> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) if json => {
+            let kind = if e.chain().any(|c| c.is::<std::io::Error>()) {
+                kwaai_config::ops::ErrorKind::Io
+            } else {
+                kwaai_config::ops::ErrorKind::InvalidFile
+            };
+            print_json(&kwaai_config::ops::WriteReport::refused(
+                path,
+                kind,
+                format!("{e:#}"),
+            ));
+            std::process::exit(1);
+        }
+        Err(e) => Err(e),
+    }
 }

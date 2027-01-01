@@ -44,7 +44,11 @@
 //! of `changed` a running node only picks up when it restarts; the rest it
 //! takes on reload. With any error nothing is written, `written` is false,
 //! and each error names its key: `unknown_key`, `invalid_value`, or for the
-//! file as a whole `invalid_file`, `would_lose_comments` or `io`.
+//! file as a whole `invalid_file`, `would_lose_comments`, `io`, or
+//! `node_running` when a node is running and the edit waits for `kwaainet stop`.
+//! A problem the file already had in a key this edit leaves alone (say
+//! `log_level: verbose`, which a node starts with and only warns about) does
+//! not stop the edit: it is listed under `warnings`, omitted when empty.
 //!
 //! # `config check [FILE|-]` and `config replace FILE|-`
 //!
@@ -85,6 +89,8 @@ pub enum ErrorKind {
     WouldLoseComments,
     /// Reading or writing the file failed.
     Io,
+    /// A node is running, so the file was not edited (`kwaainet stop` first).
+    NodeRunning,
 }
 
 /// One problem, tied to the key it is about (`""` for the whole file).
@@ -96,7 +102,7 @@ pub struct KeyError {
 }
 
 impl KeyError {
-    fn new(key: &str, kind: ErrorKind, message: impl std::fmt::Display) -> Self {
+    pub fn new(key: &str, kind: ErrorKind, message: impl std::fmt::Display) -> Self {
         Self {
             key: key.to_string(),
             kind,
@@ -166,6 +172,23 @@ pub fn validate(cfg: &KwaaiNetConfig) -> Vec<KeyError> {
         }
     }
     out
+}
+
+/// Split problems from [`validate`] into those that touch a key in `changed`
+/// and those the file already had. A node starts with a file that has such a
+/// problem (start-up only warns), so a problem it already had must not block
+/// an edit, or a reload, of some other key.
+pub fn split_by_change(
+    errors: Vec<KeyError>,
+    changed: &[String],
+) -> (Vec<KeyError>, Vec<KeyError>) {
+    let touches = |key: &str| {
+        key.is_empty()
+            || changed.iter().any(|c| {
+                c == key || c.starts_with(&format!("{key}.")) || key.starts_with(&format!("{c}."))
+            })
+    };
+    errors.into_iter().partition(|e| touches(&e.key))
 }
 
 /// The result of checking a whole file.
@@ -385,6 +408,11 @@ impl WriteReport {
         }
     }
 
+    /// A report for a write refused before it began: nothing written.
+    pub fn refused(path: &Path, kind: ErrorKind, message: impl std::fmt::Display) -> Self {
+        Self::new(path).fail(KeyError::new("", kind, message))
+    }
+
     fn fail(mut self, e: KeyError) -> Self {
         self.errors.push(e);
         self
@@ -477,12 +505,22 @@ pub fn set(path: &Path, req: &SetRequest) -> WriteReport {
         Err(e) => return report.fail(edit_error(&e)),
     };
     let (check, loaded) = check_text(&report.file, &new_text);
-    if !check.ok {
+    let Some(loaded) = loaded else {
         report.errors = check.errors;
         return report;
+    };
+    // Refuse a problem this edit makes; report one the file already had.
+    let loaded_eff = effective_value(&loaded);
+    let mut changed = diff_paths(&effective_value(&before), &loaded_eff);
+    changed.extend(req.entries.iter().map(|(k, _)| k.clone()));
+    changed.extend(req.unset.iter().cloned());
+    let (caused, had) = split_by_change(check.errors, &changed);
+    if !caused.is_empty() {
+        report.errors = caused;
+        return report;
     }
+    report.warnings = had;
     // Each named key must load back as the value validation produced.
-    let loaded_eff = effective_value(&loaded.expect("checked"));
     for (key, _) in &req.entries {
         let p = edit::path(key);
         let want = edit::get_path(&target_eff, &p).filter(|v| !v.is_null());
@@ -582,15 +620,14 @@ fn raw_scalar(raw: &str) -> Value {
 /// both [`effective_value`]s: a changed leaf is set, a leaf `after` does not
 /// hold (a skipped default, `None`) is removed.
 pub fn diff_ops(before: &Value, after: &Value) -> Vec<Op> {
-    diff_paths(before, after)
+    keys::diff_segments(before, after)
         .into_iter()
-        .map(|key| {
-            let p = edit::path(&key);
-            match edit::get_path(after, &p).filter(|v| !v.is_null()) {
+        .map(
+            |p| match edit::get_path(after, &p).filter(|v| !v.is_null()) {
                 Some(v) => Op::Set(p, v.clone()),
                 None => Op::Remove(p),
-            }
-        })
+            },
+        )
         .collect()
 }
 

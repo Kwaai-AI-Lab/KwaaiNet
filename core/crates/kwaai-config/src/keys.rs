@@ -416,12 +416,24 @@ fn to<T: serde::Serialize>(v: &T) -> Value {
 /// from absent to `{max_tokens: 5}` is `shard.max_tokens`, not `shard`).
 /// `null` and absent are the same.
 pub fn diff_paths(a: &Value, b: &Value) -> Vec<String> {
+    diff_segments(a, b).iter().map(|p| p.join(".")).collect()
+}
+
+/// [`diff_paths`] as path segments, for edits: a mapping key may itself hold
+/// a `.` (a knowledge base named `docs.v2`), which the dotted text cannot
+/// tell from nesting.
+pub fn diff_segments(a: &Value, b: &Value) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    diff_into(Some(a), Some(b), "", &mut out);
+    diff_into(Some(a), Some(b), &mut Vec::new(), &mut out);
     out
 }
 
-fn diff_into(a: Option<&Value>, b: Option<&Value>, prefix: &str, out: &mut Vec<String>) {
+fn diff_into(
+    a: Option<&Value>,
+    b: Option<&Value>,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<Vec<String>>,
+) {
     let a = a.filter(|v| !v.is_null());
     let b = b.filter(|v| !v.is_null());
     let empty = Mapping::new();
@@ -440,13 +452,15 @@ fn diff_into(a: Option<&Value>, b: Option<&Value>, prefix: &str, out: &mut Vec<S
                 }
             }
             for k in keys {
-                diff_into(ma.get(k), mb.get(k), &join(prefix, &key_text(k)), out);
+                prefix.push(key_text(k));
+                diff_into(ma.get(k), mb.get(k), prefix, out);
+                prefix.pop();
             }
             return;
         }
     }
     if a != b && !prefix.is_empty() {
-        out.push(prefix.to_string());
+        out.push(prefix.clone());
     }
 }
 
@@ -458,14 +472,6 @@ pub fn key_text(k: &Value) -> String {
             .unwrap_or_default()
             .trim_end()
             .to_string(),
-    }
-}
-
-fn join(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        key.to_string()
-    } else {
-        format!("{prefix}.{key}")
     }
 }
 

@@ -143,13 +143,29 @@ impl ConfigStore {
             }
         };
         let (report, cfg) = ops::check_text(&self.path.display().to_string(), &text);
-        match cfg {
-            Some(cfg) if report.ok => Ok(cfg),
-            _ => Err(ReloadError::Invalid {
+        let Some(cfg) = cfg else {
+            return Err(ReloadError::Invalid {
                 path: self.path.clone(),
                 problems: report.errors,
-            }),
+            });
+        };
+        // Refuse a problem the new file brings; one the running node already
+        // started with is only repeated as a warning.
+        let changed = diff_paths(&effective_value(&self.file()), &effective_value(&cfg));
+        let (caused, had) = ops::split_by_change(report.errors, &changed);
+        if !caused.is_empty() {
+            return Err(ReloadError::Invalid {
+                path: self.path.clone(),
+                problems: caused,
+            });
         }
+        for p in had {
+            warn!(
+                "config {}: {} (unchanged, so the reload goes ahead)",
+                p.key, p.message
+            );
+        }
+        Ok(cfg)
     }
 
     fn adopt(&self, fresh: KwaaiNetConfig) -> Change {
