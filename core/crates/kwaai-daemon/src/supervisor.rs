@@ -38,7 +38,8 @@ const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A child that lived this long before exiting gets a fresh backoff.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
-const SOCKET_WAIT: Duration = Duration::from_secs(60);
+/// How long a worker waits for the node before it is spawned anyway.
+const READY_WAIT: Duration = Duration::from_secs(60);
 const TERM_GRACE: Duration = Duration::from_secs(5);
 /// How often a started worker is asked whether it is ready yet.
 const READY_POLL: Duration = Duration::from_secs(1);
@@ -73,9 +74,9 @@ pub struct Worker {
     pub decide: Decide,
     /// Whether it is ready. Until then it is reported as starting.
     pub ready: Ready,
-    /// An address (`/unix/<path>` or `/ip4/<host>/tcp/<port>`) that must
-    /// answer before the worker is spawned, if it needs one.
-    pub wait_for: Option<String>,
+    /// Whether it must not be spawned before the node is ready for it
+    /// ([`Supervisor::node_ready`]).
+    pub needs_node: bool,
     /// Keys, or whole sub-trees, the worker reads when it starts: a reload
     /// that changes one restarts it while it runs.
     pub settings: Vec<&'static str>,
@@ -100,7 +101,7 @@ impl Worker {
             log,
             decide: Box::new(decide),
             ready: Box::new(|| true),
-            wait_for: None,
+            needs_node: false,
             settings: Vec::new(),
             stop_orphan: None,
         }
@@ -178,6 +179,7 @@ pub struct WorkerChange {
 /// too (a closed channel reads as a stop); nothing then waits for them to go.
 pub struct Supervisor {
     slots: Mutex<Vec<Slot>>,
+    node_ready: watch::Sender<bool>,
 }
 
 struct Slot {
@@ -215,7 +217,14 @@ impl Supervisor {
             .collect();
         Self {
             slots: Mutex::new(slots),
+            node_ready: watch::channel(false).0,
         }
+    }
+
+    /// The node can serve its workers now: those with [`Worker::needs_node`]
+    /// may be spawned. The node says so; the supervisor never probes for it.
+    pub fn node_ready(&self) {
+        self.node_ready.send_replace(true);
     }
 
     /// Start what `cfg` turns on. Needs a tokio runtime.
@@ -234,7 +243,7 @@ impl Supervisor {
             let name = slot.worker.name;
             match ((slot.worker.decide)(cfg), slot.run.is_some()) {
                 (Decision::Start, false) => {
-                    slot.launch();
+                    slot.launch(self.node_ready.subscribe());
                     info!("{name}: starting");
                     out.push(WorkerChange {
                         name,
@@ -243,7 +252,7 @@ impl Supervisor {
                 }
                 (Decision::Start, true) if touches(&slot.worker.settings, changed) => {
                     slot.halt();
-                    slot.launch();
+                    slot.launch(self.node_ready.subscribe());
                     info!("{name}: restarting, a setting it reads changed");
                     out.push(WorkerChange {
                         name,
@@ -307,7 +316,7 @@ impl Supervisor {
 }
 
 impl Slot {
-    fn launch(&mut self) {
+    fn launch(&mut self, node_ready: watch::Receiver<bool>) {
         let (stop, rx) = watch::channel(false);
         let before = std::mem::take(&mut self.stopping);
         *lock(&self.state) = WorkerState::Starting { pid: None };
@@ -315,6 +324,7 @@ impl Slot {
             self.worker.clone(),
             self.state.clone(),
             rx,
+            node_ready,
             before,
         ));
         self.run = Some(Run { stop, task });
@@ -396,6 +406,7 @@ async fn supervise(
     worker: Arc<Worker>,
     state: Arc<Mutex<WorkerState>>,
     stop: watch::Receiver<bool>,
+    node_ready: watch::Receiver<bool>,
     before: Vec<JoinHandle<()>>,
 ) {
     let state = StateWriter {
@@ -418,9 +429,9 @@ async fn supervise(
     if let Some(stop_orphan) = worker.stop_orphan {
         sweep_orphan(name, stop_orphan).await;
     }
-    if let Some(addr) = &worker.wait_for {
+    if worker.needs_node {
         tokio::select! {
-            _ = wait_for_address(addr) => {}
+            _ = wait_for_node(name, node_ready) => {}
             _ = &mut stopping => return,
         }
     }
@@ -620,50 +631,13 @@ async fn terminate(
     info!("{name} killed");
 }
 
-/// A worker that registers over the control socket needs it to answer
-/// first. Gives up after [`SOCKET_WAIT`] and lets the spawn/backoff loop cope.
-async fn wait_for_address(addr: &str) {
-    let deadline = Instant::now() + SOCKET_WAIT;
-    loop {
-        if socket_answers(addr).await {
-            return;
-        }
-        if Instant::now() >= deadline {
-            warn!("{addr} not answering after {SOCKET_WAIT:?}; spawning anyway");
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+/// Gives up after [`READY_WAIT`] and lets the spawn/backoff loop cope.
+async fn wait_for_node(name: &str, mut ready: watch::Receiver<bool>) {
+    match tokio::time::timeout(READY_WAIT, ready.wait_for(|up| *up)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => warn!("{name}: the node stopped before it was ready"),
+        Err(_) => warn!("{name}: the node is not ready after {READY_WAIT:?}; spawning anyway"),
     }
-}
-
-/// A bare connect with a short timeout. `P2PClient::connect` retries eleven
-/// times, and on Windows each refused loopback connect costs ~2 s, so a
-/// probe through it lagged readiness by ~23 s.
-async fn socket_answers(addr: &str) -> bool {
-    let probe = Duration::from_secs(1);
-    if let Some(path) = addr.strip_prefix("/unix/") {
-        #[cfg(unix)]
-        return tokio::time::timeout(probe, tokio::net::UnixStream::connect(path))
-            .await
-            .is_ok_and(|r| r.is_ok());
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            return false;
-        }
-    }
-    let mut parts = addr.split('/').filter(|s| !s.is_empty());
-    let (Some(_ip4), Some(host), Some(_tcp), Some(port)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    tokio::time::timeout(
-        probe,
-        tokio::net::TcpStream::connect((host, port.parse().unwrap_or(0))),
-    )
-    .await
-    .is_ok_and(|r| r.is_ok())
 }
 
 // ---------------------------------------------------------------------------

@@ -30,11 +30,13 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
 
-use kwaai_hivemind_dht::DHTStorage;
-use kwaai_p2p::{
-    reachability::{Reachability, Source},
-    NetworkHandle,
+use kwaai_p2p::hivemind::DHTStorage;
+use kwaai_p2p::network::{
+    view, ConnectTarget, DhtKeyNames, DhtRecordsQuery, DhtRecordsView, LocalNetwork, Network,
+    NetworkError, PeersView,
 };
+use kwaai_p2p::peers_view::KnownPeers;
+use kwaai_p2p::NetworkHandle;
 use kwaai_rpc::v1::{
     client_frame,
     error::Code as ErrorCode,
@@ -99,6 +101,10 @@ pub struct KwaaiNetService {
     /// This node's own hivemind DHT store, filled in alongside `net`. Late-bound
     /// for the same reason, and empty means the same two things.
     dht: Arc<RwLock<Option<DHTStorage>>>,
+    /// The `Network` service over the same two slots. `Session`'s network,
+    /// connect and DHT-record requests call it, and start-up serves it as
+    /// gRPC, so the two surfaces run one piece of code.
+    network: Arc<LocalNetwork>,
     /// Captured at service construction so StatusReply.uptime_secs can
     /// report a process-level uptime without a separate clock.
     started_at: Instant,
@@ -144,11 +150,21 @@ struct RagShared {
 
 impl KwaaiNetService {
     pub fn new(config: KwaaiNetConfig) -> Self {
+        let config = Arc::new(config);
+        let net: Arc<RwLock<Option<NetworkHandle>>> = Arc::new(RwLock::new(None));
+        let dht: Arc<RwLock<Option<DHTStorage>>> = Arc::new(RwLock::new(None));
+        let network = Arc::new(LocalNetwork::with_slots(
+            net.clone(),
+            dht.clone(),
+            dht_key_names(config.clone()),
+            KnownPeers::from_addrs(&config.initial_peers, &config.trusted_relays),
+        ));
         Self {
-            config: Arc::new(config),
+            config,
             inference: Arc::new(Mutex::new(None)),
-            net: Arc::new(RwLock::new(None)),
-            dht: Arc::new(RwLock::new(None)),
+            net,
+            dht,
+            network,
             started_at: Instant::now(),
             conversations: Arc::default(),
             #[cfg(feature = "rag")]
@@ -248,7 +264,7 @@ impl KwaaiNet for KwaaiNetService {
         let cfg = self.config.clone();
         let inference_slot = self.inference.clone();
         let net_slot = self.net.clone();
-        let dht_slot = self.dht.clone();
+        let network = self.network.clone();
         let started_at = self.started_at;
         let conversations = self.conversations.clone();
         #[cfg(feature = "rag")]
@@ -306,9 +322,10 @@ impl KwaaiNet for KwaaiNetService {
                             match net_slot.read().await.clone() {
                                 Some(handle) => match handle.network_snapshot().await {
                                     Ok(snapshot) => {
-                                        let bootstraps = crate::peers_view::bootstrap_peer_ids();
-                                        let (total, reachable) =
-                                            bootstrap_health(&snapshot, &bootstraps);
+                                        let (total, reachable) = view::bootstrap_health(
+                                            &snapshot,
+                                            &network.known_peers().bootstraps,
+                                        );
                                         (snapshot.routing.len() as u32, total, reachable)
                                     }
                                     Err(_) => (0, 0, 0),
@@ -354,6 +371,7 @@ impl KwaaiNet for KwaaiNetService {
                         spawn_session_shard_run(
                             id,
                             req,
+                            net_slot.clone(),
                             conversations.clone(),
                             out_tx.clone(),
                             cancels.clone(),
@@ -366,6 +384,7 @@ impl KwaaiNet for KwaaiNetService {
                             id,
                             req,
                             cfg.clone(),
+                            net_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -377,6 +396,7 @@ impl KwaaiNet for KwaaiNetService {
                             id,
                             req,
                             cfg.clone(),
+                            net_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -387,7 +407,7 @@ impl KwaaiNet for KwaaiNetService {
                         spawn_session_network(
                             id,
                             req,
-                            net_slot.clone(),
+                            network.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -395,18 +415,11 @@ impl KwaaiNet for KwaaiNetService {
                     }
 
                     client_frame::Body::Connect(req) => {
-                        spawn_session_connect(id, req, net_slot.clone(), out_tx.clone()).await;
+                        spawn_session_connect(id, req, network.clone(), out_tx.clone()).await;
                     }
 
                     client_frame::Body::DhtRecords(req) => {
-                        spawn_session_dht_records(
-                            id,
-                            req,
-                            dht_slot.clone(),
-                            cfg.clone(),
-                            out_tx.clone(),
-                        )
-                        .await;
+                        spawn_session_dht_records(id, req, network.clone(), out_tx.clone()).await;
                     }
 
                     client_frame::Body::Cancel(Cancel { target_id }) => {
@@ -2063,6 +2076,7 @@ fn shard_run_turns(req: &ShardRunRequest) -> Result<Vec<crate::shard_cmd::Turn>,
 async fn spawn_session_shard_run(
     id: u64,
     req: ShardRunRequest,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
     conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
@@ -2104,7 +2118,10 @@ async fn spawn_session_shard_run(
     tokio::spawn(async move {
         use futures::StreamExt as _;
 
-        let mut stream = Box::pin(crate::shard_cmd::run_streaming(opts));
+        // The node's own handle: the run reaches peers through this process's
+        // swarm, never through the control socket.
+        let rpc = net.read().await.clone().ok_or_else(node_starting);
+        let mut stream = Box::pin(crate::shard_cmd::run_streaming(rpc, opts));
 
         loop {
             tokio::select! {
@@ -2249,6 +2266,27 @@ fn coverage_identity(u: &BlockCoverageUpdate) -> CoverageIdentity {
     (u.total_blocks, u.covered_blocks, u.full_coverage, peers)
 }
 
+/// The error a peer operation reports while the swarm slot is still empty.
+/// The slot fills as the node starts, so retrying is right.
+fn node_starting() -> anyhow::Error {
+    anyhow::anyhow!("the p2p node is still starting; retry shortly")
+}
+
+/// What discovery needs from this node: its own swarm handle, its peer id,
+/// and the peers to ask first. The handle, never the control socket.
+async fn own_node(
+    net: &RwLock<Option<NetworkHandle>>,
+    cfg: &KwaaiNetConfig,
+) -> Result<(NetworkHandle, libp2p::PeerId, Vec<String>)> {
+    let handle = net.read().await.clone().ok_or_else(node_starting)?;
+    let peer_id = handle.peer_id();
+    Ok((
+        handle,
+        peer_id,
+        crate::shard_cmd::discovery_bootstrap_peers(cfg),
+    ))
+}
+
 /// Serve a `block_coverage` op within a Session: query the DHT for the
 /// model's block servers and emit one BlockCoverageUpdate (one-shot) or
 /// one per refresh interval until cancelled (subscribe).
@@ -2256,6 +2294,7 @@ async fn spawn_session_block_coverage(
     id: u64,
     req: BlockCoverageRequest,
     cfg: Arc<KwaaiNetConfig>,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2286,8 +2325,7 @@ async fn spawn_session_block_coverage(
         // The gRPC server binds before p2pd is up during daemon startup,
         // so the p2pd connection is (re)established lazily: a one-shot
         // fetch fails fast, a subscription just retries next tick.
-        let mut discovery: Option<(kwaai_p2p_daemon::P2PClient, libp2p::PeerId, Vec<String>)> =
-            None;
+        let mut discovery: Option<(NetworkHandle, libp2p::PeerId, Vec<String>)> = None;
 
         // Identity of the last snapshot actually sent, and when it went
         // out — together these drive the change/heartbeat decision below.
@@ -2296,7 +2334,7 @@ async fn spawn_session_block_coverage(
 
         loop {
             if discovery.is_none() {
-                match crate::shard_cmd::connect_for_discovery(&cfg).await {
+                match own_node(&net, &cfg).await {
                     Ok(conn) => discovery = Some(conn),
                     Err(e) if !req.subscribe => {
                         let _ = out_tx
@@ -2514,6 +2552,7 @@ async fn spawn_session_storage_discovery(
     id: u64,
     req: StorageDiscoveryRequest,
     cfg: Arc<KwaaiNetConfig>,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2535,8 +2574,7 @@ async fn spawn_session_storage_discovery(
         // As with block coverage, the gRPC server binds before p2pd is
         // up, so the connection is established lazily: a one-shot fails
         // fast, a subscription retries on the next tick.
-        let mut discovery: Option<(kwaai_p2p_daemon::P2PClient, libp2p::PeerId, Vec<String>)> =
-            None;
+        let mut discovery: Option<(NetworkHandle, libp2p::PeerId, Vec<String>)> = None;
 
         // Identity of the last resolved snapshot actually sent, and when
         // it went out — together these drive the change/heartbeat
@@ -2547,7 +2585,7 @@ async fn spawn_session_storage_discovery(
 
         loop {
             if discovery.is_none() {
-                match crate::shard_cmd::connect_for_discovery(&cfg).await {
+                match own_node(&net, &cfg).await {
                     Ok(conn) => discovery = Some(conn),
                     Err(e) if !req.subscribe => {
                         let _ = out_tx
@@ -2746,7 +2784,7 @@ fn build_storage_peers(
 /// then costs about one timeout rather than one per unreachable node,
 /// which matters because unreachable nodes are the common case on a
 /// NAT-heavy network.
-async fn probe_storage_peers(client: &kwaai_p2p_daemon::P2PClient, peers: &mut [StoragePeer]) {
+async fn probe_storage_peers(client: &NetworkHandle, peers: &mut [StoragePeer]) {
     let probes = peers.iter().map(|peer| {
         let parsed = peer.peer_id.parse::<libp2p::PeerId>();
         async move {
@@ -2895,7 +2933,7 @@ fn network_identity(u: &NetworkUpdate) -> NetworkIdentity {
 async fn spawn_session_network(
     id: u64,
     req: NetworkRequest,
-    net: Arc<RwLock<Option<NetworkHandle>>>,
+    network: Arc<LocalNetwork>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2911,9 +2949,9 @@ async fn spawn_session_network(
         // Resolve the handle once. The slot is filled during node startup and
         // never cleared, so a subscription that finds it empty would spin
         // forever — better to say so immediately and let the client decide.
-        let handle = match net.read().await.clone() {
-            Some(h) => h,
-            None => {
+        let handle = match network.handle().await {
+            Ok(h) => h,
+            Err(_) => {
                 // The slot fills as the node starts, so retrying is right.
                 let (code, msg) = (
                     ErrorCode::Unavailable,
@@ -2931,9 +2969,6 @@ async fn spawn_session_network(
             DEFAULT_NETWORK_INTERVAL_SECS
         };
 
-        let bootstraps = crate::peers_view::bootstrap_peer_ids();
-        let trusted_relays = crate::peers_view::trusted_relay_peer_ids();
-
         // The reachability event source. `changed()` fires only on a genuine
         // change — address churn and repeated identifies do not move it — so
         // this arm cannot become chatty.
@@ -2946,8 +2981,9 @@ async fn spawn_session_network(
         let mut reason = UpdateReason::Tick;
 
         loop {
-            let snapshot = match handle.network_snapshot().await {
-                Ok(s) => s,
+            // The same projection `Network.Peers` answers with.
+            let view = match network.peers().await {
+                Ok(v) => v,
                 Err(e) => {
                     // The swarm is gone (shutdown, or the service task died).
                     // Nothing a retry can fix, so end the operation rather than
@@ -2963,7 +2999,7 @@ async fn spawn_session_network(
                 }
             };
 
-            let update = build_network_update(&snapshot, &bootstraps, &trusted_relays, reason);
+            let update = wire_network_update(view, reason);
 
             // Same change/heartbeat contract as block coverage: suppress
             // snapshots that would tell the client nothing, but never go
@@ -3055,34 +3091,31 @@ async fn spawn_session_network(
 async fn spawn_session_connect(
     id: u64,
     req: ConnectRequest,
-    net: Arc<RwLock<Option<NetworkHandle>>>,
+    network: Arc<LocalNetwork>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
 ) {
     tokio::spawn(async move {
-        let Some(handle) = net.read().await.clone() else {
-            let _ = out_tx
-                .send(Ok(error_frame(
-                    id,
-                    ErrorCode::Unimplemented,
-                    "connect requires the native p2p stack",
-                )))
-                .await;
-            return;
+        let target = ConnectTarget {
+            peer_id: req.peer_id,
+            ..Default::default()
         };
-
-        // A bare `/p2p/<id>` has no transport, which is precisely what makes
-        // the handle resolve it through the DHT rather than dial an address.
-        let reply = match handle.connect_peer(&format!("/p2p/{}", req.peer_id)).await {
-            Ok(_) => ConnectReply {
+        // Already connected counts as success inside `connect`: the caller
+        // wanted a connection to this peer and there is one.
+        let reply = match network.connect(target).await {
+            Ok(()) => ConnectReply {
                 connected: true,
                 error: String::new(),
             },
-            // Already connected is success: the caller wanted a connection to
-            // this peer and there is one.
-            Err(kwaai_p2p::P2PError::AlreadyConnected) => ConnectReply {
-                connected: true,
-                error: String::new(),
-            },
+            Err(NetworkError::NotReady) => {
+                let _ = out_tx
+                    .send(Ok(error_frame(
+                        id,
+                        ErrorCode::Unimplemented,
+                        "connect requires the native p2p stack",
+                    )))
+                    .await;
+                return;
+            }
             Err(e) => ConnectReply {
                 connected: false,
                 error: e.to_string(),
@@ -3099,15 +3132,6 @@ async fn spawn_session_connect(
     });
 }
 
-/// Records returned when the request names no `limit`, and the ceiling any
-/// `limit` is clamped to.
-///
-/// A reply has to fit one gRPC frame, and tonic's client default
-/// `max_decoding_message_size` is 4 MiB. The store's own bound is a million
-/// entries, whose metadata alone would be ~100 MB.
-const DHT_RECORDS_DEFAULT_LIMIT: usize = 500;
-const DHT_RECORDS_MAX_LIMIT: usize = 5_000;
-
 /// Serve a `dht_records` op: enumerate this node's own hivemind DHT store.
 ///
 /// One-shot: the store moves on the ~120 s announce cycle, so a client that
@@ -3115,314 +3139,181 @@ const DHT_RECORDS_MAX_LIMIT: usize = 5_000;
 async fn spawn_session_dht_records(
     id: u64,
     req: DhtRecordsRequest,
-    dht: Arc<RwLock<Option<DHTStorage>>>,
-    cfg: Arc<KwaaiNetConfig>,
+    network: Arc<LocalNetwork>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
 ) {
     tokio::spawn(async move {
-        let fail = |code, msg: String| {
-            let out_tx = out_tx.clone();
-            async move {
-                let _ = out_tx.send(Ok(error_frame(id, code, &msg))).await;
+        let query = DhtRecordsQuery {
+            key_ids: req.key_ids,
+            include_values: req.include_values,
+            limit: req.limit,
+        };
+        let frame = match network.dht_records(query).await {
+            Ok(view) => ServerFrame {
+                id,
+                body: Some(server_frame::Body::DhtRecords(wire_dht_records(view))),
+            },
+            Err(e) => {
+                let code = match e {
+                    // The slot fills as the node starts, so retrying is right.
+                    NetworkError::NotReady => ErrorCode::Unavailable,
+                    NetworkError::InvalidArgument(_) => ErrorCode::InvalidArgument,
+                    _ => ErrorCode::Internal,
+                };
+                let _ = out_tx.send(Ok(error_frame(id, code, &e.to_string()))).await;
+                return;
             }
         };
-        // The slot fills as the node starts, so retrying is right.
-        let Some(storage) = dht.read().await.clone() else {
-            let msg = "the p2p node is still starting; retry shortly";
-            return fail(ErrorCode::Unavailable, msg.to_string()).await;
-        };
-
-        // Values are up to MAX_VALUE_BYTES each, so a whole-store listing that
-        // carried them could not fit a frame at any useful limit.
-        if req.include_values && req.key_ids.is_empty() {
-            let msg = "include_values needs key_ids: values are only served for named records";
-            return fail(ErrorCode::InvalidArgument, msg.to_string()).await;
-        }
-        let keys = match parse_key_ids(&req.key_ids) {
-            Ok(keys) => keys,
-            Err(msg) => return fail(ErrorCode::InvalidArgument, msg).await,
-        };
-        let limit = match req.limit as usize {
-            0 => DHT_RECORDS_DEFAULT_LIMIT,
-            n => n.min(DHT_RECORDS_MAX_LIMIT),
-        };
-
-        // A full listing walks a million-entry store under its read lock.
-        let include_values = req.include_values;
-        let built = tokio::task::spawn_blocking(move || {
-            build_dht_records(&storage, &cfg, include_values, &keys, limit)
-        })
-        .await;
-        let reply = match built {
-            Ok(reply) => reply,
-            Err(e) => return fail(ErrorCode::Internal, format!("dht_records failed: {e}")).await,
-        };
-        let _ = out_tx
-            .send(Ok(ServerFrame {
-                id,
-                body: Some(server_frame::Body::DhtRecords(reply)),
-            }))
-            .await;
+        let _ = out_tx.send(Ok(frame)).await;
         let _ = out_tx.send(Ok(done_frame(id))).await;
     });
 }
 
-/// Decode `key_ids` to raw DHT keys, accepting either case and a `0x` prefix.
-fn parse_key_ids(ids: &[String]) -> Result<BTreeSet<Vec<u8>>, String> {
-    ids.iter()
-        .map(|id| {
-            let digits = id
-                .strip_prefix("0x")
-                .or_else(|| id.strip_prefix("0X"))
-                .unwrap_or(id);
-            match hex::decode(digits) {
-                Ok(key) if !key.is_empty() => Ok(key),
-                _ => Err(format!("key_ids: {id:?} is not a hex DHT id")),
-            }
-        })
-        .collect()
+/// The names the domains publish DHT records under, read from the node's
+/// settings at each listing.
+fn dht_key_names(cfg: Arc<KwaaiNetConfig>) -> DhtKeyNames {
+    Arc::new(move || {
+        // Registries first, then the block keys: the order Session listed
+        // them in before the names moved to the domains.
+        let mut names = crate::shard_cmd::dht_registry_key_names();
+        names.extend(crate::vpk::dht_key_names());
+        names.extend(crate::shard_cmd::dht_block_key_names(&cfg));
+        names
+    })
 }
 
-/// Build a `dht_records` reply. Blocking: it takes the store's locks.
-fn build_dht_records(
-    storage: &DHTStorage,
-    cfg: &KwaaiNetConfig,
-    include_values: bool,
-    keys: &BTreeSet<Vec<u8>>,
-    limit: usize,
-) -> DhtRecordsReply {
-    let known = crate::dht_records::known_keys(cfg);
-    let names: HashMap<&str, &str> = known
-        .iter()
-        .map(|k| (k.key_id.as_str(), k.name.as_str()))
-        .collect();
-    let now = kwaai_hivemind_dht::value::get_dht_time();
-
-    // Counted before truncation: a client comparing it against `records`
-    // is how it learns the listing was cut short.
-    let (matched, total_records) = if keys.is_empty() {
-        storage.local_records_page(limit)
-    } else {
-        let mut rows = storage.local_records_for(keys);
-        let total = rows.len();
-        rows.truncate(limit);
-        (rows, total)
-    };
-
-    let mut budget = crate::dht_records::ValueBudget::default();
-    let records: Vec<_> = matched
-        .iter()
-        .map(|record| {
-            let key_id = hex::encode(&record.summary.key);
-            // Read from this row's own tier, or a cache row would show the
-            // primary tier's value. A row gone since the listing is flagged.
-            let held = include_values.then(|| {
-                storage
-                    .with_local_record(&record.summary.key, record.in_cache, |v, _| {
-                        crate::dht_records::hold_value(v, &budget)
-                    })
-                    .unwrap_or(crate::dht_records::HeldValue::Vanished)
-            });
-            crate::dht_records::local_record(
-                record,
-                held,
-                names.get(key_id.as_str()).copied().unwrap_or_default(),
-                now,
-                &mut budget,
-            )
-        })
-        .collect();
-
+/// A record listing as `Session` sends it.
+fn wire_dht_records(view: DhtRecordsView) -> DhtRecordsReply {
     DhtRecordsReply {
         server_time: now_rfc3339(),
-        values_truncated: records.iter().any(|r| r.values_truncated),
-        records,
-        known_keys: known,
-        total_records: total_records as u32,
+        values_truncated: view.values_truncated,
+        records: view.records.into_iter().map(wire_dht_record).collect(),
+        known_keys: view
+            .known_keys
+            .into_iter()
+            .map(|k| kwaai_rpc::v1::DhtKnownKey {
+                key_id: k.key_id,
+                name: k.name,
+            })
+            .collect(),
+        total_records: view.total_records,
     }
 }
 
-/// A bootstrap counts as reachable while it is connected or accepted a
-/// connection within this window. Recency rather than the live set because
-/// bootstraps close idle connections (~30 s), and the announce loop
-/// re-contacts every bootstrap every ~300 s ± 30 s — so a healthy idle node
-/// refreshes well inside the window, while one that cannot reach any
-/// bootstrap ages out after missing two-plus cycles. The routing table is
-/// deliberately not consulted: kad seeds it with the configured addresses
-/// before any dial succeeds, so membership proves nothing.
-const BOOTSTRAP_CONTACT_WINDOW: std::time::Duration = std::time::Duration::from_secs(900);
-
-/// `(bootstrap_total, bootstrap_reachable)` for the configured bootstrap
-/// set, as defined on `StatusReply` in kwaai.proto — the one computation
-/// behind both the status frame and the network feed, so the two surfaces
-/// can never disagree.
-fn bootstrap_health(
-    snapshot: &kwaai_p2p::NetworkSnapshot,
-    bootstraps: &std::collections::HashSet<libp2p::PeerId>,
-) -> (u32, u32) {
-    use std::collections::HashSet;
-    // Both checks are load-bearing: `last_contact` is stamped at establish
-    // time, so a connection older than the window that is still open would
-    // read as gone without the live-set check.
-    let connected: HashSet<_> = snapshot.peers.iter().map(|p| p.peer_id).collect();
-    let recent: HashSet<_> = snapshot
-        .last_contact
-        .iter()
-        .filter(|(_, ago)| *ago <= BOOTSTRAP_CONTACT_WINDOW)
-        .map(|(p, _)| *p)
-        .collect();
-    let reachable = bootstraps
-        .iter()
-        .filter(|b| connected.contains(b) || recent.contains(b))
-        .count();
-    (bootstraps.len() as u32, reachable as u32)
+/// A DHT record row as `Session` sends it.
+fn wire_dht_record(r: crate::dht_records::DhtRecord) -> kwaai_rpc::v1::DhtRecord {
+    use crate::dht_records::DhtRecordKind as Kind;
+    use kwaai_rpc::v1::DhtRecordKind as WireKind;
+    kwaai_rpc::v1::DhtRecord {
+        key_id: r.key_id,
+        key_name: r.key_name,
+        kind: match r.kind {
+            Kind::Regular => WireKind::Regular as i32,
+            Kind::Dictionary => WireKind::Dictionary as i32,
+        },
+        in_cache: r.in_cache,
+        subkey_count: r.subkey_count,
+        value_bytes: r.value_bytes,
+        expiration: r.expiration,
+        expires_in_secs: r.expires_in_secs,
+        latest_expiration: r.latest_expiration,
+        dict_maxsize: r.dict_maxsize,
+        value: r.value.map(wire_dht_value),
+        subkeys: r
+            .subkeys
+            .into_iter()
+            .map(|k| kwaai_rpc::v1::DhtSubkey {
+                subkey: k.subkey,
+                expiration: k.expiration,
+                expires_in_secs: k.expires_in_secs,
+                value_bytes: k.value_bytes,
+                value: k.value.map(wire_dht_value),
+            })
+            .collect(),
+        values_truncated: r.values_truncated,
+    }
 }
 
-/// Project a [`kwaai_p2p::NetworkSnapshot`] onto the wire type.
-///
-/// Classification (relay-vs-direct, bootstrap, trusted-relay) and the sort
-/// order come from [`crate::peers_view`], shared with `kwaainet p2p peers
-/// list` so both surfaces describe the same network the same way.
-fn build_network_update(
-    snapshot: &kwaai_p2p::NetworkSnapshot,
-    bootstraps: &std::collections::HashSet<libp2p::PeerId>,
-    trusted_relays: &std::collections::HashSet<libp2p::PeerId>,
-    reason: UpdateReason,
-) -> NetworkUpdate {
-    use crate::peers_view::{classify_addr, dht_role, group_index, ConnKind, DhtRole};
+fn wire_dht_value(v: crate::dht_records::DhtValueView) -> kwaai_rpc::v1::DhtValueView {
+    kwaai_rpc::v1::DhtValueView {
+        msgpack_type: v.msgpack_type,
+        rendered: v.rendered,
+        raw_bytes: v.raw_bytes,
+        ext_code: v.ext_code,
+        decoded: v.decoded,
+    }
+}
+
+/// The network view as `Session` sends it. The projection itself is
+/// `kwaai_p2p::network::view`, shared with `Network.Peers`.
+fn wire_network_update(view: PeersView, reason: UpdateReason) -> NetworkUpdate {
+    use kwaai_p2p::peers_view::{ConnKind, DhtRole};
     use kwaai_rpc::v1::{DhtRole as WireDhtRole, KadStatus as WireKadStatus};
-    use libp2p::kad::NodeStatus;
 
-    let connected_ids: std::collections::HashSet<libp2p::PeerId> =
-        snapshot.peers.iter().map(|p| p.peer_id).collect();
-
-    let mut connected: Vec<(u8, String, ConnectedPeer)> = snapshot
-        .peers
-        .iter()
-        .map(|p| {
-            let kind = classify_addr(&p.addr);
-            let is_bootstrap = bootstraps.contains(&p.peer_id);
-            let is_trusted_relay = trusted_relays.contains(&p.peer_id);
-            let peer_id = p.peer_id.to_base58();
-
-            let wire = ConnectedPeer {
-                peer_id: peer_id.clone(),
-                addr: p.addr.to_string(),
-                kind: match kind {
-                    ConnKind::Direct => PeerConnKind::Direct as i32,
-                    ConnKind::Relay => PeerConnKind::Relay as i32,
-                },
-                direction: p.direction.as_str().to_string(),
-                is_bootstrap,
-                is_trusted_relay,
-                protocols: p.protocols.clone(),
-                // Saturating rather than wrapping: an absurd RTT should show as
-                // "very large", never as a small number.
-                rtt_ms: p
-                    .rtt
-                    .map(|d| d.as_millis().min(u32::MAX as u128) as u32)
-                    .unwrap_or(0),
-                agent_version: p.agent_version.clone().unwrap_or_default(),
-                via: p.via.as_ref().map(|a| a.to_string()).unwrap_or_default(),
-                dcutr: p.dcutr,
-                dht_role: match dht_role(&p.protocols) {
-                    DhtRole::Server => WireDhtRole::Server as i32,
-                    DhtRole::Client => WireDhtRole::Client as i32,
-                    DhtRole::Unknown => WireDhtRole::Unknown as i32,
-                },
-            };
-            (
-                group_index(is_bootstrap, is_trusted_relay, kind),
-                peer_id,
-                wire,
-            )
-        })
-        .collect();
-
-    // Stable across polls: group, then peer id. An unstable order makes a live
-    // view flicker as rows swap under the user.
-    connected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    // Linear scans over `last_contact` would be quadratic in the routing table;
-    // it is a small bounded cache, so one map serves the whole projection.
-    let last_contact: std::collections::HashMap<_, _> = snapshot
-        .last_contact
-        .iter()
-        .map(|(p, ago)| (*p, *ago))
-        .collect();
-
-    let mut routing: Vec<RoutingPeer> = snapshot
-        .routing
-        .iter()
-        .map(|p| RoutingPeer {
-            peer_id: p.peer_id.to_base58(),
-            connected: connected_ids.contains(&p.peer_id),
-            is_bootstrap: bootstraps.contains(&p.peer_id),
-            addrs: p.addrs.iter().map(|a| a.to_string()).collect(),
-            kad_status: match p.status {
-                NodeStatus::Connected => WireKadStatus::Connected as i32,
-                NodeStatus::Disconnected => WireKadStatus::Disconnected as i32,
-            },
-            bucket: p.bucket as u32,
-            bucket_entries: p.bucket_entries as u32,
-            bucket_capacity: libp2p::kad::K_VALUE.get() as u32,
-            bucket_pending: p.bucket_pending,
-            // Fixed-width so distances sort and compare as strings, which is
-            // the only thing a client can usefully do with a 256-bit number.
-            distance: format!("{:064x}", p.distance.0),
-            last_contact_secs: last_contact.get(&p.peer_id).map(|ago| ago.as_secs() as u32),
-        })
-        .collect();
-    routing.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
-
-    // Spelled out rather than derived from Debug: these strings are wire
-    // contract (documented in kwaai.proto and matched by the GUI), so they must
-    // not follow a Rust variant rename.
-    let (reachability, reachability_source) = match &snapshot.reachability {
-        Reachability::Unknown => ("unknown", ""),
-        Reachability::Public { source, .. } => (
-            "public",
-            match source {
-                Source::IdentifyConsensus => "identify",
-                Source::Upnp => "upnp",
-                Source::AutoNat => "autonat",
-                Source::Declared => "declared",
-            },
-        ),
-        Reachability::Private => ("private", ""),
-    };
-
-    let (bootstrap_total, bootstrap_reachable) = bootstrap_health(snapshot, bootstraps);
-
+    let s = view.self_status;
     NetworkUpdate {
         server_time: now_rfc3339(),
         reason: reason as i32,
         self_status: Some(SelfStatus {
-            peer_id: snapshot.local_peer_id.to_base58(),
-            reachability: reachability.to_string(),
-            reachability_source: reachability_source.to_string(),
-            using_relay: !snapshot.relay_addrs.is_empty(),
-            // Mirrors the announce loop's own gate: a node that does not know
-            // where it stands should not be telling the network it is direct.
-            announceable: !matches!(snapshot.reachability, Reachability::Unknown),
-            listen_addrs: snapshot
-                .listen_addrs
-                .iter()
-                .map(|a| a.to_string())
-                .collect(),
-            observed_addrs: snapshot
-                .observed_addrs
-                .iter()
-                .map(|(a, _)| a.to_string())
-                .collect(),
-            relay_addrs: snapshot.relay_addrs.iter().map(|a| a.to_string()).collect(),
-            local_protocols: snapshot.local_protocols.clone(),
-            ipv6: snapshot.ipv6.as_str().to_string(),
+            peer_id: s.peer_id,
+            reachability: s.reachability,
+            reachability_source: s.reachability_source,
+            using_relay: s.using_relay,
+            announceable: s.announceable,
+            listen_addrs: s.listen_addrs,
+            observed_addrs: s.observed_addrs,
+            relay_addrs: s.relay_addrs,
+            local_protocols: s.local_protocols,
+            ipv6: s.ipv6,
         }),
-        connected: connected.into_iter().map(|(_, _, w)| w).collect(),
-        routing,
-        bootstrap_total,
-        bootstrap_reachable,
+        connected: view
+            .connected
+            .into_iter()
+            .map(|c| ConnectedPeer {
+                peer_id: c.peer_id,
+                addr: c.addr,
+                kind: match c.kind {
+                    ConnKind::Direct => PeerConnKind::Direct as i32,
+                    ConnKind::Relay => PeerConnKind::Relay as i32,
+                },
+                direction: c.direction,
+                is_bootstrap: c.is_bootstrap,
+                is_trusted_relay: c.is_trusted_relay,
+                protocols: c.protocols,
+                rtt_ms: c.rtt_ms,
+                agent_version: c.agent_version,
+                via: c.via,
+                dcutr: c.dcutr,
+                dht_role: match c.dht_role {
+                    DhtRole::Server => WireDhtRole::Server as i32,
+                    DhtRole::Client => WireDhtRole::Client as i32,
+                    DhtRole::Unknown => WireDhtRole::Unknown as i32,
+                },
+            })
+            .collect(),
+        routing: view
+            .routing
+            .into_iter()
+            .map(|r| RoutingPeer {
+                peer_id: r.peer_id,
+                connected: r.connected,
+                is_bootstrap: r.is_bootstrap,
+                addrs: r.addrs,
+                kad_status: if r.kad_connected {
+                    WireKadStatus::Connected as i32
+                } else {
+                    WireKadStatus::Disconnected as i32
+                },
+                bucket: r.bucket,
+                bucket_entries: r.bucket_entries,
+                bucket_capacity: r.bucket_capacity,
+                bucket_pending: r.bucket_pending,
+                distance: r.distance,
+                last_contact_secs: r.last_contact_secs,
+            })
+            .collect(),
+        bootstrap_total: view.bootstrap_total,
+        bootstrap_reachable: view.bootstrap_reachable,
     }
 }
 
@@ -3663,10 +3554,12 @@ fn spawn_bound(
     let service = KwaaiNetService::new(config);
     let net = service.net.clone();
     let dht = service.dht.clone();
+    let network: Arc<dyn Network> = service.network.clone();
     let mut server = kwaai_rpc::Server::new(crate::config::run_dir())
         .tcp_port(tcp_port, explicit)
         .ipv6(ipv6)
-        .add_service(KwaaiNetServer::new(service));
+        .add_service(KwaaiNetServer::new(service))
+        .add_service(kwaai_p2p::network::grpc::service(network));
     if let Some(control) = daemon {
         server = server.add_service(kwaai_daemon::grpc::service(control));
     }
@@ -6090,10 +5983,30 @@ mod tests {
         }
     }
 
+    /// A `Session` record listing, built by the same code `Network` uses.
+    fn build_dht_records(
+        storage: &DHTStorage,
+        cfg: &KwaaiNetConfig,
+        include_values: bool,
+        keys: &BTreeSet<Vec<u8>>,
+        limit: usize,
+    ) -> DhtRecordsReply {
+        let names = dht_key_names(Arc::new(cfg.clone()))();
+        wire_dht_records(kwaai_p2p::network::build_dht_records(
+            storage,
+            names,
+            include_values,
+            keys,
+            limit,
+        ))
+    }
+
+    use kwaai_p2p::network::parse_key_ids;
+
     fn store_values(storage: &DHTStorage, rows: Vec<(&[u8], &[u8], Vec<u8>)>) {
-        use kwaai_hivemind_dht::protocol::{RequestAuthInfo, StoreRequest};
+        use kwaai_p2p::hivemind::protocol::{RequestAuthInfo, StoreRequest};
         let n = rows.len();
-        let exp = kwaai_hivemind_dht::value::get_dht_time() + 3600.0;
+        let exp = kwaai_p2p::hivemind::value::get_dht_time() + 3600.0;
         let (keys, subkeys, values) = rows.into_iter().fold(
             (vec![], vec![], vec![]),
             |(mut k, mut s, mut v), (key, subkey, value)| {
@@ -6120,7 +6033,7 @@ mod tests {
     /// in one that fits, with every withheld value flagged.
     #[test]
     fn dht_records_values_stay_inside_one_frame() {
-        use kwaai_hivemind_dht::IS_REGULAR_VALUE;
+        use kwaai_p2p::hivemind::IS_REGULAR_VALUE;
         let storage = DHTStorage::new(libp2p::PeerId::random());
         // Not msgpack, so each renders as hex at twice its raw size.
         let big = vec![0xc1u8; 900 * 1024];
@@ -6199,7 +6112,7 @@ mod tests {
     /// next record's value needs.
     #[test]
     fn dht_records_subkey_cap_is_per_record() {
-        use kwaai_hivemind_dht::IS_REGULAR_VALUE;
+        use kwaai_p2p::hivemind::IS_REGULAR_VALUE;
         let storage = DHTStorage::new(libp2p::PeerId::random());
         let n = crate::dht_records::MAX_SUBKEYS_PER_RECORD + 10;
         let subkeys: Vec<[u8; 2]> = (0..n as u16).map(u16::to_be_bytes).collect();
@@ -6230,7 +6143,7 @@ mod tests {
     /// filtered one finds its keys by point lookup.
     #[test]
     fn dht_records_limit_and_key_filter() {
-        use kwaai_hivemind_dht::IS_REGULAR_VALUE;
+        use kwaai_p2p::hivemind::IS_REGULAR_VALUE;
         let storage = DHTStorage::new(libp2p::PeerId::random());
         let names: Vec<[u8; 1]> = (0..5u8).map(|i| [i]).collect();
         store_values(
@@ -6290,10 +6203,313 @@ mod tests {
             last_contact: vec![],
         };
         let none = std::collections::HashSet::new();
-        let update = build_network_update(&snapshot, &none, &none, UpdateReason::Tick);
+        let update = wire_network_update(
+            view::peers_view(&snapshot, &none, &none),
+            UpdateReason::Tick,
+        );
         let d = &update.routing[0].distance;
         assert_eq!(d.len(), 64);
         assert!(d.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')), "{d}");
         assert_eq!(d, &format!("{}ab", "0".repeat(62)));
+    }
+
+    /// Send one `Session` frame and collect what comes back for it, up to its
+    /// Done or Error.
+    async fn session_op(port: u16, body: client_frame::Body) -> Vec<server_frame::Body> {
+        use futures::StreamExt as _;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let mut client = authed_client(port).await;
+        let (tx, rx) = tokio::sync::mpsc::channel::<ClientFrame>(1);
+        tx.send(ClientFrame {
+            id: 1,
+            body: Some(body),
+        })
+        .await
+        .expect("send frame");
+        let mut inbound = client
+            .session(ReceiverStream::new(rx))
+            .await
+            .expect("open Session")
+            .into_inner();
+        let mut out = Vec::new();
+        let collect = async {
+            while let Some(Ok(frame)) = inbound.next().await {
+                let body = frame.body.expect("frame has a body");
+                let end = matches!(
+                    body,
+                    server_frame::Body::Done(_) | server_frame::Body::Error(_)
+                );
+                out.push(body);
+                if end {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), collect)
+            .await
+            .expect("the op finished");
+        out
+    }
+
+    async fn network_client(
+        port: u16,
+    ) -> kwaai_p2p::network::grpc::NetworkClient<
+        kwaai_rpc::tonic::service::interceptor::InterceptedService<
+            tonic::transport::Channel,
+            kwaai_rpc::auth::BearerAuth,
+        >,
+    > {
+        let token = kwaai_rpc::auth::read_token_file(&grpc_token_file()).expect("token file");
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+            .expect("valid endpoint")
+            .connect()
+            .await
+            .expect("connect to loopback gRPC server");
+        kwaai_p2p::network::grpc::NetworkClient::with_interceptor(
+            channel,
+            kwaai_rpc::auth::BearerAuth::new(&token).expect("token is a header value"),
+        )
+    }
+
+    /// `Session`'s network, connect and DHT-record requests and the `Network`
+    /// service run the same code, so on one node they give the same answer:
+    /// before the node starts, and after.
+    #[tokio::test]
+    async fn session_and_network_give_the_same_result() {
+        use kwaai_p2p::hivemind::IS_REGULAR_VALUE;
+        use kwaai_p2p::network::grpc::{pb, reason};
+        use kwaai_p2p::network::Reason;
+
+        let _serial = TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("create tempdir for fake HOME");
+        let _env = EnvGuard::set(tmp.path());
+
+        let port = ephemeral_port();
+        let handle = spawn_on_tcp_port(KwaaiNetConfig::default(), port);
+        let up = wait_for(Duration::from_secs(2), || tcp_accepting(port)).await;
+        assert!(up, "gRPC TCP listener never came up on 127.0.0.1:{port}");
+        let mut network = network_client(port).await;
+
+        // ── Before the node starts: both say so, each in its own terms.
+        let session = session_op(
+            port,
+            client_frame::Body::Network(NetworkRequest {
+                subscribe: false,
+                interval_secs: 0,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(&session[..], [server_frame::Body::Error(e)] if e.code == ErrorCode::Unavailable as i32),
+            "{session:?}"
+        );
+        let status = network.peers(pb::PeersRequest {}).await.unwrap_err();
+        assert_eq!(reason(&status), Some(Reason::NotReady));
+
+        let session = session_op(
+            port,
+            client_frame::Body::Connect(ConnectRequest {
+                peer_id: libp2p::PeerId::random().to_base58(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(&session[..], [server_frame::Body::Error(e)] if e.code == ErrorCode::Unimplemented as i32),
+            "{session:?}"
+        );
+        let status = network
+            .connect(pb::ConnectRequest {
+                peer_id: libp2p::PeerId::random().to_base58(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(reason(&status), Some(Reason::NotReady));
+
+        // ── A running node with a record in its store.
+        let (node, _task) = kwaai_p2p::NetworkService::spawn(
+            kwaai_p2p::NetworkConfig::for_tests(),
+            libp2p::identity::Keypair::generate_ed25519(),
+        )
+        .expect("test node starts");
+        let storage = DHTStorage::new(node.peer_id());
+        store_values(&storage, vec![(b"k1", IS_REGULAR_VALUE, vec![0x2a])]);
+        handle.attach_network(node.clone()).await;
+        handle.attach_dht_storage(storage).await;
+        // Let the listeners settle so both reads see the same addresses.
+        let settled = wait_for(Duration::from_secs(5), || {
+            let node = node.clone();
+            async move {
+                node.network_snapshot()
+                    .await
+                    .is_ok_and(|s| !s.listen_addrs.is_empty())
+            }
+        })
+        .await;
+        assert!(settled, "the test node never listened");
+
+        let session = session_op(
+            port,
+            client_frame::Body::Network(NetworkRequest {
+                subscribe: false,
+                interval_secs: 0,
+            }),
+        )
+        .await;
+        let Some(server_frame::Body::Network(update)) = session.first() else {
+            panic!("expected a network update, got {session:?}");
+        };
+        let peers = network
+            .peers(pb::PeersRequest {})
+            .await
+            .expect("Network.Peers")
+            .into_inner();
+        let (a, b) = (
+            update.self_status.as_ref().unwrap(),
+            peers.self_status.as_ref().unwrap(),
+        );
+        assert_eq!(a.peer_id, node.peer_id().to_base58());
+        assert_eq!(
+            (&a.peer_id, &a.reachability, &a.reachability_source),
+            (&b.peer_id, &b.reachability, &b.reachability_source)
+        );
+        assert_eq!(
+            (a.using_relay, a.announceable),
+            (b.using_relay, b.announceable)
+        );
+        assert_eq!(a.listen_addrs, b.listen_addrs);
+        assert_eq!(a.local_protocols, b.local_protocols);
+        assert_eq!(a.ipv6, b.ipv6);
+        let ids = |v: Vec<String>| v;
+        assert_eq!(
+            ids(update.connected.iter().map(|c| c.peer_id.clone()).collect()),
+            ids(peers.connected.iter().map(|c| c.peer_id.clone()).collect())
+        );
+        assert_eq!(
+            ids(update.routing.iter().map(|r| r.peer_id.clone()).collect()),
+            ids(peers.routing.iter().map(|r| r.peer_id.clone()).collect())
+        );
+        assert_eq!(
+            (update.bootstrap_total, update.bootstrap_reachable),
+            (peers.bootstrap_total, peers.bootstrap_reachable)
+        );
+
+        let key_id = hex::encode(b"k1");
+        let session = session_op(
+            port,
+            client_frame::Body::DhtRecords(DhtRecordsRequest {
+                key_ids: vec![key_id.clone()],
+                include_values: true,
+                limit: 0,
+            }),
+        )
+        .await;
+        let Some(server_frame::Body::DhtRecords(records)) = session.first() else {
+            panic!("expected a record listing, got {session:?}");
+        };
+        let listing = network
+            .dht_records(pb::DhtRecordsRequest {
+                key_ids: vec![key_id.clone()],
+                include_values: true,
+                limit: 0,
+            })
+            .await
+            .expect("Network.DhtRecords")
+            .into_inner();
+        assert_eq!(records.total_records, 1);
+        assert_eq!(records.total_records, listing.total_records);
+        let row = |id: &str, name: &str, v: Option<(&str, &str)>| {
+            (
+                id.to_owned(),
+                name.to_owned(),
+                v.map(|(t, r)| (t.to_owned(), r.to_owned())),
+            )
+        };
+        assert_eq!(
+            records
+                .records
+                .iter()
+                .map(|r| row(
+                    &r.key_id,
+                    &r.key_name,
+                    r.value
+                        .as_ref()
+                        .map(|v| (v.msgpack_type.as_str(), v.rendered.as_str()))
+                ))
+                .collect::<Vec<_>>(),
+            listing
+                .records
+                .iter()
+                .map(|r| row(
+                    &r.key_id,
+                    &r.key_name,
+                    r.value
+                        .as_ref()
+                        .map(|v| (v.msgpack_type.as_str(), v.rendered.as_str()))
+                ))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(records.records[0].value.as_ref().unwrap().rendered, "42");
+        let known = |k: &[(String, String)]| k.to_vec();
+        assert_eq!(
+            known(
+                &records
+                    .known_keys
+                    .iter()
+                    .map(|k| (k.key_id.clone(), k.name.clone()))
+                    .collect::<Vec<_>>()
+            ),
+            known(
+                &listing
+                    .known_keys
+                    .iter()
+                    .map(|k| (k.key_id.clone(), k.name.clone()))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        assert!(
+            !listing.known_keys.is_empty(),
+            "the domains named their keys"
+        );
+        // Registries first, VPK's included, then the block keys: the order
+        // Session listed them in before the names moved to the domains.
+        let first: Vec<&str> = listing.known_keys[..3]
+            .iter()
+            .map(|k| k.name.as_str())
+            .collect();
+        let mut want = crate::shard_cmd::dht_registry_key_names();
+        want.extend(crate::vpk::dht_key_names());
+        assert_eq!(first, want);
+
+        // The same refusal for a bad key id, in each surface's terms.
+        let session = session_op(
+            port,
+            client_frame::Body::DhtRecords(DhtRecordsRequest {
+                key_ids: vec!["zz".into()],
+                include_values: false,
+                limit: 0,
+            }),
+        )
+        .await;
+        let status = network
+            .dht_records(pb::DhtRecordsRequest {
+                key_ids: vec!["zz".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        let [server_frame::Body::Error(e)] = &session[..] else {
+            panic!("{session:?}");
+        };
+        assert_eq!(e.code, ErrorCode::InvalidArgument as i32);
+        assert_eq!(reason(&status), Some(Reason::InvalidArgument));
+        assert_eq!(e.message, status.message());
+
+        drop(network);
+        drop(handle);
+        wait_for_close(port).await.unwrap_or_else(|last| {
+            panic!("TCP listener still {last:?} {LISTENER_CLOSE_BUDGET:?} after handle drop")
+        });
     }
 }

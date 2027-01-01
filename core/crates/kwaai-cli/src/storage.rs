@@ -235,7 +235,7 @@ async fn serve() -> Result<()> {
     let db = kwaai_storage::StorageDb::open(&data_dir)?;
     print_success("Embedded store opened, indices loaded");
 
-    let peer_id = crate::identity::NodeIdentity::load_or_create()
+    let peer_id = crate::identity::load_or_create()
         .map(|id| id.peer_id.to_base58())
         .unwrap_or_else(|_| "unknown".to_string());
 

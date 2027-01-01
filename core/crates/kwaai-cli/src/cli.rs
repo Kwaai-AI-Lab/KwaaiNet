@@ -2714,6 +2714,8 @@ pub struct ProbeArgs {
     /// Protocol to invoke instead of the unimplemented default. Use this to
     /// time a real handler — the difference against the default is what that
     /// handler costs. A protocol the peer does implement replies normally.
+    /// One of the node's PeerCall list: /kwaai/p2p/hello/1.0.0,
+    /// DHTProtocol.rpc_ping or DHTProtocol.rpc_find.
     #[arg(long)]
     pub proto: Option<String>,
 
@@ -2781,10 +2783,9 @@ pub enum PeersAction {
 
     /// Invoke a unary RPC on an already-connected peer. Defaults to the
     /// `/kwaai/p2p/hello/1.0.0` protocol (the recipient logs the payload
-    /// and replies with `b"ok"`), but with `--proto` works as a generic
-    /// diagnostic for any registered handler. Doubles as the in-tree
-    /// example of how to invoke a custom unary protocol over the libp2p
-    /// fabric — see `kwaai_p2p_daemon::hello` for the handler.
+    /// and replies with `b"ok"`); `--proto` names another protocol from the
+    /// node's PeerCall list (the probe protocol, DHTProtocol.rpc_ping,
+    /// DHTProtocol.rpc_find). Payloads are limited to 64 KiB.
     ///
     /// Specify exactly one payload source: --message, --payload-hex,
     /// --payload-bin, or --stdin. The bytes are sent as-is; no encoding,
@@ -2795,8 +2796,8 @@ pub enum PeersAction {
         peer: String,
 
         /// Protocol ID. Default is the hello protocol (a peer running
-        /// kwaainet logs the payload and replies with `b"ok"`); for any
-        /// other in-tree or third-party unary protocol, name it here.
+        /// kwaainet logs the payload and replies with `b"ok"`). The node
+        /// refuses any protocol outside its PeerCall list.
         #[arg(long, default_value = kwaai_p2p_daemon::hello::HELLO_PROTO)]
         proto: String,
 

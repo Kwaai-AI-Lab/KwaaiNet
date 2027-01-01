@@ -36,12 +36,12 @@
 
 use std::time::Duration;
 
-use kwaai_hivemind_dht::protocol::{
+use kwaai_network_tests::{metrics::MetricsRecorder, require_integration};
+use kwaai_p2p::hivemind::protocol::{
     FindRequest, FindResponse, NodeInfo, RequestAuthInfo, ResultType, StoreRequest, StoreResponse,
 };
-use kwaai_hivemind_dht::value::get_dht_time;
-use kwaai_hivemind_dht::{DHTStorage, PROTOCOL_FIND, PROTOCOL_STORE};
-use kwaai_network_tests::{metrics::MetricsRecorder, require_integration};
+use kwaai_p2p::hivemind::value::get_dht_time;
+use kwaai_p2p::hivemind::{DHTStorage, PROTOCOL_FIND, PROTOCOL_STORE};
 use kwaai_p2p::{dht_service, Multiaddr, NetworkConfig, NetworkHandle, NetworkService, PeerId};
 use prost::Message;
 use sha1::{Digest, Sha1};
@@ -96,7 +96,7 @@ impl Seed {
 
         let storage = DHTStorage::new(peer_id);
         // Enforce, whatever the default: these records must pass as signed.
-        storage.set_validation_mode(kwaai_hivemind_dht::validator::ValidationMode::Enforce);
+        storage.set_validation_mode(kwaai_p2p::hivemind::validator::ValidationMode::Enforce);
         tasks.push(
             dht_service::spawn_dht_service(handle.clone(), storage.clone())
                 .await
@@ -226,7 +226,7 @@ fn record_with_expiration(
         peer: Some(NodeInfo::from_peer_id(peer_id)),
         signatures: Vec::new(),
     };
-    let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+    let payload = kwaai_p2p::hivemind::validator::signed_record_payload(
         &record.keys[0],
         &record.subkeys[0],
         &record.values[0],
@@ -277,7 +277,7 @@ fn dict_entry(found: &FindResponse, peer_id: PeerId) -> (Vec<u8>, f64) {
         ResultType::FoundDictionary as i32,
         "a subkeyed record must read back as a dictionary"
     );
-    let dict = kwaai_hivemind_dht::parse_dictionary(&found.results[0].value)
+    let dict = kwaai_p2p::hivemind::parse_dictionary(&found.results[0].value)
         .expect("the result must parse as a hivemind dictionary");
     let subkey = rmp_serde::to_vec(&peer_id.to_base58()).expect("msgpack subkey");
     let entry = dict
@@ -379,7 +379,8 @@ async fn the_seed_announces_nothing_of_its_own() {
     let (_, _) = dict_entry(&found, client.peer_id);
 
     // The only subkey under that key is the client's, never the seed's.
-    let dict = kwaai_hivemind_dht::parse_dictionary(&found.results[0].value).expect("a dictionary");
+    let dict =
+        kwaai_p2p::hivemind::parse_dictionary(&found.results[0].value).expect("a dictionary");
     let seed_subkey = rmp_serde::to_vec(&seed.peer_id.to_base58()).expect("msgpack subkey");
     assert!(
         !dict.entries.contains_key(&seed_subkey),

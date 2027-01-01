@@ -48,7 +48,7 @@
 
 use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
-use kwaai_hivemind_dht::DHTStorage;
+use kwaai_p2p::hivemind::DHTStorage;
 use kwaai_p2p::{NetworkConfig, NetworkHandle, NetworkService};
 use kwaai_p2p_daemon::ControlServer;
 use libp2p::PeerId;
@@ -157,7 +157,7 @@ impl NativeNode {
         let key_path = config
             .identity_key
             .clone()
-            .unwrap_or_else(crate::identity::NodeIdentity::key_file_path);
+            .unwrap_or_else(crate::identity::key_file_path);
         let keypair = if config.identity_key.is_some() {
             kwaai_p2p::identity::load_keypair(&key_path)
                 .with_context(|| format!("loading node identity from {}", key_path.display()))?
@@ -244,7 +244,7 @@ impl NativeNode {
         // have all been retired still rejoins through peers it met itself.
         let mut dial_set: Vec<String> = bootstrap_peers.to_vec();
         if config.decentralized_dht {
-            let cache = crate::peer_cache::PeerCache::load_default();
+            let cache = crate::peer_cache::PeerCache::load(&crate::config_ext::peer_cache_path());
             let have: std::collections::HashSet<String> = bootstrap_peers.iter().cloned().collect();
             let cached = cache.dial_addrs(&have);
             if !cached.is_empty() {
@@ -341,14 +341,14 @@ impl NativeNode {
     /// by any of this.
     async fn deliver(
         &self,
-        records: &[kwaai_hivemind_dht::protocol::StoreRequest],
+        records: &[kwaai_p2p::hivemind::protocol::StoreRequest],
         bootstrap_peers: &[String],
     ) -> (bool, Vec<StoreTiming>) {
         if !self.decentralized {
             return send_records_via_handle(&self.handle, bootstrap_peers, records).await;
         }
 
-        let cached = crate::peer_cache::PeerCache::load_default()
+        let cached = crate::peer_cache::PeerCache::load(&crate::config_ext::peer_cache_path())
             .dial_addrs(&bootstrap_peers.iter().cloned().collect());
         let candidates =
             crate::announce::gather_candidates(&self.handle, bootstrap_peers, &cached).await;
@@ -485,7 +485,7 @@ async fn unannounce_within(
 /// signatures are enforced these were stored anyway; the counts are what
 /// decides when enforcing is safe.
 fn validation_report(
-    counts: kwaai_hivemind_dht::ValidationCounts,
+    counts: kwaai_p2p::hivemind::ValidationCounts,
     last_total: u64,
 ) -> Option<String> {
     if counts.total() <= last_total {
@@ -531,6 +531,8 @@ pub async fn run_native_node(
     info!("[1/4] Starting the native p2p stack...");
     let mut node = NativeNode::start(config, bootstrap_peers).await?;
     let peer_id = node.peer_id;
+    // `start` binds the control socket last; the workers may now register.
+    control.node_ready();
 
     // Hand the swarm to the gRPC surface, which bound before the node existed
     // so that ping/status/generate would answer during startup. Until now its
@@ -924,9 +926,10 @@ async fn write_peer_cache(handle: &NetworkHandle) {
         return;
     }
 
-    let mut cache = crate::peer_cache::PeerCache::load_default();
+    let path = crate::config_ext::peer_cache_path();
+    let mut cache = crate::peer_cache::PeerCache::load(&path);
     cache.observe_all(&observed);
-    cache.save_default_quietly();
+    cache.save_quietly(&path);
 }
 
 /// The address this node advertises, or `None` when it has none configured.
@@ -1128,7 +1131,7 @@ async fn register_node_handlers(
 mod tests {
     use super::*;
     use crate::announce::dht_id;
-    use kwaai_hivemind_dht::protocol::{FindRequest, RequestAuthInfo, ResultType};
+    use kwaai_p2p::hivemind::protocol::{FindRequest, RequestAuthInfo, ResultType};
 
     /// Build a node on an ephemeral loopback port with the given
     /// `announce_self`, and a config that touches nothing outside the tempdir.
@@ -1351,7 +1354,7 @@ mod tests {
 
     #[test]
     fn validation_report_table() {
-        use kwaai_hivemind_dht::ValidationCounts;
+        use kwaai_p2p::hivemind::ValidationCounts;
         struct Case {
             description: &'static str,
             counts: ValidationCounts,

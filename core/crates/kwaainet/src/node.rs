@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use crate::announce::{DHTServerInfo, VpkInfo};
 use crate::config::KwaaiNetConfig;
 use crate::daemon::DaemonManager;
-use crate::identity::NodeIdentity;
+use crate::identity::{NodeDid as _, NodeIdentity};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -80,7 +80,7 @@ pub async fn run_node(
         NodeIdentity::load_from(key_path)
             .with_context(|| format!("loading node identity from {}", key_path.display()))?
     } else {
-        NodeIdentity::load_or_create().context("loading node identity")?
+        crate::identity::load_or_create().context("loading node identity")?
     };
     let node_did = node_identity.did();
     info!("Node DID: {}", node_did);
@@ -152,9 +152,9 @@ pub async fn run_node(
         warn!("`native_p2p: false` in config.yaml is ignored — the Go p2pd path was removed; delete the key");
     }
 
-    // The workers are this process's: spawned once the control socket
-    // answers, restarted on exit, started or stopped by a reload, and stopped
-    // before we return.
+    // The workers are this process's: spawned once the node has bound its
+    // control socket, restarted on exit, started or stopped by a reload, and
+    // stopped before we return.
     control.start_workers();
 
     // The node's whole lifecycle lives in `node_native`.

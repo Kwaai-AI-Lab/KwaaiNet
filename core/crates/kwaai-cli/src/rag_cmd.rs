@@ -474,7 +474,7 @@ pub async fn init_kb(
         .await
         .context("opening local vector store")?;
     let tm = kwaai_storage::TenantManager::new(db);
-    let local_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+    let local_peer_id = crate::identity::load_or_create()?.peer_id;
     let info = tm
         .create(
             &local_peer_id.to_base58(),
@@ -1780,13 +1780,13 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
             // Expand p2p://auto to a concrete peer via DHT discovery.
             let resolved_raw = if inference_url == "p2p://auto" {
                 let global = crate::config::KwaaiNetConfig::load_or_create()?;
-                let our_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+                let our_peer_id = crate::identity::load_or_create()?.peer_id;
                 let bootstrap_peers = global.initial_peers.clone();
                 let dht_prefix = global.effective_dht_prefix();
                 let total = global.model_total_blocks() as usize;
                 // Open a second client connection for the DHT discovery RPC — P2PClient
                 // is not Clone and the Arc<P2PClient> used for the proxy is shared.
-                let mut disc_client = P2PClient::connect(&addr)
+                let mut disc_client = crate::socket_peer_rpc::SocketPeerRpc::connect(&addr)
                     .await
                     .context("connecting to p2pd for p2p://auto discovery")?;
                 match crate::shard_cmd::discover_inference_peer(
@@ -3222,7 +3222,7 @@ async fn cmd_reembed_vectors(embed_url: Option<String>, kb: String) -> Result<()
             // below don't fail with "tenant not found".
             if tm.get(tenant_id).await?.is_none() {
                 print_info("Tenant record missing from vector store — restoring it.");
-                let local_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+                let local_peer_id = crate::identity::load_or_create()?.peer_id;
                 tm.create_with_id(
                     tenant_id,
                     &local_peer_id.to_base58(),
@@ -8891,11 +8891,11 @@ async fn cmd_eval(
             );
             let resolved_raw = if inference_url == "p2p://auto" {
                 let global = crate::config::KwaaiNetConfig::load_or_create()?;
-                let our_peer_id = crate::identity::NodeIdentity::load_or_create()?.peer_id;
+                let our_peer_id = crate::identity::load_or_create()?.peer_id;
                 let bootstrap_peers = global.initial_peers.clone();
                 let dht_prefix = global.effective_dht_prefix();
                 let total = global.model_total_blocks() as usize;
-                let mut disc_client = P2PClient::connect(&addr)
+                let mut disc_client = crate::socket_peer_rpc::SocketPeerRpc::connect(&addr)
                     .await
                     .context("connecting to p2pd for p2p://auto discovery")?;
                 match crate::shard_cmd::discover_inference_peer(

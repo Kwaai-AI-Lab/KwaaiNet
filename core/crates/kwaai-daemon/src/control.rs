@@ -189,6 +189,11 @@ impl Control {
         self.supervisor.start(&self.store.snapshot());
     }
 
+    /// The node has bound its control socket, which workers register on.
+    pub fn node_ready(&self) {
+        self.supervisor.node_ready();
+    }
+
     /// Stop every worker and wait for them to go.
     pub async fn stop_workers(&self) {
         self.supervisor.shutdown().await;

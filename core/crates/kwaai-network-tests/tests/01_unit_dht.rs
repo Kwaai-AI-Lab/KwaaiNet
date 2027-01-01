@@ -3,7 +3,8 @@
 //! These tests require no network, no daemon, and no env vars.
 //! They run on every `cargo test -p kwaai-network-tests`.
 
-use kwaai_hivemind_dht::{
+use kwaai_network_tests::metrics::MetricsRecorder;
+use kwaai_p2p::hivemind::{
     codec::{DHTRequest, DHTResponse, ProtocolMarker},
     protocol::{
         FindRequest, FindResult, NodeInfo, PingRequest, RequestAuthInfo, ResultType, StoreRequest,
@@ -11,7 +12,6 @@ use kwaai_hivemind_dht::{
     value::{get_dht_time, DHTValueBuilder},
     DHTStorage, DHTValue, IS_REGULAR_VALUE,
 };
-use kwaai_network_tests::metrics::MetricsRecorder;
 use libp2p::PeerId;
 
 // ============================================================================
@@ -64,7 +64,7 @@ fn value_serialize_deserialize_roundtrip() {
 fn deserialize_expired_value_returns_error() {
     let rec = MetricsRecorder::start("unit::dht::deserialize_expired_returns_error", "unit");
     let v = DHTValue::new(vec![0x93, 0x01, 0x02, 0x03], 0.0); // expired
-    let result: kwaai_hivemind_dht::Result<Vec<u8>> = v.deserialize();
+    let result: kwaai_p2p::hivemind::Result<Vec<u8>> = v.deserialize();
     assert!(
         result.is_err(),
         "should refuse to deserialize expired value"
@@ -263,7 +263,7 @@ fn storage_handle_request_ping() {
 
     let req = DHTRequest::Ping(PingRequest::new(node, true));
     let res = storage.handle_request(req).unwrap();
-    matches!(res, kwaai_hivemind_dht::codec::DHTResponse::Ping(_));
+    matches!(res, kwaai_p2p::hivemind::codec::DHTResponse::Ping(_));
     rec.finish(true);
 }
 
@@ -346,7 +346,7 @@ fn node_info_carries_a_20_byte_dht_id() {
     assert_eq!(ni.node_id.len(), 20, "DHTID.to_bytes() is 20 bytes");
     assert_eq!(
         ni.node_id,
-        kwaai_hivemind_dht::dht_id_from_peer_id(&original)
+        kwaai_p2p::hivemind::dht_id_from_peer_id(&original)
     );
     assert_ne!(ni.node_id, original.to_bytes(), "must not be the multihash");
     rec.finish(true);
@@ -446,7 +446,7 @@ fn codec_find_response_roundtrip() {
         ),
         FindResult::not_found(vec![], vec![]),
     ];
-    use kwaai_hivemind_dht::protocol::FindResponse;
+    use kwaai_p2p::hivemind::protocol::FindResponse;
     let resp = DHTResponse::Find(FindResponse::new(node, results));
 
     let bytes = resp.encode().unwrap();

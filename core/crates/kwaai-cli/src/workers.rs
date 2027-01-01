@@ -129,8 +129,6 @@ impl NodeWorkers {
 
 impl Workers for NodeWorkers {
     fn workers(&self) -> Vec<Worker> {
-        // Both register their protocols over the control socket.
-        let control = crate::shard_cmd::daemon_socket();
         let overrides = self.overrides.clone();
         let shard = Worker {
             name: "shard serve",
@@ -149,7 +147,8 @@ impl Workers for NodeWorkers {
             ready: Box::new(|| {
                 ShardManager::shard_is_ready() || ShardManager::whole_model_is_ready()
             }),
-            wait_for: Some(control.clone()),
+            // It registers its protocols over the control socket.
+            needs_node: true,
             settings: Vec::new(),
             stop_orphan: Some(|| {
                 let m = ShardManager::new();
@@ -165,7 +164,7 @@ impl Workers for NodeWorkers {
             log: "storage_serve.log",
             decide: Box::new(storage_decision),
             ready: Box::new(storage_api_answers),
-            wait_for: Some(control),
+            needs_node: true,
             // What it serves from: a new `storage init` restarts it.
             settings: vec!["storage"],
             stop_orphan: Some(|| {

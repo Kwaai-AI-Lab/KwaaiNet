@@ -480,3 +480,39 @@ async fn reload_config_over_grpc_returns_the_keys_or_a_typed_refusal() {
     server.abort();
     node.control.stop_workers().await;
 }
+
+/// A worker that registers with the node is not spawned until the node says
+/// it is ready, and one turned on after that does not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_needs_the_node_waits_until_it_is_ready() {
+    struct NeedsNode;
+    impl Workers for NeedsNode {
+        fn workers(&self) -> Vec<Worker> {
+            let mut w = OneWorker::serving("worker", "needs-node.log").workers();
+            w[0].needs_node = true;
+            w
+        }
+    }
+    let node = Node::start(&NeedsNode);
+    let on = BASE.replace("storage: false", "storage: true");
+    node.write(&on);
+    node.control.reload().unwrap();
+    // Long enough that a worker which did not wait would be up.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(node.worker(), WorkerState::Starting { pid: None });
+
+    node.control.node_ready();
+    let first = node.running_pid().await;
+
+    node.write(BASE);
+    node.control.reload().unwrap();
+    node.write(&on);
+    node.control.reload().unwrap();
+    node.wait_for(
+        "running again",
+        Duration::from_secs(20),
+        |s| matches!(s, WorkerState::Running { pid } if *pid != first),
+    )
+    .await;
+    node.control.stop_workers().await;
+}

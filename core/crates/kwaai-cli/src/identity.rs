@@ -14,87 +14,38 @@
 //! orphaned — their subject DID no longer matches the node's current identity.
 
 use anyhow::{Context, Result};
-use libp2p::{identity::Keypair, PeerId};
+use libp2p::identity::Keypair;
 use std::path::{Path, PathBuf};
-use tracing::info;
 
 use crate::cli::{IdentityAction, IdentityArgs};
 use crate::display::*;
 use kwaai_trust::{verify, CredentialStore, TrustScore, VerifiableCredential};
 
 // ---------------------------------------------------------------------------
-// NodeIdentity — the persistent cryptographic identity
+// NodeIdentity — the persistent cryptographic identity, kept by kwaai-p2p
 // ---------------------------------------------------------------------------
 
-/// The node's persistent Ed25519 identity
-pub struct NodeIdentity {
-    /// The full keypair — retained for Phase 4 peer endorsement signing
-    #[allow(dead_code)]
-    pub keypair: Keypair,
-    pub peer_id: PeerId,
+pub use kwaai_p2p::identity::NodeIdentity;
+
+/// Path to the identity key file (`~/.kwaainet/identity.key`, or
+/// `$KWAAINET_HOME/identity.key`).
+pub fn key_file_path() -> PathBuf {
+    crate::config::kwaainet_dir().join("identity.key")
 }
 
-impl NodeIdentity {
-    /// Load the node identity from `~/.kwaainet/identity.key`.
-    /// Generates and saves a new keypair if the file does not exist.
-    pub fn load_or_create() -> Result<Self> {
-        let path = Self::key_file_path();
-        if path.exists() {
-            Self::load_from(&path)
-        } else {
-            Self::generate_and_save()
-        }
-    }
+/// This node's identity at the default path, creating the key if there is none.
+pub fn load_or_create() -> Result<NodeIdentity> {
+    NodeIdentity::load_or_create(&key_file_path())
+}
 
-    /// Load an identity from an explicit libp2p-protobuf-encoded key file.
-    /// Unlike `load_or_create`, this does not fall back to generating a new
-    /// key — used for bootstrap deployments that mount a pre-existing key
-    /// (e.g. an RSA `bootstrap_keyN.bin`).
-    pub fn load_from(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("reading identity key: {}", path.display()))?;
-        let keypair = Keypair::from_protobuf_encoding(&bytes).context(
-            "decoding identity key — file may be corrupted or use an unsupported key type",
-        )?;
-        let peer_id = keypair.public().to_peer_id();
-        info!(
-            "Loaded identity from {}: {}",
-            path.display(),
-            peer_id.to_base58()
-        );
-        Ok(Self { keypair, peer_id })
-    }
+/// The node's `did:peer:` DID, derived from its PeerId.
+pub trait NodeDid {
+    fn did(&self) -> String;
+}
 
-    /// Generate a fresh Ed25519 keypair, save it, and return the identity
-    pub fn generate_and_save() -> Result<Self> {
-        let path = Self::key_file_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating identity directory: {}", parent.display()))?;
-        }
-        let keypair = Keypair::generate_ed25519();
-        let peer_id = keypair.public().to_peer_id();
-        let bytes = keypair
-            .to_protobuf_encoding()
-            .context("encoding identity key")?;
-        std::fs::write(&path, &bytes)
-            .with_context(|| format!("writing identity key: {}", path.display()))?;
-        info!(
-            "Generated new persistent identity: {} ({})",
-            peer_id.to_base58(),
-            path.display()
-        );
-        Ok(Self { keypair, peer_id })
-    }
-
-    /// The node's `did:peer:` DID derived from its PeerId
-    pub fn did(&self) -> String {
+impl NodeDid for NodeIdentity {
+    fn did(&self) -> String {
         kwaai_trust::peer_id_to_did(&self.peer_id)
-    }
-
-    /// Path to the identity key file (`~/.kwaainet/identity.key`, or `$KWAAINET_HOME/identity.key`)
-    pub fn key_file_path() -> PathBuf {
-        crate::config::kwaainet_dir().join("identity.key")
     }
 }
 
@@ -116,7 +67,7 @@ async fn sign_binding(request_b64: &str) -> Result<()> {
 
     // Never create a key here: run with the wrong KWAAINET_HOME, that would
     // bind a fresh identity instead of the node's.
-    let path = NodeIdentity::key_file_path();
+    let path = key_file_path();
     if !path.exists() {
         anyhow::bail!(
             "No node identity at {} — is KWAAINET_HOME set to the node's directory?",
@@ -184,7 +135,7 @@ pub async fn run_identity_command(args: IdentityArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 async fn show_identity(json: bool) -> Result<()> {
-    let identity = NodeIdentity::load_or_create()?;
+    let identity = load_or_create()?;
     let store = CredentialStore::open_default()?;
     let vcs = store.load_valid_for_subject(&identity.did());
     let score = TrustScore::from_credentials(&vcs);
@@ -213,7 +164,7 @@ async fn show_identity(json: bool) -> Result<()> {
     print_box_header("KwaaiNet Node Identity");
     println!("  DID:        {}", identity.did());
     println!("  Peer ID:    {}", identity.peer_id.to_base58());
-    println!("  Key file:   {}", NodeIdentity::key_file_path().display());
+    println!("  Key file:   {}", key_file_path().display());
     println!("  Cred store: {}", CredentialStore::default_dir().display());
     println!();
     println!(
@@ -288,7 +239,7 @@ async fn import_vc(path: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 async fn list_vcs() -> Result<()> {
-    let identity = NodeIdentity::load_or_create()?;
+    let identity = load_or_create()?;
     let store = CredentialStore::open_default()?;
     let all_vcs = store.load_all();
 

@@ -84,11 +84,6 @@ pub fn cache_path_in(dir: &Path) -> PathBuf {
     dir.join("peer-cache.json")
 }
 
-/// The default cache path: `<kwaainet_dir>/peer-cache.json`.
-pub fn default_cache_path() -> PathBuf {
-    cache_path_in(&crate::config::kwaainet_dir())
-}
-
 impl PeerCache {
     /// Load the cache at `path`, or an empty cache when it is missing or
     /// unreadable.
@@ -116,11 +111,6 @@ impl PeerCache {
         }
     }
 
-    /// Load from the default path.
-    pub fn load_default() -> Self {
-        Self::load(&default_cache_path())
-    }
-
     /// Write the cache to `path`, newest first and bounded to
     /// [`MAX_CACHED_PEERS`].
     ///
@@ -143,11 +133,11 @@ impl PeerCache {
         Ok(())
     }
 
-    /// Save to the default path, logging rather than propagating a failure —
+    /// Save to `path`, logging rather than propagating a failure —
     /// callers are shutdown paths and timers where there is nothing to do about
     /// it.
-    pub fn save_default_quietly(&self) {
-        if let Err(e) = self.save(&default_cache_path()) {
+    pub fn save_quietly(&self, path: &Path) {
+        if let Err(e) = self.save(path) {
             debug!("Could not write the peer cache: {e}");
         }
     }
