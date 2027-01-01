@@ -4197,8 +4197,10 @@ pub fn covered_block_count(chain: &[BlockServerEntry], total_blocks: usize) -> u
 /// The cheapest path wins, compared in order: fewest unreached hops (a hint,
 /// not proof, so a last resort), then — under [`LocalRoute::Prefer`] — fewest
 /// blocks served by anyone but us, then fewest hops. `failed_peers` are
-/// skipped; `local` (our peer id and `shard.local_route`) may also exclude
-/// our shard or everyone else's. `None` is [`LocalRoute::Neutral`].
+/// avoided while any path avoids them, and otherwise a last resort ranked
+/// like unreached peers (#393); `local` (our peer id and
+/// `shard.local_route`) may also exclude our shard or everyone else's.
+/// `None` is [`LocalRoute::Neutral`].
 ///
 /// Each hop starts where the previous ended: a request carries no block
 /// range, so a hop starting earlier would re-apply layers and silently
@@ -4212,44 +4214,44 @@ pub fn build_pinned_path_ranked(
 ) -> Result<Vec<BlockServerEntry>> {
     let (us, mode) = local.map_or((None, LocalRoute::Neutral), |(p, m)| (Some(p), m));
     let is_us = |e: &BlockServerEntry| us == Some(&e.peer_id);
-    let usable = |e: &&BlockServerEntry| {
-        !failed_peers.contains(&e.peer_id)
-            && match mode {
-                LocalRoute::Never => !is_us(e),
-                LocalRoute::Only => is_us(e),
-                LocalRoute::Neutral | LocalRoute::Prefer => true,
-            }
+    let allowed = |e: &BlockServerEntry| match mode {
+        LocalRoute::Never => !is_us(e),
+        LocalRoute::Only => is_us(e),
+        LocalRoute::Neutral | LocalRoute::Prefer => true,
     };
     let prefer_us = mode == LocalRoute::Prefer;
-    match cheapest_path(chain, total_blocks, unreached, usable, |e| {
-        prefer_us && is_us(e)
-    }) {
+    let free = |e: &BlockServerEntry| prefer_us && is_us(e);
+    let pinned = cheapest_path(
+        chain,
+        total_blocks,
+        unreached,
+        |e| !failed_peers.contains(&e.peer_id) && allowed(e),
+        free,
+    )
+    .or_else(|_| {
+        // A peer that failed this run is a last resort, not excluded: when
+        // no path avoids every failed peer, retrying one beats failing the
+        // turn. The only server for a block may have been slow, not dead —
+        // a first hop over the 30 s request timeout (#393). Failed peers
+        // rank as unreached, so the path uses as few of them as it can;
+        // `PrefillCursor`'s caps bound the retries.
+        let shunned: std::collections::HashSet<PeerId> =
+            unreached.union(failed_peers).copied().collect();
+        cheapest_path(chain, total_blocks, &shunned, |e| allowed(e), free)
+    });
+    match pinned {
         Ok(path) => Ok(path),
-        Err(gap) if mode == LocalRoute::Only => {
-            let why = if us.is_some_and(|p| failed_peers.contains(p)) {
-                "This node's hop failed".to_string()
-            } else {
-                format!("This node does not serve block {gap}")
-            };
-            anyhow::bail!(
-                "{why}, and shard.local_route is 'only' — it must serve every block \
-                 itself (a whole-model Ollama server advertises no blocks, so it does not count)"
-            )
-        }
+        Err(gap) if mode == LocalRoute::Only => anyhow::bail!(
+            "This node does not serve block {gap}, and shard.local_route is 'only' — it must \
+             serve every block itself (a whole-model Ollama server advertises no blocks, so it \
+             does not count)"
+        ),
         Err(gap) => {
             // Name the setting when our own shard would have closed the gap.
             let ours_would_cover = mode == LocalRoute::Never
-                && cheapest_path(
-                    chain,
-                    total_blocks,
-                    unreached,
-                    |e| !failed_peers.contains(&e.peer_id),
-                    |_| false,
-                )
-                .is_ok();
+                && cheapest_path(chain, total_blocks, unreached, |_| true, |_| false).is_ok();
             anyhow::bail!(
-                "No server covers block {} — chain has a gap \
-                 (or all candidates blacklisted){}",
+                "No server covers block {} — chain has a gap{}",
                 gap,
                 if ours_would_cover {
                     "; this node could, but shard.local_route is 'never'"
@@ -5185,8 +5187,16 @@ pub(crate) fn prefill_chunk_tokens_for_model(model_dir: &Path) -> usize {
     prefill_chunk_tokens(hidden)
 }
 
-/// Times a generation loop may start over without sampling a token in between.
+/// Times a generation loop may start over before [`TOKENS_TO_CLEAR_RESTARTS`]
+/// tokens have been sampled since the last restart.
 const MAX_PREFILL_RESTARTS: usize = 2;
+
+/// Tokens sampled after a restart before the restart cap clears. One is not
+/// enough: a re-prefill samples a token itself, so a hop that fails every
+/// decode step would otherwise crawl on, one full re-prefill per token — and
+/// now that a failed sole server is retried rather than excluded (#393),
+/// nothing else would stop it. Failures this far apart are independent.
+const TOKENS_TO_CLEAR_RESTARTS: usize = 8;
 
 /// A generation loop's place in its token stream, shared by the three chain
 /// clients (`cmd_shard_run`, `run_streaming_inner`, `shard api`). It hands out
@@ -5200,8 +5210,10 @@ pub(crate) struct PrefillCursor {
     pub(crate) session_id: u64,
     /// Position of the first pending token.
     pub(crate) seq_pos: usize,
-    /// Restarts since a token was last sampled.
+    /// Restarts not yet cleared by [`TOKENS_TO_CLEAR_RESTARTS`] sampled tokens.
     restarts: usize,
+    /// Tokens sampled since the last restart.
+    since_restart: usize,
     decoding: bool,
 }
 
@@ -5214,6 +5226,7 @@ impl PrefillCursor {
             session_id,
             seq_pos: 0,
             restarts: 0,
+            since_restart: 0,
             decoding: false,
         }
     }
@@ -5235,7 +5248,10 @@ impl PrefillCursor {
         self.pending.drain(..sent);
         self.seq_pos += sent;
         if self.pending.is_empty() {
-            self.restarts = 0;
+            self.since_restart += 1;
+            if self.since_restart >= TOKENS_TO_CLEAR_RESTARTS {
+                self.restarts = 0;
+            }
         }
         self.pending.is_empty()
     }
@@ -5260,13 +5276,18 @@ impl PrefillCursor {
     /// plus every token `generated` so far. Hops that survived the path
     /// rebuild already hold what was sent, and a replacement holds none of it,
     /// so the old session's KV is unusable. A transient failure does not
-    /// blacklist its peer, so the same hop can fail again: after
-    /// [`MAX_PREFILL_RESTARTS`] without a sampled token this gives up.
+    /// blacklist its peer, and a failed sole server is retried, so the same
+    /// hop can fail again: after [`MAX_PREFILL_RESTARTS`] with fewer than
+    /// [`TOKENS_TO_CLEAR_RESTARTS`] tokens between them this gives up.
     pub(crate) fn restart(&mut self, generated: &[u32]) -> Result<()> {
         if self.restarts == MAX_PREFILL_RESTARTS {
-            bail!("gave up after {MAX_PREFILL_RESTARTS} restarts without a token");
+            bail!(
+                "gave up after {MAX_PREFILL_RESTARTS} restarts with fewer than \
+                 {TOKENS_TO_CLEAR_RESTARTS} tokens between them"
+            );
         }
         self.restarts += 1;
+        self.since_restart = 0;
         self.restart_uncounted(generated);
         Ok(())
     }
@@ -5773,16 +5794,40 @@ mod tests {
         assert!(stale_reason(false, &anyhow::anyhow!("x")).starts_with("cached session stale"));
     }
 
-    /// The cap counts restarts without a sampled token, so independent
-    /// failures spread over a long run don't add up to end it.
+    /// The cap clears after a few sampled tokens, so independent failures
+    /// spread over a long run don't add up to end it.
     #[test]
-    fn a_sampled_token_resets_the_restart_cap() {
+    fn sampled_tokens_reset_the_restart_cap() {
         let mut cur = PrefillCursor::new(vec![1, 2, 3], 42, 256);
-        for t in 0..2 * MAX_PREFILL_RESTARTS as u32 {
+        let mut t = 0;
+        for _ in 0..2 * MAX_PREFILL_RESTARTS {
             cur.restart(&[]).unwrap();
+            for _ in 0..TOKENS_TO_CLEAR_RESTARTS {
+                assert!(cur.advance(cur.step().len()));
+                cur.push(t);
+                t += 1;
+            }
+        }
+    }
+
+    /// #393: a hop that fails every decode step, now retried rather than
+    /// excluded, still ends the run: one token per re-prefill does not
+    /// clear the cap.
+    #[test]
+    fn a_restart_after_every_token_still_gives_up() {
+        let mut cur = PrefillCursor::new(vec![1, 2, 3], 42, 256);
+        let mut gave_up = None;
+        for t in 0..10u32 {
+            if let Err(e) = cur.restart(&[]) {
+                gave_up = Some((t, e.to_string()));
+                break;
+            }
             assert!(cur.advance(cur.step().len()));
             cur.push(t);
         }
+        let (t, e) = gave_up.expect("the cap never fired");
+        assert_eq!(t as usize, MAX_PREFILL_RESTARTS, "{e}");
+        assert!(e.contains("gave up after"), "{e}");
     }
 
     #[test]
@@ -5970,16 +6015,79 @@ mod tests {
         let chain = vec![server(us, 0, 16), server(us, 16, 32), server(r, 0, 32)];
         assert_eq!(pin(&chain, LocalRoute::Only).unwrap(), [(us, 0), (us, 16)]);
 
-        // Only says so when our own hop failed rather than being absent.
+        // Under `only` our own shard is the sole server, so a hop of ours
+        // that failed is retried as the last resort (#393), not an error.
         let failed: std::collections::HashSet<PeerId> = [us].into_iter().collect();
-        let err =
+        let path =
             build_pinned_path_ranked(&chain, 32, &failed, &none, Some((&us, LocalRoute::Only)))
-                .unwrap_err()
-                .to_string();
-        assert!(
-            err.starts_with("This node's hop failed") && err.contains("'only'"),
-            "{err}"
+                .unwrap();
+        assert!(path.iter().all(|e| e.peer_id == us), "{path:?}");
+    }
+
+    /// #393: a peer that failed this run is avoided while another path
+    /// exists, and retried when it is the only server for its blocks —
+    /// the Mac's own shard, slow on its first hop, used to end the chat.
+    #[test]
+    fn a_failed_sole_server_is_a_last_resort() {
+        let (us, a, b, c) = (
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
         );
+        let none = std::collections::HashSet::new();
+        let ids = |path: &[BlockServerEntry]| path.iter().map(|e| e.peer_id).collect::<Vec<_>>();
+        let set = |ps: &[PeerId]| ps.iter().copied().collect::<std::collections::HashSet<_>>();
+        let pin = |chain: &[BlockServerEntry], failed: &[PeerId], local| {
+            ids(&build_pinned_path_ranked(chain, 32, &set(failed), &none, local).unwrap())
+        };
+
+        // The incident: our shard alone serves 0–16 and its hop failed.
+        let chain = vec![server(us, 0, 16), server(b, 16, 32)];
+        for mode in [LocalRoute::Prefer, LocalRoute::Neutral] {
+            assert_eq!(pin(&chain, &[us], Some((&us, mode))), [us, b], "{mode:?}");
+        }
+        // A failed remote sole server too, and both at once.
+        assert_eq!(pin(&chain, &[b], None), [us, b]);
+        assert_eq!(pin(&chain, &[us, b], None), [us, b]);
+
+        // With an alternative, the failed peer is still avoided — even one
+        // we have not reached beats one that failed.
+        let chain = vec![server(a, 0, 16), server(c, 0, 16), server(b, 16, 32)];
+        let path = build_pinned_path_ranked(&chain, 32, &set(&[a]), &set(&[c]), None).unwrap();
+        assert_eq!(ids(&path), [c, b]);
+
+        // The last resort uses as few failed peers as it can, then as few
+        // hops: [c] beats [a, b] when all three failed, and ties with it
+        // (one failed peer each) when only `a` and `c` did.
+        let chain = vec![server(a, 0, 16), server(b, 16, 32), server(c, 0, 32)];
+        assert_eq!(pin(&chain, &[a, b, c], None), [c]);
+        assert_eq!(pin(&chain, &[a, c], None), [c]);
+
+        // The dispatcher takes the path it is handed: star asks
+        // `hop_candidates` for each position, and a failed peer the path
+        // relies on must still be offered, or the retry never happens.
+        let chain = vec![server(us, 0, 16), server(b, 16, 32)];
+        let failed = set(&[us]);
+        let path =
+            build_pinned_path_ranked(&chain, 32, &failed, &none, Some((&us, LocalRoute::Prefer)))
+                .unwrap();
+        let at_0 = hop_candidates(&path, 0, &failed, &none, Some(&us));
+        assert_eq!(ids(&at_0.into_iter().cloned().collect::<Vec<_>>()), [us]);
+
+        // `never` still never uses our shard, failed or not.
+        let chain = vec![server(us, 0, 16), server(b, 16, 32)];
+        let err = build_pinned_path_ranked(
+            &chain,
+            32,
+            &set(&[us]),
+            &none,
+            Some((&us, LocalRoute::Never)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("No server covers block 0"), "{err}");
+        assert!(err.contains("shard.local_route is 'never'"), "{err}");
     }
 
     /// A cached turn whose path breaks `never`/`only` falls back to a MISS
@@ -6306,6 +6414,21 @@ mod tests {
 
         // Nothing known about reachability: span decides, as before.
         assert_eq!(ids(hop_candidates(&chain, 0, &none, &none, None)), [u, a]);
+
+        // A failed peer is skipped while another serves the position, and
+        // offered when it is the only one left (#393).
+        let failed: std::collections::HashSet<PeerId> = [u].into_iter().collect();
+        assert_eq!(ids(hop_candidates(&chain, 0, &failed, &none, None)), [a]);
+        assert_eq!(
+            ids(hop_candidates(
+                &path,
+                16,
+                &[b].into_iter().collect(),
+                &none,
+                None
+            )),
+            [b]
+        );
     }
 
     #[test]

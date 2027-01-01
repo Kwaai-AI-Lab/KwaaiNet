@@ -16,6 +16,11 @@ pub type HopTiming = (String, usize, usize, f64);
 /// tell it apart from an error the peer itself reported.
 pub(crate) const HOP_TIMEOUT_MARKER: &str = "hop timeout after";
 
+/// What the native p2p layer says when a call outlives its request timeout,
+/// on the calling side (`P2PError::Timeout`) and on the serving side, which
+/// gives up waiting for its handler and replies with the reason (#393).
+const P2P_TIMEOUT_MARKERS: [&str; 2] = ["Request timed out after", "handler timed out"];
+
 /// Classify a hop failure from its error text.
 ///
 /// Split out of the dispatch loop so the policy — which failures blacklist a
@@ -27,7 +32,9 @@ pub fn classify_hop_failure(err: &str) -> HopFailureKind {
         HopFailureKind::KvStale
     } else if err.contains("does not support protocol") || err.contains("protocols not supported") {
         HopFailureKind::NoHandler
-    } else if err.contains(HOP_TIMEOUT_MARKER) {
+    } else if err.contains(HOP_TIMEOUT_MARKER)
+        || P2P_TIMEOUT_MARKERS.iter().any(|m| err.contains(m))
+    {
         HopFailureKind::Timeout
     } else if err.contains("stream reset")
         || err.contains("early eof")
@@ -56,6 +63,9 @@ pub fn kv_refusal(err: &str) -> Option<&'static str> {
 /// earlier would re-apply layers, since a request carries no block range.
 /// Handed a pinned path that is the planned entry alone; a wider chain ranks
 /// its alternatives reached-first, then by span, trust, and self-dispatch.
+/// Peers in `failed_peers` are skipped unless every entry at `pos` failed:
+/// then they are the last resort, as when pinning (#393), so a path pinned
+/// through a failed sole server is dispatched rather than refused here.
 pub fn hop_candidates<'a>(
     chain: &'a [BlockServerEntry],
     pos: usize,
@@ -63,11 +73,17 @@ pub fn hop_candidates<'a>(
     unreached: &HashSet<PeerId>,
     our_peer_id: Option<&PeerId>,
 ) -> Vec<&'a BlockServerEntry> {
-    let mut candidates: Vec<&BlockServerEntry> = chain
-        .iter()
-        .filter(|e| e.start_block == pos && e.end_block > pos)
+    let at_pos = || {
+        chain
+            .iter()
+            .filter(|e| e.start_block == pos && e.end_block > pos)
+    };
+    let mut candidates: Vec<&BlockServerEntry> = at_pos()
         .filter(|e| !failed_peers.contains(&e.peer_id))
         .collect();
+    if candidates.is_empty() {
+        candidates = at_pos().collect();
+    }
     candidates.sort_by(|a, b| {
         unreached
             .contains(&a.peer_id)
@@ -172,6 +188,20 @@ pub(crate) fn hidden_states_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The p2p layer's own timeouts are timeouts, not generic failures: the
+    /// 30 s request timeout fired first in #393 and was logged as `Other`.
+    #[test]
+    fn a_p2p_request_timeout_is_classified_timeout() {
+        for err in [
+            "block forward: Request timed out after 30000ms".to_string(),
+            "remote error: handler timed out".to_string(),
+            format!("{HOP_TIMEOUT_MARKER} 300s — peer unresponsive or compute too slow"),
+        ] {
+            assert_eq!(classify_hop_failure(&err), HopFailureKind::Timeout, "{err}");
+        }
+        assert_eq!(classify_hop_failure("Dial failed"), HopFailureKind::Other);
+    }
 
     #[test]
     fn a_kv_refusal_is_classified_kv_stale() {
