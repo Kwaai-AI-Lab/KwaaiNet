@@ -1,6 +1,15 @@
-//! # kwaai-trust — KwaaiNet Decentralized Trust Graph
+//! Decides how far to trust a peer: signed credentials and observed reputation.
 //!
-//! Implements the ToIP/DIF Decentralized Trust Graph (DTG) framework for
+//! Acting on the score is not this crate's job. It depends on no other
+//! KwaaiNet crate: the node key and the node's home directory are passed in.
+//!
+//! ## Observed reputation
+//! [`reputation`] holds the store of per-peer observations and their scores;
+//! [`service`] is the `Trust` interface the running node serves from its one
+//! live copy, and `grpc` (feature `grpc`) its adapter.
+//!
+//! ## Signed credentials
+//! The rest of the crate implements the ToIP/DIF Decentralized Trust Graph (DTG) framework for
 //! KwaaiNet, mapping the four-layer model onto the existing libp2p infrastructure.
 //!
 //! ## Layer 1 — Identity (already exists)
@@ -25,10 +34,15 @@
 
 pub mod credential;
 pub mod did;
+#[cfg(feature = "grpc")]
+pub mod grpc;
 pub mod node_binding;
+pub mod reputation;
+pub mod service;
 pub mod storage;
 pub mod trust_score;
 pub mod verify;
+pub mod wallet;
 
 // Convenient re-exports
 pub use credential::{

@@ -41,7 +41,7 @@ candle-core = { workspace = true }
 kwaai-p2p = { workspace = true, features = ["tcp", "grpc"] }  # grpc: start-up serves the Network service
 kwaai-p2p-daemon = { workspace = true }
 kwaai-inference = { workspace = true }
-kwaai-trust = { workspace = true }
+kwaai-trust = { workspace = true, features = ["grpc"] }  # grpc: start-up serves the Trust service
 
 # The gRPC service in grpc_server.rs.
 kwaai-rpc = { workspace = true }

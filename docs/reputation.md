@@ -70,7 +70,7 @@ score_metrics = w_t × s_throughput + w_u × s_uptime + w_a × s_availability
 
 ### What ships today
 
-**Behavioural score** — `kwaai-cli`'s reputation store, the one `shard chain` displays:
+**Behavioural score** — the reputation store in `kwaai-trust` (`reputation.rs`), the one `shard chain` displays. The running node holds it in memory, serves it as the `Trust` gRPC service (`kwaainet reputation list/show/reset`), and saves `reputation.json` every 60 s, at shutdown and on every reset:
 
 ```
 score = 0.5 × s_availability + 0.3 × s_throughput + 0.2 × s_latency

@@ -15,11 +15,12 @@ use super::hop::{
 use super::StepKv;
 use crate::block_rpc::{call_block_forward, InferenceRequest};
 use crate::display::print_warning;
-use crate::reputation::{now_secs, PeerObservation, ReputationStore};
+use crate::reputation::{now_secs, PeerObservation};
 use crate::shard_cmd::{
     emit_progress, BlockServerEntry, HopFailureKind, InferenceProgress, ProgressPhase,
     ProgressSink, TokenContext,
 };
+use kwaai_trust::service::LocalTrust;
 
 /// Send an `InferenceRequest` to the first peer in `chain`, routing the
 /// activation tensor through each subsequent hop until the last returns
@@ -39,7 +40,7 @@ pub async fn forward_through_chain<P: PeerRpc>(
     failed_peers: &mut std::collections::HashSet<PeerId>,
     unreached: &std::collections::HashSet<PeerId>,
     sink: Option<&dyn ProgressSink>,
-    reputation: Option<Arc<std::sync::Mutex<ReputationStore>>>,
+    reputation: Option<Arc<LocalTrust>>,
     token_ctx: TokenContext,
     kv: &mut StepKv,
 ) -> Result<crate::block_rpc::InferenceResponse> {
@@ -78,7 +79,7 @@ pub(super) async fn forward_from<P: PeerRpc>(
     failed_peers: &mut std::collections::HashSet<PeerId>,
     unreached: &std::collections::HashSet<PeerId>,
     sink: Option<&dyn ProgressSink>,
-    reputation: Option<Arc<std::sync::Mutex<ReputationStore>>>,
+    reputation: Option<Arc<LocalTrust>>,
     token_ctx: TokenContext,
     kv: &mut StepKv,
 ) -> Result<crate::block_rpc::InferenceResponse> {
@@ -139,20 +140,18 @@ pub(super) async fn forward_from<P: PeerRpc>(
                 Ok(resp) => {
                     // Record successful hop in local reputation store.
                     if let Some(ref rep) = reputation {
-                        if let Ok(mut store) = rep.lock() {
-                            store.record(
-                                &candidate.peer_id.to_base58(),
-                                &candidate.public_name,
-                                PeerObservation {
-                                    timestamp_secs: now_secs(),
-                                    latency_ms: hop_ms,
-                                    success: true,
-                                    observed_tps: None,
-                                    claimed_tps: None,
-                                    lease_outcome: None,
-                                },
-                            );
-                        }
+                        rep.record(
+                            &candidate.peer_id.to_base58(),
+                            &candidate.public_name,
+                            PeerObservation {
+                                timestamp_secs: now_secs(),
+                                latency_ms: hop_ms,
+                                success: true,
+                                observed_tps: None,
+                                claimed_tps: None,
+                                lease_outcome: None,
+                            },
+                        );
                     }
                     emit_progress(sink, || {
                         InferenceProgress::new(token_ctx.started, ProgressPhase::HopOk)
@@ -185,20 +184,18 @@ pub(super) async fn forward_from<P: PeerRpc>(
                     // Record failed hop in local reputation store; a session
                     // that went stale between turns says nothing about the peer.
                     if let Some(rep) = reputation.as_ref().filter(|_| !excused) {
-                        if let Ok(mut store) = rep.lock() {
-                            store.record(
-                                &candidate.peer_id.to_base58(),
-                                &candidate.public_name,
-                                PeerObservation {
-                                    timestamp_secs: now_secs(),
-                                    latency_ms: hop_ms,
-                                    success: false,
-                                    observed_tps: None,
-                                    claimed_tps: None,
-                                    lease_outcome: None,
-                                },
-                            );
-                        }
+                        rep.record(
+                            &candidate.peer_id.to_base58(),
+                            &candidate.public_name,
+                            PeerObservation {
+                                timestamp_secs: now_secs(),
+                                latency_ms: hop_ms,
+                                success: false,
+                                observed_tps: None,
+                                claimed_tps: None,
+                                lease_outcome: None,
+                            },
+                        );
                     }
                     emit_progress(sink, || {
                         InferenceProgress::new(token_ctx.started, ProgressPhase::HopFailed)

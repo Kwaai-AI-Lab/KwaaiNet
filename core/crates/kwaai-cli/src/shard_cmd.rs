@@ -45,12 +45,13 @@ use crate::cli::{
 use crate::config::{KwaaiNetConfig, LocalRoute, DEFAULT_MAX_TOKENS};
 use crate::display::*;
 use crate::hf;
-use crate::reputation::ReputationStore;
+use crate::reputation::{reputation_file, ReputationStore};
 use crate::routing::conversation_cache::{
     decide, unix_ms, CacheReport, CacheState, ConversationCache, TurnLedger,
 };
 pub use crate::routing::{ChainPositionError, HopTiming};
 use crate::routing::{KvRefused, RouteMode, Router};
+use kwaai_trust::service::LocalTrust;
 
 // ── Entrypoint ────────────────────────────────────────────────────────────────
 
@@ -1584,17 +1585,18 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
     println!("{} node(s)", chain.len());
 
     // Load reputation store and enrich chain entries with local trust scores.
+    //
+    // Until R14 this command writes the file itself, saving each observation
+    // as it is made; the running node is otherwise the file's only writer.
     let rep_store = if cfg.reputation.enabled {
-        let store = ReputationStore::load();
+        let store = LocalTrust::open_write_through(reputation_file(&kwaai_config::kwaainet_dir()));
         let mut enriched = chain;
         for entry in &mut enriched {
             let peer_b58 = entry.peer_id.to_base58();
             let score = store.score(&peer_b58);
             entry.trust_score = Some(score.score);
         }
-        // Re-assign so borrow checker is happy.
-        let rep = Arc::new(std::sync::Mutex::new(store));
-        (enriched, Some(rep))
+        (enriched, Some(Arc::new(store)))
     } else {
         (chain, None)
     };
@@ -1609,14 +1611,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
     println!();
     for (i, entry) in chain.iter().enumerate() {
         let tier_label = if let Some(ref rep) = reputation {
-            if let Ok(store) = rep.lock() {
-                format!(
-                    "  {}",
-                    store.score(&entry.peer_id.to_base58()).tier.as_str()
-                )
-            } else {
-                String::new()
-            }
+            format!("  {}", rep.score(&entry.peer_id.to_base58()).tier.as_str())
         } else {
             String::new()
         };
@@ -2095,6 +2090,9 @@ pub struct ShardRunOptions {
     /// Resume this conversation's session from `conversations` when it can.
     pub conversation_id: Option<String>,
     pub conversations: Option<Arc<ConversationCache>>,
+    /// The node's reputation store, which hops are scored by and recorded
+    /// into when `reputation.enabled`. `None` records nothing.
+    pub reputation: Option<Arc<LocalTrust>>,
 }
 
 /// Events emitted by [`run_streaming`]. Every successful generation ends with
@@ -2639,10 +2637,8 @@ async fn run_streaming_inner<P: PeerRpc>(
             cfg.initial_peers.clone()
         },
         circuit_id: opts.circuit_id.clone(),
-        reputation: cfg
-            .reputation
-            .enabled
-            .then(|| Arc::new(std::sync::Mutex::new(ReputationStore::load()))),
+        // The node's own store: the daemon is its only writer.
+        reputation: opts.reputation.clone().filter(|_| cfg.reputation.enabled),
         started: run_started,
     };
     let reputation = route.reputation.clone();
@@ -2938,7 +2934,7 @@ struct RouteSource {
     total_blocks: usize,
     bootstrap_peers: Vec<String>,
     circuit_id: Option<String>,
-    reputation: Option<Arc<std::sync::Mutex<ReputationStore>>>,
+    reputation: Option<Arc<LocalTrust>>,
     started: std::time::Instant,
 }
 
@@ -2953,7 +2949,7 @@ impl RouteSource {
             None => self.discover(client, sink).await?,
         };
         // Enrich with reputation scores if enabled (mirrors cmd_shard_run).
-        if let Some(store) = self.reputation.as_ref().and_then(|r| r.lock().ok()) {
+        if let Some(store) = self.reputation.as_ref() {
             for entry in &mut chain {
                 entry.trust_score = Some(store.score(&entry.peer_id.to_base58()).score);
             }
@@ -3457,7 +3453,9 @@ pub async fn cmd_shard_chain(args: ShardChainArgs) -> Result<()> {
 
     // Load reputation store for trust tier display.
     let rep_store = if cfg.reputation.enabled {
-        Some(ReputationStore::load())
+        Some(ReputationStore::load(&reputation_file(
+            &kwaai_config::kwaainet_dir(),
+        )))
     } else {
         None
     };
