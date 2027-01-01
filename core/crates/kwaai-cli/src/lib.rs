@@ -18,7 +18,6 @@ pub mod cli;
 pub mod commands;
 pub use kwaai_config as config;
 pub mod config_ext;
-pub mod daemon;
 pub use kwaai_p2p::dht_records;
 pub mod display;
 #[cfg(feature = "rag")]
@@ -31,6 +30,7 @@ pub mod inference_mux;
 pub mod llama_local;
 pub mod map;
 pub mod monitor;
+pub mod node_control;
 pub mod ollama;
 pub mod ollama_proxy;
 pub mod p2p_cmd;
@@ -45,7 +45,6 @@ pub use kwaai_trust::reputation;
 pub mod reputation_cmd;
 pub mod routing;
 pub mod run_cmd;
-pub mod service;
 pub mod shard_api;
 pub mod shard_cmd;
 pub mod socket_peer_rpc;
@@ -53,11 +52,13 @@ pub mod socket_peer_rpc;
 pub mod storage;
 #[cfg(feature = "storage")]
 pub mod storage_rpc;
-pub mod supervisor;
 #[cfg(feature = "synthetic")]
 pub mod synthetic;
 pub mod throughput;
 pub mod uninstall;
-pub mod updater;
 pub mod vpk;
 pub mod vpk_bench;
+pub mod workers;
+
+// The daemon's own modules, where the commands have always found them.
+pub use kwaai_daemon::{daemon, service, supervisor, updater};

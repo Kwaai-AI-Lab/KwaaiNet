@@ -17,8 +17,6 @@ use std::collections::HashSet;
 use crate::{is_circuit, NetworkConfig};
 use libp2p::{Multiaddr, PeerId};
 
-use kwaai_config::KwaaiNetConfig;
-
 /// How a connection reaches the peer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ConnKind {
@@ -127,28 +125,29 @@ pub fn dht_role(protocols: &[String]) -> DhtRole {
     }
 }
 
-/// The bootstrap peer IDs this node was configured to use.
-///
-/// Prefers the user's `initial_peers` override and falls back to the built-in
-/// KwaaiNet/Petals defaults — the same precedence as `vpk discover` and
-/// `node.rs`, so all three agree on what counts as a bootstrap.
-pub fn bootstrap_peer_ids() -> HashSet<PeerId> {
-    let bootstraps: Vec<String> = match KwaaiNetConfig::load_or_create() {
-        Ok(cfg) if !cfg.initial_peers.is_empty() => cfg.initial_peers,
-        _ => NetworkConfig::with_petals_bootstrap().bootstrap_peers,
-    };
-
-    peer_ids_from_multiaddrs(&bootstraps)
+/// The peers the operator's settings single out, for labelling a listing.
+/// The caller supplies the addresses; this crate reads no settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KnownPeers {
+    pub bootstraps: HashSet<PeerId>,
+    pub trusted_relays: HashSet<PeerId>,
 }
 
-/// The trusted-relay peer IDs this node was configured with. Empty when none
-/// are configured, which is the production default.
-pub fn trusted_relay_peer_ids() -> HashSet<PeerId> {
-    let relays = KwaaiNetConfig::load_or_create()
-        .map(|cfg| cfg.trusted_relays)
-        .unwrap_or_default();
-
-    peer_ids_from_multiaddrs(&relays)
+impl KnownPeers {
+    /// From the configured multiaddrs. An empty `initial_peers` means the
+    /// built-in KwaaiNet/Petals bootstraps, the same precedence as
+    /// `vpk discover` and `node.rs`, so all agree on what counts as one.
+    pub fn from_addrs(initial_peers: &[String], trusted_relays: &[String]) -> Self {
+        let bootstraps = if initial_peers.is_empty() {
+            peer_ids_from_multiaddrs(&NetworkConfig::with_petals_bootstrap().bootstrap_peers)
+        } else {
+            peer_ids_from_multiaddrs(initial_peers)
+        };
+        Self {
+            bootstraps,
+            trusted_relays: peer_ids_from_multiaddrs(trusted_relays),
+        }
+    }
 }
 
 /// Pull the `/p2p/<peer-id>` component out of each configured multiaddr.
@@ -221,6 +220,21 @@ mod tests {
         assert_eq!(group_index(false, true, ConnKind::Relay), 1);
         assert_eq!(group_index(false, false, ConnKind::Direct), 2);
         assert_eq!(group_index(false, false, ConnKind::Relay), 3);
+    }
+
+    #[test]
+    fn known_peers_use_the_built_in_bootstraps_only_when_none_are_configured() {
+        let id = PeerId::random();
+        let addr = format!("/ip4/198.18.0.10/tcp/8000/p2p/{id}");
+
+        let configured = KnownPeers::from_addrs(std::slice::from_ref(&addr), &[]);
+        assert_eq!(configured.bootstraps, HashSet::from([id]));
+        assert!(configured.trusted_relays.is_empty());
+
+        let defaulted = KnownPeers::from_addrs(&[], &[addr]);
+        assert!(!defaulted.bootstraps.is_empty());
+        assert!(!defaulted.bootstraps.contains(&id));
+        assert_eq!(defaulted.trusted_relays, HashSet::from([id]));
     }
 
     #[test]

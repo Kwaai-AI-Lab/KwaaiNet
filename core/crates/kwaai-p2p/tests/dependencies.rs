@@ -5,6 +5,8 @@
 //!   nothing cannot pass).
 //! * It never depends on `kwaai-rpc`: start-up wraps the `Network` service
 //!   and hands it to the server, so the transport stays out of this crate.
+//! * It never depends on `kwaai-config`: start-up hands it its settings and
+//!   file paths. This crate is published to crates.io and that one is not.
 //! * No other workspace crate depends on `kwaai-hivemind-dht`; they reach the
 //!   DHT wire types through `kwaai_p2p::hivemind`.
 
@@ -77,13 +79,15 @@ fn no_tonic_without_the_grpc_feature() {
 }
 
 #[test]
-fn kwaai_p2p_never_depends_on_kwaai_rpc() {
+fn kwaai_p2p_never_depends_on_the_transport_or_config() {
     for features in [&[][..], &["--features", "grpc"][..]] {
         let names = tree(features);
-        assert!(
-            !names.iter().any(|n| n == "kwaai-rpc"),
-            "kwaai-p2p {features:?} depends on kwaai-rpc"
-        );
+        for banned in ["kwaai-rpc", "kwaai-config"] {
+            assert!(
+                !names.iter().any(|n| n == banned),
+                "kwaai-p2p {features:?} depends on {banned}"
+            );
+        }
         // Positive control: a crate it does depend on is seen.
         assert!(names.iter().any(|n| n == "libp2p"), "{names:?}");
     }

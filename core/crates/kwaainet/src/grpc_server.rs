@@ -35,6 +35,7 @@ use kwaai_p2p::network::{
     view, ConnectTarget, DhtKeyNames, DhtRecordsQuery, DhtRecordsView, LocalNetwork, Network,
     NetworkError, PeersView,
 };
+use kwaai_p2p::peers_view::KnownPeers;
 use kwaai_p2p::NetworkHandle;
 use kwaai_rpc::v1::{
     client_frame,
@@ -162,6 +163,7 @@ impl KwaaiNetService {
             net.clone(),
             dht.clone(),
             dht_key_names(config.clone()),
+            KnownPeers::from_addrs(&config.initial_peers, &config.trusted_relays),
         ));
         Self {
             config,
@@ -328,9 +330,10 @@ impl KwaaiNet for KwaaiNetService {
                             match net_slot.read().await.clone() {
                                 Some(handle) => match handle.network_snapshot().await {
                                     Ok(snapshot) => {
-                                        let bootstraps = crate::peers_view::bootstrap_peer_ids();
-                                        let (total, reachable) =
-                                            view::bootstrap_health(&snapshot, &bootstraps);
+                                        let (total, reachable) = view::bootstrap_health(
+                                            &snapshot,
+                                            &network.known_peers().bootstraps,
+                                        );
                                         (snapshot.routing.len() as u32, total, reachable)
                                     }
                                     Err(_) => (0, 0, 0),
@@ -3554,6 +3557,7 @@ pub fn spawn(
     config: KwaaiNetConfig,
     requested_port: Option<u16>,
     trust: Arc<LocalTrust>,
+    daemon: Option<Arc<kwaai_daemon::Control>>,
 ) -> Result<GrpcServerHandle> {
     #[cfg(feature = "rag")]
     std::thread::spawn(|| {
@@ -3563,7 +3567,7 @@ pub fn spawn(
         }
     });
     let (tcp_port, explicit) = kwaai_rpc::resolve_tcp_port(requested_port, config.grpc_port);
-    spawn_bound(config, tcp_port, explicit, trust)
+    spawn_bound(config, tcp_port, explicit, trust, daemon)
 }
 
 /// Bind on an explicit port. Tests take an ephemeral one rather than the
@@ -3589,16 +3593,18 @@ pub(crate) fn spawn_on_tcp_port_with(
     tcp_port: u16,
     trust: Arc<LocalTrust>,
 ) -> GrpcServerHandle {
-    spawn_bound(config, tcp_port, true, trust).expect("test gRPC server binds")
+    spawn_bound(config, tcp_port, true, trust, None).expect("test gRPC server binds")
 }
 
 /// As [`spawn`], but with the port already resolved. `explicit` says it was
 /// asked for, which makes losing it fatal; see [`kwaai_rpc::Server::tcp_port`].
+/// `daemon`, when given, is served as the `Daemon` service beside `Session`.
 fn spawn_bound(
     config: KwaaiNetConfig,
     tcp_port: u16,
     explicit: bool,
     trust: Arc<LocalTrust>,
+    daemon: Option<Arc<kwaai_daemon::Control>>,
 ) -> Result<GrpcServerHandle> {
     let ipv6 = crate::config_ext::listener_ipv6(config.ipv6());
     let service = KwaaiNetService::new(config, trust.clone());
@@ -3606,13 +3612,16 @@ fn spawn_bound(
     let dht = service.dht.clone();
     let network: Arc<dyn Network> = service.network.clone();
     let served = trust.clone();
-    let server = kwaai_rpc::Server::new(crate::config::run_dir())
+    let mut server = kwaai_rpc::Server::new(crate::config::run_dir())
         .tcp_port(tcp_port, explicit)
         .ipv6(ipv6)
         .add_service(KwaaiNetServer::new(service))
         .add_service(kwaai_p2p::network::grpc::service(network))
-        .add_service(kwaai_trust::grpc::service(served))
-        .spawn()?;
+        .add_service(kwaai_trust::grpc::service(served));
+    if let Some(control) = daemon {
+        server = server.add_service(kwaai_daemon::grpc::service(control));
+    }
+    let server = server.spawn()?;
     Ok(GrpcServerHandle {
         _server: server,
         net,
@@ -3829,11 +3838,11 @@ mod tests {
         let taken = squatter.local_addr().expect("squatter addr").port();
 
         assert!(
-            spawn_bound(KwaaiNetConfig::default(), taken, true, empty_trust()).is_err(),
+            spawn_bound(KwaaiNetConfig::default(), taken, true, empty_trust(), None).is_err(),
             "explicit port clash must abort"
         );
 
-        let lenient = spawn_bound(KwaaiNetConfig::default(), taken, false, empty_trust())
+        let lenient = spawn_bound(KwaaiNetConfig::default(), taken, false, empty_trust(), None)
             .expect("default-port clash must still come up");
         // No listener means no port file to mislead a client into dialling.
         assert!(!grpc_port_file().exists());
@@ -3849,8 +3858,8 @@ mod tests {
         let _env = EnvGuard::set(tmp.path());
 
         // Port 0 exercises the ephemeral path the GUI's retry falls back on.
-        let handle =
-            spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust()).expect("ephemeral bind");
+        let handle = spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust(), None)
+            .expect("ephemeral bind");
 
         let recorded = std::fs::read_to_string(grpc_port_file()).expect("port file written");
         let port: u16 = recorded.trim().parse().expect("port file holds a number");
@@ -3875,12 +3884,14 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create tempdir for fake HOME");
         let _env = EnvGuard::set(tmp.path());
 
-        let first = spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust()).expect("bind");
+        let first =
+            spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust(), None).expect("bind");
         let a = kwaai_rpc::auth::read_token_file(&grpc_token_file()).expect("token written");
         drop(first);
         assert!(!grpc_token_file().exists(), "token removed on shutdown");
 
-        let second = spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust()).expect("bind");
+        let second =
+            spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust(), None).expect("bind");
         let b = kwaai_rpc::auth::read_token_file(&grpc_token_file()).expect("token written");
         assert_ne!(a, b, "each start draws a new token");
         drop(second);
@@ -3898,7 +3909,7 @@ mod tests {
         let port = squatter.local_addr().unwrap().port();
         kwaai_rpc::auth::write_token_file(&grpc_token_file(), "live").unwrap();
 
-        assert!(spawn_bound(KwaaiNetConfig::default(), port, true, empty_trust()).is_err());
+        assert!(spawn_bound(KwaaiNetConfig::default(), port, true, empty_trust(), None).is_err());
         assert_eq!(
             kwaai_rpc::auth::read_token_file(&grpc_token_file()).unwrap(),
             "live"
@@ -3912,7 +3923,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create tempdir for fake HOME");
         let _env = EnvGuard::set(tmp.path());
 
-        let handle = spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust()).expect("bind");
+        let handle =
+            spawn_bound(KwaaiNetConfig::default(), 0, true, empty_trust(), None).expect("bind");
         kwaai_rpc::auth::write_token_file(&grpc_token_file(), "other").unwrap();
         drop(handle);
         assert_eq!(

@@ -7,7 +7,8 @@
 //! | `reputation.enabled` | applied | each run and peer listing |
 //! | `rag_kbs`, `rag` | applied | each RAG operation |
 //! | `announce_online_without_shard`, `contribute.auto_update` | applied | each announce tick |
-//! | everything else | restart | read once at start-up: listeners and ports, identity, the swarm, the model and block range served, supervised workers, log level |
+//! | `contribute.storage`, `contribute.shards`, `storage` | applied | the supervisor, which starts, stops or restarts the worker |
+//! | everything else | restart | read once at start-up: listeners and ports, identity, the swarm, the model and block range served, what a worker reads when it starts, log level |
 //!
 //! [`LIVE_KEYS`] and [`RESTART_KEYS`] are that table in code. A key is live
 //! only when the node really reads it per operation: claiming a change took
@@ -38,6 +39,11 @@ pub const LIVE_KEYS: &[&str] = &[
     "rag",
     "announce_online_without_shard",
     "contribute.auto_update",
+    // Which workers run, and what the storage worker serves: a reload starts,
+    // stops or restarts the worker (kwaai-daemon's supervisor).
+    "contribute.storage",
+    "contribute.shards",
+    "storage",
 ];
 
 /// Keys, or whole sub-trees, read once at start-up. A change waits for a
@@ -83,12 +89,9 @@ pub const RESTART_KEYS: &[&str] = &[
     "vpk_enabled",
     "vpk_mode",
     "vpk_local_port",
-    "storage",
     "auto_rebalance",
     "rebalance_interval_secs",
     "rebalance_min_redundancy",
-    "contribute.storage",
-    "contribute.shards",
     // Read by the `shard serve` worker when it starts.
     "shard.backend",
     "shard.forward_chain.serve",
@@ -289,6 +292,7 @@ pub fn merge_live(running: &KwaaiNetConfig, fresh: &KwaaiNetConfig) -> KwaaiNetC
         rag_kbs,
         rag,
         announce_online_without_shard,
+        storage,
         // Listeners, ports and identity.
         port: _,
         grpc_port: _,
@@ -329,7 +333,6 @@ pub fn merge_live(running: &KwaaiNetConfig, fresh: &KwaaiNetConfig) -> KwaaiNetC
         vpk_enabled: _,
         vpk_mode: _,
         vpk_local_port: _,
-        storage: _,
         auto_rebalance: _,
         rebalance_interval_secs: _,
         rebalance_min_redundancy: _,
@@ -358,8 +361,8 @@ pub fn merge_live(running: &KwaaiNetConfig, fresh: &KwaaiNetConfig) -> KwaaiNetC
     let ContributeConfig {
         auto_update,
         // Which workers the supervisor starts.
-        storage: _,
-        shards: _,
+        storage: contribute_storage,
+        shards: contribute_shards,
     } = contribute;
 
     let mut next = running.clone();
@@ -368,6 +371,9 @@ pub fn merge_live(running: &KwaaiNetConfig, fresh: &KwaaiNetConfig) -> KwaaiNetC
     next.shard.forward_chain.originate = *originate;
     next.reputation.enabled = *enabled;
     next.contribute.auto_update = *auto_update;
+    next.contribute.storage = *contribute_storage;
+    next.contribute.shards = *contribute_shards;
+    next.storage = storage.clone();
     next.rag_kbs = rag_kbs.clone();
     next.rag = rag.clone();
     next.announce_online_without_shard = *announce_online_without_shard;

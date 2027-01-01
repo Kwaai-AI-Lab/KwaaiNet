@@ -23,8 +23,16 @@ use crate::display::*;
 
 pub async fn run(args: VpkArgs) -> Result<()> {
     match args.action {
-        VpkAction::Enable { mode, port } => enable(mode, port),
-        VpkAction::Disable => disable(),
+        VpkAction::Enable { mode, port } => {
+            enable(mode, port)?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
+        VpkAction::Disable => {
+            disable()?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
         VpkAction::Status => status().await,
         VpkAction::Discover { json } => discover(json).await,
         VpkAction::Shard { kb_id, eve_count } => shard(kb_id, eve_count).await,
@@ -355,8 +363,7 @@ pub(crate) async fn p2p_connect() -> Result<(P2PClient, PeerId)> {
     let client = P2PClient::connect(&daemon_addr)
         .await
         .context("connect to p2pd — is 'kwaainet start --daemon' running?")?;
-    let identity =
-        crate::identity::NodeIdentity::load_or_create().context("load local identity")?;
+    let identity = crate::identity::load_or_create().context("load local identity")?;
     Ok((client, identity.peer_id))
 }
 

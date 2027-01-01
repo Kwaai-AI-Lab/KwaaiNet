@@ -333,7 +333,7 @@ mod tests {
 
     fn adapter() -> Adapter {
         Adapter {
-            network: Arc::new(LocalNetwork::new(Arc::new(Vec::new))),
+            network: Arc::new(LocalNetwork::new(Arc::new(Vec::new), Default::default())),
         }
     }
 
