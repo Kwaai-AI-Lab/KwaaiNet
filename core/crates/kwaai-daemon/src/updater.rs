@@ -67,7 +67,7 @@ fn usable_roots<'a>(ders: impl Iterator<Item = &'a [u8]>) -> Vec<reqwest::Certif
 }
 
 fn cache_file() -> PathBuf {
-    crate::config::run_dir().join("update_check.json")
+    kwaai_config::run_dir().join("update_check.json")
 }
 
 #[derive(Serialize, Deserialize)]

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, System};
 use tracing::{debug, info, warn};
 
-use crate::config::{log_dir, run_dir};
+use kwaai_config::{log_dir, run_dir};
 
 // ---------------------------------------------------------------------------
 // Status file
@@ -256,7 +256,7 @@ impl DaemonManager {
         run_dir().join("start-args.json")
     }
 
-    pub fn write_start_args(overrides: &crate::cli::StartOverrides) {
+    pub fn write_start_args(overrides: &crate::StartOverrides) {
         let path = Self::start_args_file();
         let _ = std::fs::create_dir_all(run_dir());
         let json = serde_json::to_string_pretty(overrides).expect("flags serialise");
@@ -267,7 +267,7 @@ impl DaemonManager {
 
     /// Flags recorded by the last `start --daemon`; none if never started or
     /// stopped since.
-    pub fn read_start_args() -> crate::cli::StartOverrides {
+    pub fn read_start_args() -> crate::StartOverrides {
         let path = Self::start_args_file();
         let Ok(json) = std::fs::read_to_string(&path) else {
             return Default::default();
@@ -557,13 +557,6 @@ fn pid_alive(pid: u32) -> bool {
         .is_some_and(|p| p.status() != sysinfo::ProcessStatus::Zombie)
 }
 
-/// Returns true if something is already listening on `<port>`, on every
-/// family `mode` would bind. Use this before binding to give a friendly error
-/// instead of an OS crash.
-pub fn port_in_use(port: u16, mode: kwaai_rpc::net::Ipv6Mode) -> bool {
-    !kwaai_rpc::net::port_is_free(port, mode)
-}
-
 // On Unix we need libc for setsid
 #[cfg(unix)]
 mod libc {
@@ -672,206 +665,5 @@ mod instance_lock_tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-}
-
-#[cfg(test)]
-mod whole_model_readiness_tests {
-    use super::*;
-
-    /// Regression for #175: a node serving whole models over the Ollama proxy
-    /// must announce ONLINE (2), not JOINING (1).
-    ///
-    /// `announce_state` gated only on `shard.ready`, which the block-sharding
-    /// path writes and the macOS whole-model path deliberately does not — so a
-    /// Mac that was serving perfectly well announced JOINING for as long as it
-    /// ran. That put it off the map and, worse, out of `shard run`'s candidate
-    /// set, which filters on `state == 2`.
-    ///
-    /// Serialised and env-scoped: these tests move a real sentinel under
-    /// `KWAAINET_HOME`, so they must not run against a live node's run dir.
-    #[test]
-    fn whole_model_serving_announces_online() {
-        let _env_lock = crate::config::HOME_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!("kwaai-wm-ready-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_var("KWAAINET_HOME", &tmp);
-
-        // Neither mode ready: JOINING. This is the state the bug left a Mac in.
-        ShardManager::clear_whole_model_ready();
-        let _ = std::fs::remove_file(ShardManager::ready_file());
-        assert!(!ShardManager::whole_model_is_ready());
-        assert_eq!(
-            crate::config_ext::announce_state(),
-            1,
-            "nothing to serve must stay JOINING"
-        );
-
-        // Whole-model serving, no block shard — the macOS stopgap.
-        ShardManager::mark_whole_model_ready();
-        assert!(ShardManager::whole_model_is_ready());
-        assert_eq!(
-            crate::config_ext::announce_state(),
-            2,
-            "a node serving whole models over the Ollama proxy is ONLINE"
-        );
-
-        // Losing Ollama must retract the claim rather than advertise a dead path.
-        ShardManager::clear_whole_model_ready();
-        assert_eq!(
-            crate::config_ext::announce_state(),
-            1,
-            "clearing the sentinel must drop back to JOINING"
-        );
-
-        std::env::remove_var("KWAAINET_HOME");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    /// JOINING covers two different situations and the map has to tell them
-    /// apart: a shard part-way through loading, and a node that will never load
-    /// one. The live pid is this test process, which is certainly running.
-    #[test]
-    fn shard_loading_is_only_true_while_a_shard_process_loads() {
-        let _env_lock = crate::config::HOME_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!("kwaai-loading-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_var("KWAAINET_HOME", &tmp);
-
-        let shard = ShardManager::new();
-        let _ = std::fs::remove_file(ShardManager::ready_file());
-        shard.remove_pid();
-        assert!(
-            !crate::config_ext::announce_shard_loading(),
-            "no shard process means nothing is loading"
-        );
-
-        shard.write_pid(std::process::id());
-        assert!(
-            crate::config_ext::announce_shard_loading(),
-            "a live shard process with no ready sentinel is loading"
-        );
-
-        ShardManager::mark_whole_model_ready();
-        assert!(
-            !crate::config_ext::announce_shard_loading(),
-            "a whole-model server is serving, not loading (#287)"
-        );
-        ShardManager::clear_whole_model_ready();
-
-        std::fs::write(ShardManager::ready_file(), "").unwrap();
-        assert!(
-            !crate::config_ext::announce_shard_loading(),
-            "a loaded shard is serving, not loading"
-        );
-        assert_eq!(crate::config_ext::announce_state(), 2);
-
-        std::env::remove_var("KWAAINET_HOME");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    /// Live check against this machine's actual Ollama, following the
-    /// `live_*` convention: `#[ignore]` alone, because it is read-only against
-    /// the network (localhost only) and writes its sentinel into an isolated
-    /// `KWAAINET_HOME` rather than the running node's run dir.
-    ///
-    /// ```text
-    /// cargo test -p kwaainet --bin kwaainet live_whole_model -- --ignored --nocapture
-    /// ```
-    ///
-    /// This is the half the unit tests cannot cover: that the real
-    /// `ollama::readiness` probe agrees with the sentinel, and that losing
-    /// Ollama retracts the claim rather than leaving a dead path advertised.
-    #[tokio::test]
-    #[ignore = "probes the local Ollama on 11434"]
-    // The guard is held across awaits deliberately: it serialises `KWAAINET_HOME`
-    // for the whole test, and a single-threaded test runtime cannot deadlock on it.
-    #[allow(clippy::await_holding_lock)]
-    async fn live_whole_model_readiness_tracks_real_ollama() {
-        let _env_lock = crate::config::HOME_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!("kwaai-wm-live-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_var("KWAAINET_HOME", &tmp);
-
-        let port: u16 = std::env::var("KWAAI_OLLAMA_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(11434);
-
-        match crate::ollama::readiness(port).await {
-            Ok(models) => eprintln!("Ollama on {port} is serving {} model(s)", models.len()),
-            Err(why) => {
-                eprintln!("SKIPPED: Ollama on {port} is not ready ({why})");
-                std::env::remove_var("KWAAINET_HOME");
-                return;
-            }
-        }
-
-        // Ollama up: the probe must mark us ready and the announcement must say ONLINE.
-        ShardManager::clear_whole_model_ready();
-        crate::ollama::refresh_whole_model_ready(port).await;
-        assert!(
-            ShardManager::whole_model_is_ready(),
-            "a live Ollama must produce the whole-model sentinel"
-        );
-        assert_eq!(
-            crate::config_ext::announce_state(),
-            2,
-            "with Ollama serving, this node announces ONLINE"
-        );
-        eprintln!("announce_state() = 2 (ONLINE) with Ollama up");
-
-        // Ollama gone: the claim must be retracted, not left standing.
-        crate::ollama::refresh_whole_model_ready(1).await;
-        assert!(
-            !ShardManager::whole_model_is_ready(),
-            "an unreachable Ollama must clear the sentinel"
-        );
-        assert_eq!(
-            crate::config_ext::announce_state(),
-            1,
-            "with Ollama gone, the node must stop claiming it can serve"
-        );
-        eprintln!("announce_state() = 1 (JOINING) with Ollama unreachable");
-
-        std::env::remove_var("KWAAINET_HOME");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    /// The two sentinels stay distinct: whole-model readiness must not make
-    /// `shard_is_ready()` true, because its callers act on the block range that
-    /// implies, and a whole-model node has none.
-    #[test]
-    fn whole_model_readiness_does_not_imply_a_block_shard() {
-        let _env_lock = crate::config::HOME_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!("kwaai-wm-distinct-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_var("KWAAINET_HOME", &tmp);
-
-        let _ = std::fs::remove_file(ShardManager::ready_file());
-        ShardManager::mark_whole_model_ready();
-
-        assert!(ShardManager::whole_model_is_ready());
-        assert!(
-            !ShardManager::shard_is_ready(),
-            "the whole-model sentinel must not be mistaken for a loaded block shard"
-        );
-        assert_ne!(
-            ShardManager::ready_file(),
-            ShardManager::whole_model_ready_file(),
-            "the two sentinels must be separate files"
-        );
-
-        ShardManager::clear_whole_model_ready();
-        std::env::remove_var("KWAAINET_HOME");
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

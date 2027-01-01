@@ -1,0 +1,48 @@
+[package]
+name = "kwaai-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository = "https://github.com/Kwaai-AI-Lab/KwaaiNet"
+homepage = "https://kwaai.org"
+description = "Runs the node as a background process: start, stop, reload, update, and its worker processes."
+publish = false
+
+# No KwaaiNet crate but kwaai-config: which workers to run, and how, is the
+# start-up code's to say, and a guard test holds this list to that.
+[dependencies]
+kwaai-config = { workspace = true }
+
+anyhow = { workspace = true }
+# The start flags (`StartOverrides`) are clap arguments that `start` and
+# `run-node` flatten into their own.
+clap = { version = "4", features = ["derive", "env"] }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+dirs = { workspace = true }
+# The updater's downloads.
+reqwest = { workspace = true }
+# OS trust store, for the updater's clients only: loading it takes 100-300 ms.
+rustls-native-certs = "0.8"
+# The updater's private work directory beside the install.
+tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.27", features = ["signal", "process", "fs"] }
+# Updater archive extraction, in-process: every artifact we publish is
+# `.tar.xz`, so one pure-Rust xz decoder covers the lot and keeps the musl
+# static targets building.
+tar = "0.4"
+lzma-rs = "0.3"
+
+[dev-dependencies]
+# Tests here must never resolve ~/.kwaainet to the developer's real one.
+kwaai-config = { workspace = true, features = ["test-sandbox"] }
+tokio = { workspace = true, features = ["test-util"] }
+serde_yaml = { workspace = true }

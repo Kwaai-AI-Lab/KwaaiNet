@@ -196,7 +196,7 @@ async fn serve() -> Result<()> {
 
     let mgr = crate::daemon::StorageApiManager::new();
     if mgr.is_running()
-        || crate::daemon::port_in_use(vpk_port, crate::config_ext::listener_ipv6(cfg.ipv6()))
+        || crate::config_ext::port_in_use(vpk_port, crate::config_ext::listener_ipv6(cfg.ipv6()))
     {
         print_warning(&format!(
             "Storage API is already running on port {}.",
