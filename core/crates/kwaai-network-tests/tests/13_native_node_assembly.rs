@@ -47,12 +47,12 @@
 
 use std::time::Duration;
 
-use kwaai_hivemind_dht::protocol::{
+use kwaai_network_tests::{metrics::MetricsRecorder, require_integration};
+use kwaai_p2p::hivemind::protocol::{
     FindRequest, FindResponse, NodeInfo, RequestAuthInfo, ResultType, StoreRequest, StoreResponse,
 };
-use kwaai_hivemind_dht::value::get_dht_time;
-use kwaai_hivemind_dht::{DHTStorage, PROTOCOL_FIND, PROTOCOL_STORE};
-use kwaai_network_tests::{metrics::MetricsRecorder, require_integration};
+use kwaai_p2p::hivemind::value::get_dht_time;
+use kwaai_p2p::hivemind::{DHTStorage, PROTOCOL_FIND, PROTOCOL_STORE};
 use kwaai_p2p::{dht_service, Multiaddr, NetworkConfig, NetworkHandle, NetworkService, PeerId};
 use kwaai_p2p_daemon::{ControlServer, P2PClient};
 use prost::Message;
@@ -106,7 +106,7 @@ impl AssembledNode {
         // DHT serving — bootstrap-grade, as `-b` gave the p2pd path.
         let storage = DHTStorage::new(peer_id);
         // Enforce, whatever the default: these records must pass as signed.
-        storage.set_validation_mode(kwaai_hivemind_dht::validator::ValidationMode::Enforce);
+        storage.set_validation_mode(kwaai_p2p::hivemind::validator::ValidationMode::Enforce);
         tasks.push(
             dht_service::spawn_dht_service(handle.clone(), storage.clone())
                 .await
@@ -209,7 +209,7 @@ fn block_record(
         peer: Some(NodeInfo::from_peer_id(peer_id)),
         signatures: Vec::new(),
     };
-    let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+    let payload = kwaai_p2p::hivemind::validator::signed_record_payload(
         &record.keys[0],
         &record.subkeys[0],
         &record.values[0],
@@ -308,7 +308,7 @@ async fn announced_records_are_findable_on_the_bootstrap() {
 
     // The value must survive the round trip byte-for-byte — the map crawler
     // decodes it, so any reshaping here takes nodes off the map.
-    let dict = kwaai_hivemind_dht::parse_dictionary(&found.results[0].value)
+    let dict = kwaai_p2p::hivemind::parse_dictionary(&found.results[0].value)
         .expect("the result must parse as a hivemind dictionary");
     let subkey = rmp_serde::to_vec(&announcer.peer_id.to_base58()).unwrap();
     assert_eq!(

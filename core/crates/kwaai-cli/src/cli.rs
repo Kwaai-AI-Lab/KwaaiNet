@@ -1,7 +1,6 @@
 //! CLI argument definitions using clap
 
 use clap::{Args, Parser, Subcommand};
-use serde::{Deserialize, Serialize};
 
 use crate::config::{KwaaiNetConfig, ShardBackend};
 
@@ -190,70 +189,7 @@ pub struct RunNodeArgs {
 // start
 // ---------------------------------------------------------------------------
 
-/// The node flags `start` accepts. They are ephemeral: applied to the config
-/// in memory and never written to config.yaml. `start --daemon` forwards them
-/// to `run-node` as argv and records them beside the PID file, so `restart`,
-/// `reconnect`, `update` and the post-auto-update respawn relaunch the same
-/// instance; `stop` discards the record. Making a flag permanent is
-/// `kwaainet config set`.
-#[derive(Args, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-// start-args.json outlives the binary that wrote it: a flag added later
-// must read as unset, not fail the parse and drop every recorded flag.
-#[serde(default)]
-pub struct StartOverrides {
-    /// Model to serve (e.g. unsloth/Llama-3.1-8B-Instruct)
-    #[arg(long)]
-    pub model: Option<String>,
-
-    /// Number of transformer blocks to share
-    #[arg(long)]
-    pub blocks: Option<u32>,
-
-    /// TCP port for P2P connections
-    #[arg(long)]
-    pub port: Option<u16>,
-
-    /// TCP port for the gRPC control surface (0 = ephemeral). Outranks
-    /// KWAAINET_GRPC_PORT and the `grpc_port` config key.
-    #[arg(long)]
-    pub grpc_port: Option<u16>,
-
-    /// Disable GPU acceleration (use CPU only)
-    #[arg(long)]
-    pub no_gpu: bool,
-
-    /// Public display name for this node
-    #[arg(long)]
-    pub public_name: Option<String>,
-
-    /// Override public IP address (auto-detected by default)
-    #[arg(long)]
-    pub public_ip: Option<String>,
-
-    /// Custom announce multiaddr for P2P networking
-    #[arg(long)]
-    pub announce_addr: Option<String>,
-
-    /// Path to a libp2p-protobuf-encoded identity key file.
-    /// Overrides the default `~/.kwaainet/identity.key`. Used by bootstrap
-    /// deployments to keep their existing RSA peer IDs across restarts.
-    #[arg(long)]
-    pub identity_key: Option<std::path::PathBuf>,
-
-    /// Disable automatic relay
-    #[arg(long)]
-    pub no_relay: bool,
-
-    /// Also start the shard inference server in the background (auto-rebalancing).
-    /// Outranks `contribute.shards` in config.yaml for this instance.
-    #[arg(long)]
-    pub shard: bool,
-
-    /// Disable automatic storage and shard serving (opt out of contributing)
-    /// for this instance; outranks both `contribute.*` keys and `--shard`.
-    #[arg(long)]
-    pub no_contribute: bool,
-}
+pub use kwaai_daemon::StartOverrides;
 
 #[derive(Args)]
 pub struct StartArgs {
@@ -263,83 +199,6 @@ pub struct StartArgs {
     /// Run in background (daemon mode)
     #[arg(long)]
     pub daemon: bool,
-}
-
-impl StartOverrides {
-    /// Apply the flags to `cfg` in memory. `--no-contribute` goes last: it
-    /// outranks `--shard` when both are typed.
-    pub fn apply_to(&self, cfg: &mut KwaaiNetConfig) {
-        if let Some(m) = &self.model {
-            cfg.model = m.clone();
-        }
-        if let Some(b) = self.blocks {
-            cfg.blocks = b;
-        }
-        if let Some(p) = self.port {
-            cfg.port = p;
-        }
-        if let Some(p) = self.grpc_port {
-            cfg.grpc_port = Some(p);
-        }
-        if self.no_gpu {
-            cfg.use_gpu = false;
-        }
-        if let Some(n) = &self.public_name {
-            cfg.public_name = Some(n.clone());
-        }
-        if let Some(ip) = &self.public_ip {
-            cfg.public_ip = Some(ip.clone());
-        }
-        if let Some(a) = &self.announce_addr {
-            cfg.announce_addr = Some(a.clone());
-        }
-        if let Some(p) = &self.identity_key {
-            cfg.identity_key = Some(p.clone());
-        }
-        if self.no_relay {
-            cfg.no_relay = true;
-        }
-        if self.shard {
-            cfg.contribute.shards = Some(true);
-        }
-        if self.no_contribute {
-            cfg.contribute.shards = Some(false);
-            cfg.contribute.storage = false;
-        }
-    }
-
-    /// The flags as argv, for forwarding to `run-node` or a relaunched `start`.
-    pub fn to_argv(&self) -> Vec<String> {
-        let mut v = Vec::new();
-        let mut opt = |flag: &str, val: Option<String>| {
-            if let Some(val) = val {
-                v.push(format!("--{flag}"));
-                v.push(val);
-            }
-        };
-        opt("model", self.model.clone());
-        opt("blocks", self.blocks.map(|b| b.to_string()));
-        opt("port", self.port.map(|p| p.to_string()));
-        opt("grpc-port", self.grpc_port.map(|p| p.to_string()));
-        opt("public-name", self.public_name.clone());
-        opt("public-ip", self.public_ip.clone());
-        opt("announce-addr", self.announce_addr.clone());
-        opt(
-            "identity-key",
-            self.identity_key.as_ref().map(|p| p.display().to_string()),
-        );
-        for (flag, on) in [
-            ("no-gpu", self.no_gpu),
-            ("no-relay", self.no_relay),
-            ("shard", self.shard),
-            ("no-contribute", self.no_contribute),
-        ] {
-            if on {
-                v.push(format!("--{flag}"));
-            }
-        }
-        v
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -382,8 +241,9 @@ pub struct StatusArgs {
 
 #[derive(Args)]
 pub struct ConfigArgs {
-    /// Output machine-readable JSON (with config show)
-    #[arg(long)]
+    /// Output machine-readable JSON (config show and config set; get, check
+    /// and replace always print JSON)
+    #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
     pub action: Option<ConfigAction>,
@@ -393,29 +253,100 @@ pub struct ConfigArgs {
 pub enum ConfigAction {
     /// Show current configuration (default when no subcommand given)
     Show,
-    /// Set a config value.
+    /// Set config values, in one write that keeps the file's comments.
+    ///
+    /// Either one `KEY VALUE` pair, or any number of `KEY=VALUE`. Only those
+    /// keys change in config.yaml; nothing else is written. `--unset KEY`
+    /// removes a key so its default applies. All or nothing: with any error,
+    /// nothing is written. `--json` prints what changed, what needs a
+    /// restart, and the errors.
     ///
     /// Valid keys:
     ///   model, blocks, start_block, port, grpc_port, use_gpu, log_level,
     ///   shard.backend (auto | candle | mlx),
     ///   shard.local_route (never | neutral | prefer | only),
     ///   shard.forward_chain.serve, shard.forward_chain.originate,
+    ///   shard.max_tokens, shard.kv_idle_secs, shard.kv_max_sessions,
     ///   contribute.storage, contribute.shards, contribute.auto_update,
-    ///   public_name, public_ip, announce_addr, no_relay,
+    ///   public_name, public_ip, public_port, announce_addr, no_relay,
     ///   announce_self, enable_upnp, enable_mdns, enable_quic, ipv6, only_global_ips,
     ///   max_connections,
     ///   announce_online_without_shard,
     ///   decentralized_dht, dht_replication,
-    ///   vpk_enabled, vpk_mode, vpk_local_port,
+    ///   identify_min_confirmations, identify_timeout_secs, inference_url,
     ///   auto_rebalance, rebalance_interval_secs, rebalance_min_redundancy
     ///
     /// Example: kwaainet config set public_name "alice-m4"
+    /// Example: kwaainet config set --json port=9000 shard.max_tokens=256 --unset public_ip
     Set {
-        /// Config key to set
-        key: String,
-        /// New value
-        value: String,
+        /// `KEY VALUE`, or one or more `KEY=VALUE`
+        #[arg(value_name = "KEY=VALUE", required_unless_present = "unset")]
+        args: Vec<String>,
+        /// Remove KEY from config.yaml so its default applies (repeatable)
+        #[arg(long = "unset", value_name = "KEY")]
+        unset: Vec<String>,
     },
+    /// Print keys as JSON: each one's value in config.yaml, or that it is
+    /// not set, and its default. Every settable key when none are named.
+    Get {
+        /// Keys to print, e.g. `port shard.max_tokens`
+        keys: Vec<String>,
+    },
+    /// Check a whole config file and print the result as JSON; changes nothing.
+    Check {
+        /// The file to check: a path, or `-` for stdin (default: config.yaml)
+        file: Option<String>,
+    },
+    /// Check a whole file and, if it passes, make it config.yaml (atomically).
+    Replace {
+        /// The new contents: a path, or `-` for stdin
+        file: String,
+    },
+    /// Move state the node produced out of config.yaml, after a backup.
+    ///
+    /// `kwaainet start` runs this first. Safe to run more than once.
+    Migrate,
+}
+
+/// The `config set` arguments as a request: one `KEY VALUE` pair, or any
+/// number of `KEY=VALUE`. A usage error otherwise, which exits with code 2
+/// like every other one.
+pub fn config_set_request(
+    args: &[String],
+    unset: &[String],
+) -> Result<kwaai_config::ops::SetRequest, clap::Error> {
+    // A raw error, not one built from `Cli::command()`: the whole command tree
+    // is deep enough to overflow a 2 MB thread stack in a debug build.
+    let usage = |msg: &str| {
+        clap::Error::raw(
+            clap::error::ErrorKind::WrongNumberOfValues,
+            format!(
+                "{msg}\n\nUsage: kwaainet config set KEY VALUE\n       kwaainet config set KEY=VALUE... [--unset KEY]...\n"
+            ),
+        )
+    };
+    let entries = match args {
+        [] => Vec::new(),
+        [key, value] if !key.contains('=') => vec![(key.clone(), value.clone())],
+        _ => {
+            let mut out = Vec::new();
+            for a in args {
+                match a.split_once('=') {
+                    Some((k, v)) if !k.is_empty() => out.push((k.to_string(), v.to_string())),
+                    _ => {
+                        return Err(usage(&format!(
+                            "expected `KEY VALUE` or `KEY=VALUE`..., got `{a}`"
+                        )))
+                    }
+                }
+            }
+            out
+        }
+    };
+    Ok(kwaai_config::ops::SetRequest {
+        entries,
+        unset: unset.to_vec(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2783,6 +2714,8 @@ pub struct ProbeArgs {
     /// Protocol to invoke instead of the unimplemented default. Use this to
     /// time a real handler — the difference against the default is what that
     /// handler costs. A protocol the peer does implement replies normally.
+    /// One of the node's PeerCall list: /kwaai/p2p/hello/1.0.0,
+    /// DHTProtocol.rpc_ping or DHTProtocol.rpc_find.
     #[arg(long)]
     pub proto: Option<String>,
 
@@ -2850,10 +2783,9 @@ pub enum PeersAction {
 
     /// Invoke a unary RPC on an already-connected peer. Defaults to the
     /// `/kwaai/p2p/hello/1.0.0` protocol (the recipient logs the payload
-    /// and replies with `b"ok"`), but with `--proto` works as a generic
-    /// diagnostic for any registered handler. Doubles as the in-tree
-    /// example of how to invoke a custom unary protocol over the libp2p
-    /// fabric — see `kwaai_p2p_daemon::hello` for the handler.
+    /// and replies with `b"ok"`); `--proto` names another protocol from the
+    /// node's PeerCall list (the probe protocol, DHTProtocol.rpc_ping,
+    /// DHTProtocol.rpc_find). Payloads are limited to 64 KiB.
     ///
     /// Specify exactly one payload source: --message, --payload-hex,
     /// --payload-bin, or --stdin. The bytes are sent as-is; no encoding,
@@ -2864,8 +2796,8 @@ pub enum PeersAction {
         peer: String,
 
         /// Protocol ID. Default is the hello protocol (a peer running
-        /// kwaainet logs the payload and replies with `b"ok"`); for any
-        /// other in-tree or third-party unary protocol, name it here.
+        /// kwaainet logs the payload and replies with `b"ok"`). The node
+        /// refuses any protocol outside its PeerCall list.
         #[arg(long, default_value = kwaai_p2p_daemon::hello::HELLO_PROTO)]
         proto: String,
 
@@ -2900,105 +2832,10 @@ pub enum PeersAction {
     },
 }
 
-/// `start` flags are ephemeral and travel by argv, never via config.yaml.
+/// `shard serve` flags pick the backend, and config fills in the rest.
 #[cfg(test)]
-mod start_flags_are_ephemeral {
+mod serve_flags {
     use super::*;
-
-    fn typed() -> StartOverrides {
-        StartOverrides {
-            model: Some("org/model".into()),
-            blocks: Some(4),
-            port: Some(9000),
-            grpc_port: Some(0),
-            no_gpu: true,
-            public_name: Some("alice".into()),
-            public_ip: None,
-            announce_addr: None,
-            identity_key: Some("/keys/id.key".into()),
-            no_relay: true,
-            shard: true,
-            no_contribute: false,
-        }
-    }
-
-    #[test]
-    fn argv_round_trips_through_the_flattened_flags() {
-        // Parsed through a minimal wrapper: the full `Cli` enum overflows a
-        // test thread's stack in a debug build.
-        #[derive(Parser)]
-        struct P {
-            #[command(flatten)]
-            o: StartOverrides,
-        }
-        let o = typed();
-        let mut argv = vec!["p".to_string()];
-        argv.extend(o.to_argv());
-        let p = P::try_parse_from(&argv).expect("run-node accepts what start emits");
-        assert_eq!(p.o, o);
-    }
-
-    #[test]
-    fn no_flags_is_an_empty_argv() {
-        assert!(StartOverrides::default().to_argv().is_empty());
-    }
-
-    #[test]
-    fn record_round_trips_as_json() {
-        let o = typed();
-        let back: StartOverrides =
-            serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
-        assert_eq!(back, o);
-    }
-
-    #[test]
-    fn a_record_from_an_older_binary_keeps_its_flags() {
-        // No `no_gpu`, `no_relay` or `no_contribute`: written before they existed.
-        let back: StartOverrides = serde_json::from_str(r#"{"shard": true}"#).unwrap();
-        let want = StartOverrides {
-            shard: true,
-            ..Default::default()
-        };
-        assert_eq!(back, want);
-    }
-
-    #[test]
-    fn shard_flag_serves_over_an_unset_or_opted_out_config() {
-        for shards in [None, Some(false)] {
-            let mut cfg = KwaaiNetConfig::default();
-            cfg.contribute.shards = shards;
-            StartOverrides {
-                shard: true,
-                ..Default::default()
-            }
-            .apply_to(&mut cfg);
-            assert!(cfg.contribute_policy().shards, "a flag typed now wins");
-        }
-    }
-
-    #[test]
-    fn no_contribute_outranks_the_shard_flag_and_stops_storage() {
-        let mut cfg = KwaaiNetConfig::default();
-        StartOverrides {
-            shard: true,
-            no_contribute: true,
-            ..Default::default()
-        }
-        .apply_to(&mut cfg);
-        let p = cfg.contribute_policy();
-        assert!(!p.shards, "--no-contribute is the bigger hammer");
-        assert!(!p.storage);
-    }
-
-    #[test]
-    fn overrides_apply_in_memory() {
-        let mut cfg = KwaaiNetConfig::default();
-        typed().apply_to(&mut cfg);
-        assert_eq!(cfg.grpc_port, Some(0));
-        assert_eq!(cfg.port, 9000);
-        assert!(!cfg.use_gpu);
-        assert_eq!(cfg.public_name.as_deref(), Some("alice"));
-    }
 
     #[test]
     fn serve_flags_pick_the_backend_and_config_fills_in() {
@@ -3404,11 +3241,105 @@ mod cli_surface {
         ));
         match parse(&["config", "set", "public_name", "alice-m4"]) {
             Command::Config(ConfigArgs {
-                action: Some(ConfigAction::Set { key, value }),
+                action: Some(ConfigAction::Set { args, unset }),
                 ..
-            }) => assert_eq!((key.as_str(), value.as_str()), ("public_name", "alice-m4")),
+            }) => {
+                let req = config_set_request(&args, &unset).expect("a pair");
+                assert_eq!(
+                    req.entries,
+                    vec![("public_name".to_string(), "alice-m4".to_string())]
+                );
+            }
             _ => panic!("config set must parse to ConfigAction::Set"),
         }
+    }
+
+    #[test]
+    fn config_set_takes_pairs_or_assignments_and_unsets() {
+        let req = |argv: &[&str]| match parse(argv) {
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Set { args, unset }),
+                ..
+            }) => config_set_request(&args, &unset),
+            _ => panic!("{argv:?} must parse to ConfigAction::Set"),
+        };
+        let r = req(&[
+            "config",
+            "set",
+            "port=1",
+            "shard.max_tokens=2",
+            "--unset",
+            "public_ip",
+        ])
+        .unwrap();
+        assert_eq!(
+            r.entries,
+            vec![
+                ("port".to_string(), "1".to_string()),
+                ("shard.max_tokens".to_string(), "2".to_string())
+            ]
+        );
+        assert_eq!(r.unset, vec!["public_ip".to_string()]);
+        // A value may itself hold `=` in the pair form.
+        let r = req(&["config", "set", "announce_addr", "a=b"]).unwrap();
+        assert_eq!(
+            r.entries,
+            vec![("announce_addr".to_string(), "a=b".to_string())]
+        );
+        let r = req(&["config", "set", "--json", "--unset", "port"]).unwrap();
+        assert!(r.entries.is_empty());
+        // A lone key, or a pair mixed with an assignment, is a usage error.
+        for bad in [
+            &["config", "set", "public_name"][..],
+            &["config", "set", "a=1", "b"],
+        ] {
+            let e = req(bad).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{bad:?}");
+        }
+        assert!(try_parse(&["config", "set"]).is_err(), "nothing to set");
+    }
+
+    #[test]
+    fn config_get_check_replace_and_migrate_parse() {
+        assert!(matches!(
+            parse(&["config", "get"]),
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Get { .. }),
+                ..
+            })
+        ));
+        match parse(&["config", "get", "port", "shard.max_tokens"]) {
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Get { keys }),
+                ..
+            }) => assert_eq!(keys, vec!["port", "shard.max_tokens"]),
+            _ => panic!("config get"),
+        }
+        assert!(matches!(
+            parse(&["config", "check", "-"]),
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Check { file: Some(_) }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["config", "replace", "new.yaml"]),
+            Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Replace { .. }),
+                ..
+            })
+        ));
+        assert!(
+            try_parse(&["config", "replace"]).is_err(),
+            "replace needs a file"
+        );
+        assert!(matches!(
+            parse(&["config", "migrate", "--json"]),
+            Command::Config(ConfigArgs {
+                json: true,
+                action: Some(ConfigAction::Migrate)
+            })
+        ));
     }
 
     #[test]

@@ -36,12 +36,12 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use kwaai_hivemind_dht::protocol::{
+use kwaai_network_tests::{metrics::MetricsRecorder, require_integration};
+use kwaai_p2p::hivemind::protocol::{
     FindRequest, FindResponse, NodeInfo, RequestAuthInfo, ResultType, StoreRequest, StoreResponse,
 };
-use kwaai_hivemind_dht::value::get_dht_time;
-use kwaai_hivemind_dht::{DHTStorage, PROTOCOL_FIND, PROTOCOL_STORE};
-use kwaai_network_tests::{metrics::MetricsRecorder, require_integration};
+use kwaai_p2p::hivemind::value::get_dht_time;
+use kwaai_p2p::hivemind::{DHTStorage, PROTOCOL_FIND, PROTOCOL_STORE};
 use kwaai_p2p::{dht_service, Multiaddr, NetworkConfig, NetworkHandle, NetworkService, PeerId};
 use prost::Message;
 use sha1::{Digest, Sha1};
@@ -80,7 +80,7 @@ impl Node {
 
         let storage = DHTStorage::new(peer_id);
         // Enforce, whatever the default: these records must pass as signed.
-        storage.set_validation_mode(kwaai_hivemind_dht::validator::ValidationMode::Enforce);
+        storage.set_validation_mode(kwaai_p2p::hivemind::validator::ValidationMode::Enforce);
         tasks.push(
             dht_service::spawn_dht_service(handle.clone(), storage)
                 .await
@@ -203,7 +203,7 @@ fn record(keypair: &libp2p::identity::Keypair, key: &str, value: &[u8]) -> Store
         peer: Some(NodeInfo::from_peer_id(peer_id)),
         signatures: Vec::new(),
     };
-    let payload = kwaai_hivemind_dht::validator::signed_record_payload(
+    let payload = kwaai_p2p::hivemind::validator::signed_record_payload(
         &record.keys[0],
         &record.subkeys[0],
         &record.values[0],
@@ -290,7 +290,7 @@ async fn find_nearest(
         if result.result_type != ResultType::FoundDictionary as i32 {
             continue;
         }
-        if let Some(dict) = kwaai_hivemind_dht::parse_dictionary(&result.value) {
+        if let Some(dict) = kwaai_p2p::hivemind::parse_dictionary(&result.value) {
             if let Some(entry) = dict.entries.get(&subkey) {
                 return Some(entry.0.clone());
             }
@@ -423,7 +423,7 @@ async fn a_record_survives_the_peer_that_introduced_it_leaving() {
         .as_ref()
         .and_then(|r| r.results.first())
         .filter(|r| r.result_type == ResultType::FoundDictionary as i32)
-        .and_then(|r| kwaai_hivemind_dht::parse_dictionary(&r.value))
+        .and_then(|r| kwaai_p2p::hivemind::parse_dictionary(&r.value))
         .expect("A must still hold the record after B is gone");
 
     assert_eq!(

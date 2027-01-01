@@ -1,0 +1,252 @@
+// kwaai-p2p — the node's own view of peers and the DHT.
+//
+// Served by `kwaainet run-node` alongside the other domains' services, on the
+// same socket and token (kwaai-rpc). A node older than this file answers
+// UNIMPLEMENTED, which a client reports as "update and restart the node".
+//
+// Errors are standard gRPC status codes, with a google.rpc.ErrorInfo detail
+// whose `domain` is "network.kwaai" and whose `reason` is one of:
+//
+//   NOT_READY          UNAVAILABLE         the p2p node is still starting
+//   INVALID_ARGUMENT   INVALID_ARGUMENT    an unparseable peer id or address
+//   PROTOCOL_REFUSED   PERMISSION_DENIED   PeerCall on a protocol not listed
+//   OWN_PEER           PERMISSION_DENIED   PeerCall aimed at this node
+//   TOO_LARGE          RESOURCE_EXHAUSTED  PeerCall payload over the limit
+//   TIMEOUT            DEADLINE_EXCEEDED   no reply in time
+//   PEER_REFUSED       FAILED_PRECONDITION the peer does not serve the protocol
+//                                          (the call still made a round trip)
+//   PEER_ERROR         ABORTED             the peer's handler returned an error
+//   UNREACHABLE        UNAVAILABLE         the peer could not be reached
+//   NOT_FOUND          NOT_FOUND           DhtLookup found nothing
+
+syntax = "proto3";
+
+package kwaai.network.v1;
+
+service Network {
+    // This node, its connections and its routing table: one snapshot.
+    rpc Peers(PeersRequest) returns (PeersReply);
+
+    // Dial a peer: a full multiaddr as given, or a peer id resolved through
+    // the DHT. Already being connected is success.
+    rpc Connect(ConnectRequest) returns (ConnectReply);
+
+    // One call on a peer's hello handler, which logs the message.
+    rpc PeerHello(PeerHelloRequest) returns (PeerHelloReply);
+
+    // One unary request to a peer on a protocol from a fixed list:
+    //
+    //   /kwaai/p2p/hello/1.0.0       peers send's default
+    //   /kwaai/probe-unrouted/1.0.0  probe's default, implemented nowhere
+    //   DHTProtocol.rpc_ping         hivemind liveness, read-only
+    //   DHTProtocol.rpc_find         hivemind lookups, read-only
+    //
+    // None of the workers' protocols (storage, inference, chain steps) is
+    // on it, and neither is anything that writes to the DHT. The payload is
+    // limited to 64 KiB.
+    rpc PeerCall(PeerCallRequest) returns (PeerCallReply);
+
+    // Where the DHT says a peer can be reached.
+    rpc DhtLookup(DhtLookupRequest) returns (DhtLookupReply);
+
+    // The DHT records this node holds for the network.
+    rpc DhtRecords(DhtRecordsRequest) returns (DhtRecordsReply);
+}
+
+// ── Peers ────────────────────────────────────────────────────────────────
+
+message PeersRequest {}
+
+message PeersReply {
+    SelfStatus self_status = 1;
+    // One row per connection, ordered bootstrap, trusted relay, direct,
+    // relayed, then by peer id.
+    repeated ConnectedPeer connected = 2;
+    // The Kademlia routing table, by peer id.
+    repeated RoutingPeer routing = 3;
+    // Configured bootstrap peers, and how many were connected or in
+    // contact within the last 15 minutes.
+    uint32 bootstrap_total = 4;
+    uint32 bootstrap_reachable = 5;
+}
+
+message SelfStatus {
+    string peer_id = 1;
+    // "unknown", "public" or "private".
+    string reachability = 2;
+    // For "public": "identify", "upnp", "autonat" or "declared".
+    string reachability_source = 3;
+    bool using_relay = 4;
+    bool announceable = 5;
+    repeated string listen_addrs = 6;
+    repeated string observed_addrs = 7;
+    repeated string relay_addrs = 8;
+    repeated string local_protocols = 9;
+    string ipv6 = 10;
+}
+
+enum ConnKind {
+    CONN_KIND_DIRECT = 0;
+    CONN_KIND_RELAY = 1;
+}
+
+enum DhtRole {
+    DHT_ROLE_UNKNOWN = 0;
+    DHT_ROLE_SERVER = 1;
+    DHT_ROLE_CLIENT = 2;
+}
+
+message ConnectedPeer {
+    string peer_id = 1;
+    string addr = 2;
+    ConnKind kind = 3;
+    // "inbound" or "outbound".
+    string direction = 4;
+    bool is_bootstrap = 5;
+    bool is_trusted_relay = 6;
+    repeated string protocols = 7;
+    // 0 when not yet measured.
+    uint32 rtt_ms = 8;
+    string agent_version = 9;
+    bool dcutr = 10;
+    // The relay a relayed connection runs through, empty otherwise.
+    string via = 11;
+    DhtRole dht_role = 12;
+}
+
+enum KadStatus {
+    KAD_STATUS_UNSPECIFIED = 0;
+    KAD_STATUS_CONNECTED = 1;
+    KAD_STATUS_DISCONNECTED = 2;
+}
+
+message RoutingPeer {
+    string peer_id = 1;
+    bool connected = 2;
+    bool is_bootstrap = 3;
+    repeated string addrs = 4;
+    KadStatus kad_status = 5;
+    uint32 bucket = 6;
+    uint32 bucket_entries = 7;
+    uint32 bucket_capacity = 8;
+    bool bucket_pending = 9;
+    // 64 hex digits, so distances compare as strings.
+    string distance = 10;
+    optional uint32 last_contact_secs = 11;
+}
+
+// ── Connect ──────────────────────────────────────────────────────────────
+
+message ConnectRequest {
+    // libp2p peer id, base58. Resolved through the DHT when `addr` is empty.
+    string peer_id = 1;
+    // A full multiaddr ending in /p2p/<peer>, dialled as given.
+    string addr = 2;
+    // Addresses to record as ways to reach `peer_id` before a routed dial.
+    // Ignored when `addr` is set.
+    repeated string addrs = 3;
+}
+
+message ConnectReply {}
+
+// ── PeerHello / PeerCall ─────────────────────────────────────────────────
+
+message PeerHelloRequest {
+    string peer_id = 1;
+    bytes message = 2;
+}
+
+message PeerHelloReply {
+    // The peer handler's reply bytes, unchanged (may be empty).
+    bytes response = 1;
+}
+
+message PeerCallRequest {
+    string peer_id = 1;
+    // From the list on PeerCall. Anything else is PERMISSION_DENIED and
+    // nothing is sent.
+    string protocol = 2;
+    // Sent unchanged. At most 64 KiB.
+    bytes payload = 3;
+    // Budget for the whole call, dial included. 0 uses the node's unary
+    // request timeout; capped at 600 000.
+    uint32 timeout_ms = 4;
+}
+
+message PeerCallReply {
+    bytes response = 1;
+}
+
+// ── DHT ──────────────────────────────────────────────────────────────────
+
+message DhtLookupRequest {
+    string peer_id = 1;
+    // 0 uses 60 s; capped at 600.
+    uint32 timeout_secs = 2;
+}
+
+message DhtLookupReply {
+    // Without a trailing /p2p/<peer>. Never empty: a lookup that finds no
+    // address is NOT_FOUND.
+    repeated string addrs = 1;
+}
+
+message DhtRecordsRequest {
+    // Hex DHT ids, either case, optional 0x. Empty lists every record.
+    repeated string key_ids = 1;
+    // Values are served only for named records.
+    bool include_values = 2;
+    // 0 means 500; capped at 5 000.
+    uint32 limit = 3;
+}
+
+message DhtRecordsReply {
+    repeated DhtRecord records = 1;
+    repeated DhtKnownKey known_keys = 2;
+    // Before `limit` was applied.
+    uint32 total_records = 3;
+    bool values_truncated = 4;
+}
+
+message DhtKnownKey {
+    string key_id = 1;
+    string name = 2;
+}
+
+enum DhtRecordKind {
+    DHT_RECORD_KIND_UNSPECIFIED = 0;
+    DHT_RECORD_KIND_REGULAR = 1;
+    DHT_RECORD_KIND_DICTIONARY = 2;
+}
+
+message DhtRecord {
+    string key_id = 1;
+    string key_name = 2;
+    DhtRecordKind kind = 3;
+    bool in_cache = 4;
+    uint32 subkey_count = 5;
+    uint64 value_bytes = 6;
+    double expiration = 7;
+    double expires_in_secs = 8;
+    optional double latest_expiration = 9;
+    optional uint64 dict_maxsize = 10;
+    optional DhtValueView value = 11;
+    repeated DhtSubkey subkeys = 12;
+    bool values_truncated = 13;
+}
+
+message DhtSubkey {
+    string subkey = 1;
+    double expiration = 2;
+    double expires_in_secs = 3;
+    uint64 value_bytes = 4;
+    optional DhtValueView value = 5;
+}
+
+message DhtValueView {
+    string msgpack_type = 1;
+    string rendered = 2;
+    uint64 raw_bytes = 3;
+    optional int32 ext_code = 4;
+    bool decoded = 5;
+}

@@ -1,0 +1,11 @@
+
+╭─────────────────────────────────────────────────────────────────────╮
+│                  🛰  KwaaiNet P2P — DHT Peer Lookup                  │
+╰─────────────────────────────────────────────────────────────────────╯
+
+  Looking up: 12D3KooWQ8vrERR8bnPByEjjtqV6hTWehaf8TmK7qR1cUsyrPpfZ
+  Timeout:    7s
+
+  ⚠️  not found in DHT (timeout: 7s)
+  💡 Either the peer hasn't published its addresses, or the lookup didn't finish in time. Try a longer --timeout.
+─────────────────────────────────────────────────────────────────────

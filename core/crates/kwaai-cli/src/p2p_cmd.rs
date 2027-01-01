@@ -1,19 +1,21 @@
 //! `kwaainet p2p` — live diagnostics for the local node
 //!
-//! All commands talk only to the local node over its control socket. `info` and
-//! `peers list` return the node's in-memory view; `peers find` issues an active
-//! Kademlia lookup through it.
+//! All commands talk only to the local node, through its `Network` service
+//! (kwaai-p2p's `proto/network.proto`, over kwaai-rpc). `info` and `peers
+//! list` return the node's in-memory view; `peers find` issues an active
+//! Kademlia lookup through it; `peers send` and `probe` call a peer on one of
+//! the protocols `PeerCall` allows.
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
-use kwaai_p2p_daemon::P2PClient;
+use kwaai_p2p::network::grpc::{pb, reason, NetworkClient};
+use kwaai_p2p::network::peer_call::PROBE_PROTO;
+use kwaai_p2p::network::Reason;
 use libp2p::{Multiaddr, PeerId};
 
 use crate::cli::{P2pAction, P2pArgs, PeersAction, PeersArgs, ProbeArgs};
 use crate::display::*;
-use crate::peers_view::{
-    bootstrap_peer_ids, classify_addr, group_index, trusted_relay_peer_ids, ConnKind,
-};
-use crate::shard_cmd::daemon_socket;
+use crate::peers_view::{classify_addr, ConnKind};
 
 pub async fn run(args: P2pArgs) -> Result<()> {
     match args.action {
@@ -59,13 +61,16 @@ async fn peers(args: PeersArgs) -> Result<()> {
 // helpers
 // ---------------------------------------------------------------------------
 
-/// Connect to the local node's control socket, or print the standard "node not running" message
-/// and return `Ok(None)` so the caller exits cleanly with status 0.
-async fn connect_node() -> Result<Option<P2PClient>> {
-    let addr = daemon_socket();
-    match P2PClient::connect(&addr).await {
-        Ok(c) => Ok(Some(c)),
-        Err(_) => {
+/// The local node's `Network` service.
+pub(crate) type Client = NetworkClient<kwaai_rpc::Connection>;
+
+/// Connect to the local node's `Network` service, or print the standard "node
+/// not running" message and return `Ok(None)` so the caller exits cleanly with
+/// status 0. Any other failure (a token the node refuses) is an error.
+pub(crate) async fn connect_node() -> Result<Option<Client>> {
+    match kwaai_rpc::connect(&kwaai_config::run_dir()).await {
+        Ok(conn) => Ok(Some(NetworkClient::new(conn))),
+        Err(kwaai_rpc::Error::NotRunning) => {
             print_error("Cannot connect to the KwaaiNet node — is it running?");
             print_info("Start it:     kwaainet start --daemon");
             print_info("Check status: kwaainet status");
@@ -73,16 +78,34 @@ async fn connect_node() -> Result<Option<P2PClient>> {
             print_separator();
             Ok(None)
         }
+        Err(e) => Err(anyhow::anyhow!(e)),
     }
 }
 
-/// Decode raw protobuf-bytes multiaddr into the displayable text form.
-/// Falls back to a hex preview so `peers list` never panics on a malformed
-/// addr from p2pd.
-fn fmt_addr(bytes: &[u8]) -> String {
-    Multiaddr::try_from(bytes.to_vec())
-        .map(|m| m.to_string())
-        .unwrap_or_else(|_| format!("0x{} (unparseable)", hex::encode(bytes)))
+/// What to print for a failed call: the node's own message, or kwaai-rpc's
+/// wording when the node is too old to know the service or refused the token.
+fn failure(status: kwaai_rpc::tonic::Status) -> String {
+    match kwaai_rpc::Error::from(status) {
+        kwaai_rpc::Error::Status(s) => s.message().to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Whether `PeerCall` itself turned the call down — a protocol off its list,
+/// an oversized payload, this node's own peer id — so nothing was sent.
+fn refused_by_policy(status: &kwaai_rpc::tonic::Status) -> bool {
+    matches!(
+        reason(status),
+        Some(Reason::ProtocolRefused | Reason::TooLarge | Reason::OwnPeer)
+    )
+}
+
+/// A multiaddr string from the node, or a marker when it does not parse.
+fn fmt_addr(addr: &str) -> String {
+    match addr.parse::<Multiaddr>() {
+        Ok(m) => m.to_string(),
+        Err(_) => format!("{addr} (unparseable)"),
+    }
 }
 
 /// Backwards-compat shim retained so `info` keeps working unchanged.
@@ -108,20 +131,18 @@ async fn info() -> Result<()> {
         return Ok(());
     };
 
-    let (peer_id_hex, addrs_bytes) = client
-        .identify_full()
+    let reply = client
+        .peers(pb::PeersRequest {})
         .await
-        .context("IDENTIFY request to p2pd failed")?;
+        .map_err(|s| anyhow::anyhow!("Network.Peers failed: {}", failure(s)))?
+        .into_inner();
+    let me = reply.self_status.unwrap_or_default();
+    let peer_id = me.peer_id;
 
-    let peer_id = hex::decode(&peer_id_hex)
-        .ok()
-        .and_then(|b| PeerId::from_bytes(&b).ok())
-        .map(|p| p.to_base58())
-        .unwrap_or_else(|| format!("0x{} (unparseable)", peer_id_hex));
-
-    let addrs: Vec<Multiaddr> = addrs_bytes
+    let addrs: Vec<Multiaddr> = me
+        .listen_addrs
         .iter()
-        .filter_map(|a| Multiaddr::try_from(a.clone()).ok())
+        .filter_map(|a| a.parse().ok())
         .collect();
 
     print_box_header("🛰  KwaaiNet P2P — Local Node Identity");
@@ -129,10 +150,10 @@ async fn info() -> Result<()> {
     println!();
 
     if addrs.is_empty() {
-        println!("  Addresses: (none reported by p2pd)");
+        println!("  Addresses: (none reported by the node)");
         print_warning(
-            "p2pd hasn't reported any listen/observed addresses yet. \
-             The node may have just started — try again in a few seconds.",
+            "The node hasn't reported any listen addresses yet. \
+             It may have just started — try again in a few seconds.",
         );
     } else {
         println!("  Addresses ({}):", addrs.len());
@@ -179,10 +200,12 @@ async fn peers_list() -> Result<()> {
         return Ok(());
     };
 
-    let peers = client
-        .list_peers()
+    let reply = client
+        .peers(pb::PeersRequest {})
         .await
-        .context("LIST_PEERS request to p2pd failed")?;
+        .map_err(|s| anyhow::anyhow!("Network.Peers failed: {}", failure(s)))?
+        .into_inner();
+    let peers = reply.connected;
 
     print_box_header("🛰  KwaaiNet P2P — Active Connections");
 
@@ -192,100 +215,49 @@ async fn peers_list() -> Result<()> {
         return Ok(());
     }
 
-    let bootstraps = bootstrap_peer_ids();
-    let trusted_relays = trusted_relay_peer_ids();
-
-    // Group ordering for the sort: bootstrap first (regardless of conn kind),
-    // then trusted relay, then plain direct, then via-relay. Within each
-    // group, sort by peer ID so output is stable across polls — useful when
-    // watching the list change as peers come and go. Shared with the gRPC
-    // Network op so both surfaces order the same network identically.
-    struct Row {
-        group: u8,
-        id_str: String,
-        kind: ConnKind,
-        is_bootstrap: bool,
-        is_trusted_relay: bool,
-        preview: String,
-        extra_count: usize,
-    }
-
-    let mut rows: Vec<Row> = peers
-        .iter()
-        .map(|p| {
-            let parsed_id = PeerId::from_bytes(&p.id).ok();
-            let id_str = parsed_id
-                .map(|p| p.to_base58())
-                .unwrap_or_else(|| format!("0x{}", hex::encode(&p.id)));
-            let is_bootstrap = parsed_id.is_some_and(|pid| bootstraps.contains(&pid));
-            let is_trusted_relay = parsed_id.is_some_and(|pid| trusted_relays.contains(&pid));
-
-            // Classify by the primary (first) addr. p2pd returns one PeerInfo
-            // per connection; multiple PeerInfos for the same peer ID indicate
-            // multiple simultaneous connections (e.g. relay path + direct path
-            // during a hole-punch upgrade).
-            let kind = p
-                .addrs
-                .first()
-                .and_then(|a| Multiaddr::try_from(a.clone()).ok())
-                .map(|m| classify_addr(&m))
-                .unwrap_or(ConnKind::Direct);
-
-            let preview = p
-                .addrs
-                .first()
-                .map(|a| fmt_addr(a))
-                .unwrap_or_else(|| "(no addrs)".to_string());
-            let extra_count = p.addrs.len().saturating_sub(1);
-
-            Row {
-                group: group_index(is_bootstrap, is_trusted_relay, kind),
-                id_str,
-                kind,
-                is_bootstrap,
-                is_trusted_relay,
-                preview,
-                extra_count,
-            }
-        })
-        .collect();
-
-    rows.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.id_str.cmp(&b.id_str)));
-
+    // The node has already labelled and ordered the rows: bootstrap first
+    // (regardless of conn kind), then trusted relay, then plain direct, then
+    // via-relay, and by peer ID within each group, so output is stable across
+    // polls. The same order every other surface of the network view uses.
     let mut direct = 0usize;
     let mut relayed = 0usize;
     let mut bootstrap_hits = 0usize;
     let mut trusted_relay_hits = 0usize;
-    for r in &rows {
-        match r.kind {
+    for p in &peers {
+        let kind = if p.kind == pb::ConnKind::Relay as i32 {
+            ConnKind::Relay
+        } else {
+            ConnKind::Direct
+        };
+        match kind {
             ConnKind::Direct => direct += 1,
             ConnKind::Relay => relayed += 1,
         }
-        if r.is_bootstrap {
+        if p.is_bootstrap {
             bootstrap_hits += 1;
         }
-        if r.is_trusted_relay {
+        if p.is_trusted_relay {
             trusted_relay_hits += 1;
         }
 
-        let extra = if r.extra_count > 0 {
-            format!(" (+{} more)", r.extra_count)
-        } else {
-            String::new()
-        };
         // Cyan for bootstrap, gold (256-color 220) for trusted relay — both
         // surface configuration that the user explicitly chose. Inline ANSI
         // avoids a colour-crate dep for two strings; if colour use spreads,
         // revisit.
-        let label = if r.is_bootstrap {
+        let label = if p.is_bootstrap {
             "  \x1b[36m(bootstrap)\x1b[0m"
-        } else if r.is_trusted_relay {
+        } else if p.is_trusted_relay {
             "  \x1b[38;5;220m(trusted relay)\x1b[0m"
         } else {
             ""
         };
-        println!("  {} {}{}", fmt_kind(r.kind), r.id_str, label);
-        println!("           {}{}", r.preview, extra);
+        let preview = if p.addr.is_empty() {
+            "(no addrs)".to_string()
+        } else {
+            fmt_addr(&p.addr)
+        };
+        println!("  {} {}{}", fmt_kind(kind), p.peer_id, label);
+        println!("           {}", preview);
     }
 
     println!();
@@ -320,30 +292,38 @@ async fn peers_find(peer_id_str: String, timeout: i64) -> Result<()> {
     println!("  Timeout:    {}s", timeout);
     println!();
 
-    match client.dht_find_peer(target.to_bytes(), Some(timeout)).await {
-        Ok(info) => {
-            if info.addrs.is_empty() {
+    let lookup = pb::DhtLookupRequest {
+        peer_id: target.to_base58(),
+        timeout_secs: timeout.clamp(0, u32::MAX as i64) as u32,
+    };
+    match client.dht_lookup(lookup).await {
+        Ok(reply) => {
+            let addrs = reply.into_inner().addrs;
+            if addrs.is_empty() {
                 println!("  Found in DHT, but no addresses advertised.");
             } else {
-                println!("  Addresses advertised in DHT ({}):", info.addrs.len());
+                println!("  Addresses advertised in DHT ({}):", addrs.len());
                 // Append `/p2p/<peer-id>` to each address so the printed
                 // form is directly usable as `peers connect --addr …`.
-                // p2pd / Kademlia returns addresses without the trailing
+                // Kademlia returns addresses without the trailing
                 // `/p2p/<self>` because the DHT entry is keyed on the peer
                 // ID anyway, but the CLI consumer needs the full form.
-                for a in &info.addrs {
-                    match Multiaddr::try_from(a.clone()) {
+                for a in &addrs {
+                    match a.parse::<Multiaddr>() {
                         Ok(m) => {
                             let kind = if is_relayed(&m) { "relay" } else { "direct" };
                             let with_dest = m.with(libp2p::multiaddr::Protocol::P2p(target));
                             println!("    [{:>6}] {}", kind, with_dest);
                         }
-                        Err(_) => {
-                            println!("    [   ?   ] 0x{} (unparseable)", hex::encode(a))
-                        }
+                        Err(_) => println!("    [   ?   ] {a} (unparseable)"),
                     }
                 }
             }
+        }
+        // The node itself could not answer (too old, token refused): that is
+        // not a lookup result, so say what it was.
+        Err(status) if reason(&status).is_none() => {
+            print_error(&format!("DHT lookup failed: {}", failure(status)));
         }
         Err(_) => {
             print_warning(&format!("not found in DHT (timeout: {}s)", timeout));
@@ -413,27 +393,28 @@ async fn peers_connect(
     println!("  Multiaddr:   {}", multiaddr);
     println!();
 
-    if let Err(e) = client.connect_peer(&multiaddr).await {
-        print_error(&format!("connect_peer failed: {}", e));
+    let dial = pb::ConnectRequest {
+        addr: multiaddr,
+        ..Default::default()
+    };
+    if let Err(status) = client.connect(dial).await {
+        print_error(&format!("connect_peer failed: {}", failure(status)));
         print_separator();
         return Ok(());
     }
     print_success("Connected.");
 
     if let Some(msg) = message {
-        match client
-            .call_unary_handler(
-                &dest_peer.to_bytes(),
-                kwaai_p2p_daemon::hello::HELLO_PROTO,
-                msg.as_bytes(),
-            )
-            .await
-        {
-            Ok(resp) => {
+        let hello = pb::PeerHelloRequest {
+            peer_id: dest_peer.to_base58(),
+            message: msg.into_bytes(),
+        };
+        match client.peer_hello(hello).await {
+            Ok(reply) => {
                 print_success(&format!("Sent hello to {} — see their logs.", dest_peer));
-                print_response(&resp);
+                print_response(&reply.into_inner().response);
             }
-            Err(e) => print_error(&format!("hello send failed: {}", e)),
+            Err(status) => print_error(&format!("hello send failed: {}", failure(status))),
         }
     } else {
         print_info("Pass --message <text> to send a hello DM that the peer logs.");
@@ -447,7 +428,7 @@ async fn peers_connect(
 /// For a relay'd address (`…/p2p/<RELAY>/p2p-circuit/p2p/<DEST>`) the
 /// destination is the LAST `/p2p/` component. We refuse multiaddrs where
 /// `/p2p-circuit` is present but no `/p2p/<peer>` follows it — those addresses
-/// (as returned by p2pd's DHT layer) name only the relay, not the destination,
+/// (as returned by the DHT) name only the relay, not the destination,
 /// and dialing them is almost certainly a copy-paste mistake. The user wanted
 /// to reach the peer, not the relay.
 fn resolve_addr(addr: &str) -> Result<(String, PeerId)> {
@@ -498,25 +479,26 @@ fn resolve_addr(addr: &str) -> Result<(String, PeerId)> {
 /// Look up `target` in the DHT and pick a multiaddr to dial. Prefers a direct
 /// address; falls back to the first relay'd address. Always appends
 /// `/p2p/<target>` so the returned multiaddr names the destination
-/// (p2pd / Kademlia returns addresses without the trailing `/p2p/<self>` since
-/// the DHT entry is keyed on the peer ID anyway).
-async fn resolve_peer(
-    client: &mut kwaai_p2p_daemon::P2PClient,
-    target: PeerId,
-) -> Result<(String, PeerId)> {
-    let info = client
-        .dht_find_peer(target.to_bytes(), Some(10))
+/// (Kademlia returns addresses without the trailing `/p2p/<self>` since the
+/// DHT entry is keyed on the peer ID anyway).
+async fn resolve_peer(client: &mut Client, target: PeerId) -> Result<(String, PeerId)> {
+    let lookup = pb::DhtLookupRequest {
+        peer_id: target.to_base58(),
+        // The node's default (60 s). The control socket ignored the 10 s this
+        // once asked for, so enforcing it would fail slow walks that passed.
+        timeout_secs: 0,
+    };
+    let addrs = client
+        .dht_lookup(lookup)
         .await
-        .context("dht_find_peer")?;
-    if info.addrs.is_empty() {
+        .map_err(|s| anyhow::anyhow!("dht_find_peer: {}", failure(s)))?
+        .into_inner()
+        .addrs;
+    if addrs.is_empty() {
         anyhow::bail!("peer found in DHT but no addresses advertised");
     }
 
-    let parsed: Vec<Multiaddr> = info
-        .addrs
-        .iter()
-        .filter_map(|a| Multiaddr::try_from(a.clone()).ok())
-        .collect();
+    let parsed: Vec<Multiaddr> = addrs.iter().filter_map(|a| a.parse().ok()).collect();
     if parsed.is_empty() {
         anyhow::bail!("DHT returned addresses but none parsed as a multiaddr");
     }
@@ -564,7 +546,7 @@ async fn peers_send(
         }
     };
 
-    let Some(client) = connect_node().await? else {
+    let Some(mut client) = connect_node().await? else {
         return Ok(());
     };
 
@@ -575,14 +557,20 @@ async fn peers_send(
     println!("  Timeout: {}s", timeout_secs);
     println!();
 
-    let dest_bytes = dest_peer.to_bytes();
-    let call = client.call_unary_handler(&dest_bytes, &proto, &payload);
-    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), call).await {
-        Ok(Ok(resp)) => {
+    let call = pb::PeerCallRequest {
+        peer_id: dest_peer.to_base58(),
+        protocol: proto,
+        payload,
+        timeout_ms: timeout_ms(timeout_secs),
+    };
+    match client.peer_call(call).await {
+        Ok(reply) => {
             print_success("Sent.");
-            print_response(&resp);
+            print_response(&reply.into_inner().response);
         }
-        Ok(Err(e)) => print_error(&format!("call_unary_handler failed: {}", e)),
+        Err(status) if reason(&status) != Some(Reason::Timeout) => {
+            print_error(&format!("call_unary_handler failed: {}", failure(status)))
+        }
         Err(_) => {
             print_error(&format!(
                 "no response within {}s — recipient may not handle this protocol, \
@@ -593,6 +581,12 @@ async fn peers_send(
     }
     print_separator();
     Ok(())
+}
+
+/// A `--timeout` in seconds as `PeerCall`'s budget. The node caps it, and
+/// zero would mean "the node's default", so the smallest budget sent is 1 ms.
+fn timeout_ms(secs: u64) -> u32 {
+    secs.saturating_mul(1000).clamp(1, u32::MAX as u64) as u32
 }
 
 /// Resolve the user's payload-source flags to the concrete bytes that go on
@@ -681,15 +675,6 @@ fn print_response(resp: &[u8]) {
 // probe
 // ---------------------------------------------------------------------------
 
-/// A protocol this project undertakes never to implement.
-///
-/// The probe's default, and the reason it needs nothing from the peer: any
-/// libp2p node refuses an unknown protocol during multistream-select, and that
-/// refusal still crosses the network and comes back. Implementing this protocol
-/// anywhere would silently turn every probe into a measurement of the handler
-/// instead of the path.
-const PROBE_PROTO: &str = "/kwaai/probe-unrouted/1.0.0";
-
 /// What a single call tells us about the path, as distinct from whether it
 /// "succeeded" — a refusal is the expected result and a perfectly good sample.
 #[derive(Debug, PartialEq, Eq)]
@@ -721,28 +706,20 @@ impl Sample {
 /// Classify a call outcome. Refusal is success for our purposes; anything that
 /// failed before reaching the peer is not a latency sample at all.
 ///
-/// The two transports word the refusal differently, and matching only one of
-/// them makes the probe report "could not reach the peer" against a peer it
-/// reached perfectly well:
-///
-/// ```text
-/// p2pd:   failed to negotiate protocol: protocols not supported: [/kwaai/…]
-/// native: remote does not support protocol /kwaai/…
-/// ```
-///
-/// Matching on `not support` covers both, and any similar phrasing a future
-/// transport picks — the alternative is a list that silently rots the next time
-/// one of them rewords an error string.
-fn classify(result: Result<Vec<u8>, String>) -> Sample {
+/// Decided from the `ErrorInfo` reason the node attaches, never from the
+/// message: `PEER_REFUSED` is the peer turning the protocol down during
+/// negotiation (the default probe protocol's whole point), and `PEER_ERROR`
+/// is its handler running and answering with an error — a reply, so served.
+/// The probe protocol is `PROBE_PROTO`, which this project undertakes never to
+/// implement: any node refuses it, and the refusal still crosses the network.
+fn classify(result: Result<Vec<u8>, kwaai_rpc::tonic::Status>) -> Sample {
     match result {
         Ok(_) => Sample::Served,
-        Err(e) => {
-            if e.to_lowercase().contains("not support") {
-                Sample::Refused(e)
-            } else {
-                Sample::NoRoundTrip(e)
-            }
-        }
+        Err(status) => match reason(&status) {
+            Some(Reason::PeerRefused) => Sample::Refused(status.message().to_string()),
+            Some(Reason::PeerError) => Sample::Served,
+            _ => Sample::NoRoundTrip(failure(status)),
+        },
     }
 }
 
@@ -767,25 +744,22 @@ fn summarize(samples: &[f64]) -> Option<(f64, f64, f64, f64)> {
 
 /// One call, timed, with the outcome classified. The clock covers exactly the
 /// call, so a timeout contributes its own duration and nothing else.
+///
+/// The node enforces the timeout; a policy refusal (`PeerCall` turned the
+/// call down, nothing sent) comes back as the `Err`, since no sample can
+/// follow it.
 async fn timed_call(
-    client: &P2PClient,
-    peer: &[u8],
-    proto: &str,
-    payload: &[u8],
-    timeout: std::time::Duration,
-) -> (Sample, f64) {
+    client: &Client,
+    call: &pb::PeerCallRequest,
+) -> Result<(Sample, f64), kwaai_rpc::tonic::Status> {
+    let mut client = client.clone();
     let t = std::time::Instant::now();
-    let outcome = match tokio::time::timeout(
-        timeout,
-        client.call_unary_handler(peer, proto, payload),
-    )
-    .await
-    {
-        Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => Err(format!("{e}")),
-        Err(_) => Err("timed out".to_string()),
+    let outcome = match client.peer_call(call.clone()).await {
+        Ok(reply) => Ok(reply.into_inner().response),
+        Err(status) if refused_by_policy(&status) => return Err(status),
+        Err(status) => Err(status),
     };
-    (classify(outcome), t.elapsed().as_secs_f64() * 1000.0)
+    Ok((classify(outcome), t.elapsed().as_secs_f64() * 1000.0))
 }
 
 async fn probe(args: ProbeArgs) -> Result<()> {
@@ -813,7 +787,6 @@ async fn probe(args: ProbeArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| PROBE_PROTO.to_string());
     let payload = vec![b'k'; args.payload_bytes];
-    let dest_bytes = dest_peer.to_bytes();
 
     print_box_header("🛰  KwaaiNet P2P — Latency Probe");
     println!("  Peer:    {}", dest_peer);
@@ -830,11 +803,23 @@ async fn probe(args: ProbeArgs) -> Result<()> {
     println!("  Calls:   {} (plus 1 warm-up, excluded)", args.count);
     println!();
 
-    let timeout = std::time::Duration::from_secs(args.timeout);
+    let call = pb::PeerCallRequest {
+        peer_id: dest_peer.to_base58(),
+        protocol: proto.clone(),
+        payload,
+        timeout_ms: timeout_ms(args.timeout),
+    };
 
     // Warm-up, discarded: a first call to a peer that is connected but idle can
     // include work the steady state does not repeat.
-    let (warm, _) = timed_call(&client, &dest_bytes, &proto, &payload, timeout).await;
+    let warm = match timed_call(&client, &call).await {
+        Ok((sample, _)) => sample,
+        Err(status) => {
+            print_error(&format!("probe refused: {}", failure(status)));
+            print_separator();
+            return Ok(());
+        }
+    };
     if let Sample::NoRoundTrip(e) = warm {
         print_error(&format!("could not reach the peer: {e}"));
         print_info("The peer must already be connected — check: kwaainet p2p peers list");
@@ -847,7 +832,11 @@ async fn probe(args: ProbeArgs) -> Result<()> {
     let mut failures = Vec::new();
     let mut refusals = Vec::new();
     for _ in 0..args.count {
-        match timed_call(&client, &dest_bytes, &proto, &payload, timeout).await {
+        // A policy refusal cannot appear here: the warm-up would have had it.
+        let Ok(result) = timed_call(&client, &call).await else {
+            continue;
+        };
+        match result {
             (Sample::Served, ms) => samples.push(ms),
             // A refusal is still a latency sample; it is also the answer to
             // "does this peer serve this protocol", so it is counted twice over.
@@ -935,10 +924,13 @@ async fn probe(args: ProbeArgs) -> Result<()> {
         if n >= 2 {
             println!();
             let t = std::time::Instant::now();
-            let calls = (0..n).map(|_| timed_call(&client, &dest_bytes, &proto, &payload, timeout));
+            let calls = (0..n).map(|_| timed_call(&client, &call));
             let results = futures::future::join_all(calls).await;
             let wall = t.elapsed().as_secs_f64() * 1000.0;
-            let ok = results.iter().filter(|(s, _)| s.round_tripped()).count();
+            let ok = results
+                .iter()
+                .filter(|r| r.as_ref().is_ok_and(|(s, _)| s.round_tripped()))
+                .count();
             let serial_estimate = summarize(&samples).map(|(_, m, _, _)| m * n as f64);
             print_info(&format!(
                 "{n} concurrent calls completed in {wall:.1} ms ({ok}/{n} round-tripped)"
@@ -962,28 +954,39 @@ async fn probe(args: ProbeArgs) -> Result<()> {
 mod tests {
     use super::*;
 
+    use kwaai_p2p::network::grpc::status;
+    use kwaai_p2p::network::NetworkError;
+
+    /// The shape `classify` takes, so a test reads as the call it stands for.
+    #[allow(clippy::result_large_err)]
+    fn failed(e: NetworkError) -> Result<Vec<u8>, kwaai_rpc::tonic::Status> {
+        Err(status(&e))
+    }
+
     #[test]
-    fn a_refused_protocol_is_a_valid_round_trip_on_p2pd() {
+    fn a_refused_protocol_is_a_valid_round_trip() {
         // The whole probe rests on this: the default protocol is refused, and
         // that refusal is the measurement, not an error.
-        let err = "Protocol error: Daemon error: failed to negotiate protocol: \
-                   protocols not supported: [/kwaai/probe-unrouted/1.0.0]";
-        let s = classify(Err(err.to_string()));
+        let s = classify(failed(NetworkError::Unsupported(PROBE_PROTO.into())));
         assert!(matches!(s, Sample::Refused(_)));
         assert!(s.round_tripped(), "a refusal is still a latency sample");
     }
 
+    /// The reason decides, not the wording: a refusal whose text says nothing
+    /// about support is still a refusal, and text that does is not one.
     #[test]
-    fn a_refused_protocol_is_a_valid_round_trip_on_native() {
-        // Regression: the native stack words this differently, and matching only
-        // p2pd's phrasing made the probe report "could not reach the peer"
-        // against a peer it had just round-tripped to. Caught by running the
-        // probe under `native_p2p: true`, not by any test that existed then.
-        let err = "Protocol error: Daemon error: Protocol error: remote does not \
-                   support protocol /kwaai/probe-unrouted/1.0.0";
-        let s = classify(Err(err.to_string()));
-        assert!(matches!(s, Sample::Refused(_)));
-        assert!(s.round_tripped(), "a refusal is still a latency sample");
+    fn the_reason_decides_not_the_message() {
+        let mut refused = status(&NetworkError::Unsupported("x".into()));
+        refused = kwaai_rpc::tonic::Status::with_details(
+            refused.code(),
+            "entirely different words",
+            refused.details().to_vec().into(),
+        );
+        assert!(matches!(classify(Err(refused)), Sample::Refused(_)));
+        let dial = NetworkError::Peer(kwaai_p2p::P2PError::DialFailed(
+            "remote does not support protocol".into(),
+        ));
+        assert!(matches!(classify(failed(dial)), Sample::NoRoundTrip(_)));
     }
 
     #[test]
@@ -992,17 +995,23 @@ mod tests {
         assert!(classify(Ok(b"ok".to_vec())).round_tripped());
     }
 
+    /// The handler ran and answered with its error arm: the protocol is
+    /// served, and the call was a full round trip.
+    #[test]
+    fn a_handler_error_is_a_served_round_trip() {
+        let s = classify(failed(NetworkError::Remote("bad payload".into())));
+        assert_eq!(s, Sample::Served);
+    }
+
     #[test]
     fn a_refusal_is_distinguishable_from_a_reply() {
         // #145: both are round trips and both belong in the latency figures,
         // but collapsing them into one variant is exactly what let the probe
         // print a bare ✅ against a peer serving nothing at the named protocol.
-        // Keep them separable, or the report cannot tell the operator apart
-        // from "reached and served" and "reached and refused".
         let served = classify(Ok(b"ok".to_vec()));
-        let refused = classify(Err(
-            "Protocol error: remote does not support protocol /kwaai/nope/9.9.9".to_string(),
-        ));
+        let refused = classify(failed(NetworkError::Unsupported(
+            "/kwaai/nope/9.9.9".into(),
+        )));
 
         assert!(served.round_tripped() && refused.round_tripped());
         assert_ne!(served, refused);
@@ -1012,12 +1021,8 @@ mod tests {
     #[test]
     fn a_refusal_carries_the_reason_it_was_refused() {
         // The operator needs the protocol name in the report, not just a count.
-        // It was previously discarded — `RoundTrip` was a unit variant — which
-        // is why the only trace of a refusal was an incidental WARN from the
-        // logger, invisible under RUST_LOG=error.
-        let err = "Protocol error: remote does not support protocol /kwaai/storage/1.0.0";
-        match classify(Err(err.to_string())) {
-            Sample::Refused(e) => assert!(e.contains("/kwaai/storage/1.0.0")),
+        match classify(failed(NetworkError::Unsupported(PROBE_PROTO.into()))) {
+            Sample::Refused(e) => assert!(e.contains(PROBE_PROTO), "{e}"),
             other => panic!("expected a refusal, got {other:?}"),
         }
     }
@@ -1026,16 +1031,94 @@ mod tests {
     fn a_dial_failure_is_not_a_latency_sample() {
         // Timing a failure that never left the machine would silently report a
         // fast "round trip" to a peer that was never reached.
-        let s = classify(Err("no addresses for peer".to_string()));
-        assert!(matches!(s, Sample::NoRoundTrip(_)));
+        let dial = NetworkError::Peer(kwaai_p2p::P2PError::DialFailed("no addresses".into()));
+        assert!(matches!(classify(failed(dial)), Sample::NoRoundTrip(_)));
     }
 
     #[test]
     fn a_timeout_is_not_a_latency_sample() {
-        assert!(matches!(
-            classify(Err("timed out".to_string())),
-            Sample::NoRoundTrip(_)
-        ));
+        let timeout = NetworkError::Timeout(std::time::Duration::from_secs(1));
+        assert!(matches!(classify(failed(timeout)), Sample::NoRoundTrip(_)));
+    }
+
+    /// A node too old to serve `Network` answers UNIMPLEMENTED with no
+    /// reason: not a round trip, and worded as kwaai-rpc words it.
+    #[test]
+    fn an_old_node_is_not_a_latency_sample() {
+        match classify(Err(kwaai_rpc::tonic::Status::unimplemented(
+            "unknown service",
+        ))) {
+            Sample::NoRoundTrip(e) => assert!(e.contains("older than this command"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_refusals_are_told_apart_from_peer_answers() {
+        for e in [
+            NetworkError::ProtocolRefused("/kwaai/storage/1.0.0".into()),
+            NetworkError::TooLarge { len: 2, max: 1 },
+            NetworkError::OwnPeer,
+        ] {
+            assert!(refused_by_policy(&status(&e)), "{e}");
+        }
+        assert!(!refused_by_policy(&status(&NetworkError::Unsupported(
+            "x".into()
+        ))));
+    }
+
+    /// The protocol IDs the node sends to peers are the ones the control
+    /// socket's stack used: moving a command onto `Network` changes the path
+    /// to the node, never what reaches the peer.
+    #[test]
+    fn protocol_ids_on_the_wire_are_unchanged() {
+        use kwaai_p2p::network::{peer_call::ALLOWED_PROTOCOLS, HELLO_PROTO};
+        assert_eq!(HELLO_PROTO, kwaai_p2p_daemon::hello::HELLO_PROTO);
+        assert_eq!(HELLO_PROTO, "/kwaai/p2p/hello/1.0.0");
+        assert_eq!(PROBE_PROTO, "/kwaai/probe-unrouted/1.0.0");
+        assert_eq!(
+            ALLOWED_PROTOCOLS,
+            [
+                "/kwaai/p2p/hello/1.0.0",
+                "/kwaai/probe-unrouted/1.0.0",
+                "DHTProtocol.rpc_ping",
+                "DHTProtocol.rpc_find",
+            ]
+        );
+    }
+
+    /// None of the workers' protocols, as their own modules name them, can
+    /// be reached through `PeerCall`, and neither can a DHT write.
+    #[test]
+    fn no_worker_protocol_is_on_the_peer_call_list() {
+        use kwaai_p2p::network::peer_call::is_allowed;
+        let mut workers = vec![
+            crate::capacity_lease::CAPACITY_LEASE_PROTO.to_string(),
+            crate::block_rpc::INFERENCE_PROTO.to_string(),
+            crate::inference_mux::MUX_PROTO.to_string(),
+            crate::ollama_proxy::OLLAMA_PROXY_PROTO.to_string(),
+            crate::ollama_proxy::SHARD_PROXY_PROTO.to_string(),
+            crate::routing::forward_chain::wire::CHAIN_PROTO.to_string(),
+            format!(
+                "{}0",
+                crate::routing::forward_chain::wire::RESULT_PROTO_PREFIX
+            ),
+            kwaai_p2p::hivemind::PROTOCOL_STORE.to_string(),
+        ];
+        #[cfg(feature = "storage")]
+        workers.push(crate::storage_rpc::STORAGE_PROTO.to_string());
+        for p in &workers {
+            assert!(!is_allowed(p), "{p} must not be callable through PeerCall");
+        }
+        // Positive control: the check accepts what is listed.
+        assert!(is_allowed(PROBE_PROTO));
+    }
+
+    #[test]
+    fn timeouts_become_a_budget_in_ms() {
+        assert_eq!(timeout_ms(10), 10_000);
+        assert_eq!(timeout_ms(0), 1, "zero would mean the node's default");
+        assert_eq!(timeout_ms(u64::MAX), u32::MAX);
     }
 
     #[test]

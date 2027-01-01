@@ -14,10 +14,13 @@
 //! kwaainet shard run    →  discover_chain (DHT)  →  call_block_forward (RPC)
 //! ```
 
+use crate::config_ext::{NodeConfigExt as _, ShardConfigExt as _};
+use crate::socket_peer_rpc::SocketPeerRpc;
 use anyhow::{bail, Context, Result};
-use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
 use kwaai_inference::{DeviceType, TransformerShard};
+use kwaai_p2p::hivemind::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
 use kwaai_p2p::NetworkConfig;
+use kwaai_p2p::PeerRpc;
 use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
 use prost::Message as _;
@@ -161,15 +164,13 @@ pub async fn cmd_shard_download(args: ShardDownloadArgs) -> Result<()> {
 async fn cmd_shard_gap() -> Result<()> {
     let cfg = KwaaiNetConfig::load_or_create()?;
     let daemon_addr = daemon_socket();
-    let mut client = P2PClient::connect(&daemon_addr)
+    let mut client = SocketPeerRpc::connect(&daemon_addr)
         .await
         .context("Cannot connect to node — start it first with `kwaainet start --daemon`")?;
-    let peer_id_hex = client
+    let our_peer_id = client
         .identify()
         .await
         .context("Failed to get local peer ID")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
 
     let total = cfg.model_total_blocks() as usize;
     let target_blocks = cfg.blocks as usize;
@@ -422,12 +423,10 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
     let pinned = args.start_block.is_some() || cfg.start_block_pinned();
     let (start_block, end_block, initial_client) = if !args.no_auto && (args.auto || !pinned) {
         let daemon_addr = daemon_socket();
-        let mut qc = P2PClient::connect(&daemon_addr)
+        let mut qc = SocketPeerRpc::connect(&daemon_addr)
             .await
             .context("Cannot connect to node — start it first with `kwaainet start --daemon`")?;
-        let peer_id_hex = qc.identify().await.context("Failed to get local peer ID")?;
-        let our_peer_id =
-            PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
+        let our_peer_id = qc.identify().await.context("Failed to get local peer ID")?;
         let total = cfg.model_total_blocks() as usize;
         let prefix_owned = cfg.effective_dht_prefix();
         let prefix = prefix_owned.as_str();
@@ -499,7 +498,7 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
 
         // Reuse qc for handler registration — avoids a drop/reconnect race
         // that causes "early eof" from p2pd on rapid reconnect.
-        (s, e, Some(qc))
+        (s, e, Some(qc.into_client()))
     } else {
         // Explicit range: --start-block N was given, or --no-auto was passed.
         // Falls back to config.start_block when neither --start-block nor --no-auto gave a value.
@@ -857,27 +856,17 @@ async fn cmd_shard_serve(args: ShardServeArgs) -> Result<ShardServeExit> {
                     ticker.tick().await;
 
                     // Connect to p2pd to identify ourselves and query DHT.
-                    let mut c = match P2PClient::connect(&daemon_addr_rb).await {
+                    let mut c = match SocketPeerRpc::connect(&daemon_addr_rb).await {
                         Ok(c) => c,
                         Err(_) => {
                             tracing::warn!("Rebalancer: cannot connect to p2pd, skipping check");
                             continue;
                         }
                     };
-                    let hex = match c.identify().await {
-                        Ok(h) => h,
+                    let pid = match c.identify().await {
+                        Ok(p) => p,
                         Err(_) => {
                             tracing::warn!("Rebalancer: identify failed, skipping check");
-                            continue;
-                        }
-                    };
-                    let pid = match hex::decode(&hex)
-                        .ok()
-                        .and_then(|b| PeerId::from_bytes(&b).ok())
-                    {
-                        Some(p) => p,
-                        None => {
-                            tracing::warn!("Rebalancer: could not parse peer ID, skipping");
                             continue;
                         }
                     };
@@ -1501,7 +1490,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
 
     // Connect to p2pd
     let daemon_addr = daemon_socket();
-    let mut client = match P2PClient::connect(&daemon_addr).await {
+    let mut client = match SocketPeerRpc::connect(&daemon_addr).await {
         Ok(c) => c,
         Err(_) => {
             print_error("Cannot connect to the KwaaiNet node — is it running?");
@@ -1513,9 +1502,7 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
         }
     };
 
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
+    let our_peer_id = client.identify().await.context("identify peer")?;
 
     let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
         NetworkConfig::with_petals_bootstrap().bootstrap_peers
@@ -1674,7 +1661,8 @@ pub async fn cmd_shard_run(mut args: ShardRunArgs) -> Result<()> {
         bail!("empty prompt");
     }
     let session_id: u64 = args.session_id.unwrap_or_else(rand_session_id);
-    let mut router = Router::open(RouteMode::resolve(args.route, &cfg), &our_peer_id).await;
+    let mut router =
+        Router::open(RouteMode::resolve(args.route, &cfg), &client, &our_peer_id).await;
     let max_tokens = args.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     let sampling = crate::block_rpc::SamplingParams {
         temperature: args.temperature,
@@ -2555,10 +2543,14 @@ impl ProgressSink for ChannelProgressSink {
 /// - On an empty chain (no peers serving the model) we poll every 2 s for up
 ///   to 30 s before yielding
 ///   `Error(anyhow!("no peers serving model …"))`.
-/// - Opens its own `P2PClient` via `daemon_socket()` — matches the CLI and
-///   avoids contending with `run_node`'s ownership of the daemon's primary
-///   client. p2pd accepts concurrent IPC connections, so this is fine.
-pub fn run_streaming(opts: ShardRunOptions) -> impl futures::Stream<Item = ShardRunEvent> {
+/// - Every peer operation goes through `rpc`. In the daemon that is the
+///   node's own [`kwaai_p2p::NetworkHandle`], so a run never touches the
+///   control socket. An `Err` (the node is not up yet) is reported as the
+///   run's error.
+pub fn run_streaming<P: PeerRpc>(
+    rpc: Result<P>,
+    opts: ShardRunOptions,
+) -> impl futures::Stream<Item = ShardRunEvent> {
     // We run the actual generation on a dedicated task and pipe events back
     // through an mpsc channel. This avoids the awkwardness of `?`-across-
     // `yield` inside `async_stream::stream!` and means the worker can use
@@ -2572,7 +2564,7 @@ pub fn run_streaming(opts: ShardRunOptions) -> impl futures::Stream<Item = Shard
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ShardRunEvent>(256);
 
     tokio::spawn(async move {
-        let result = run_streaming_inner(opts, tx.clone()).await;
+        let result = run_streaming_inner(rpc, opts, tx.clone()).await;
         match result {
             Ok(reason) => {
                 let _ = tx.send(ShardRunEvent::Done(reason)).await;
@@ -2595,7 +2587,8 @@ pub fn run_streaming(opts: ShardRunOptions) -> impl futures::Stream<Item = Shard
 /// `Error`) is emitted by the caller in `run_streaming` based on the
 /// `Result` returned from here, so the worker never sends `Done`/`Error`
 /// itself.
-async fn run_streaming_inner(
+async fn run_streaming_inner<P: PeerRpc>(
+    rpc: Result<P>,
     opts: ShardRunOptions,
     tx: tokio::sync::mpsc::Sender<ShardRunEvent>,
 ) -> Result<FinishReason> {
@@ -2633,13 +2626,8 @@ async fn run_streaming_inner(
 
     // p2pd connection — separate client from `run_node`'s; concurrent
     // IPC connections are supported by p2pd.
-    let mut client = P2PClient::connect(&daemon_socket())
-        .await
-        .context("connecting to p2pd (is `kwaainet start` running?)")?;
-
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
+    let mut client = rpc?;
+    let our_peer_id = client.identify().await.context("identify peer")?;
 
     let route = RouteSource {
         our_peer_id,
@@ -2676,7 +2664,7 @@ async fn run_streaming_inner(
     }
     let eos_id = tokenizer.eos_token_id().unwrap_or(2);
     let mode = RouteMode::resolve(None, &cfg);
-    let mut router = Router::open(mode, &our_peer_id).await;
+    let mut router = Router::open(mode, &client, &our_peer_id).await;
     let chunk = prefill_chunk_tokens_for_model(&model_dir);
 
     // ── Resume the conversation's cached session, or pin a fresh path ──
@@ -2955,9 +2943,9 @@ struct RouteSource {
 }
 
 impl RouteSource {
-    async fn chain(
+    async fn chain<P: PeerRpc>(
         &self,
-        client: &mut P2PClient,
+        client: &mut P,
         sink: Option<&dyn ProgressSink>,
     ) -> Result<Vec<BlockServerEntry>> {
         let mut chain = match self.circuit_id {
@@ -2973,9 +2961,9 @@ impl RouteSource {
         Ok(chain)
     }
 
-    async fn circuit(
+    async fn circuit<P: PeerRpc>(
         &self,
-        client: &mut P2PClient,
+        client: &mut P,
         cid: &str,
         sink: Option<&dyn ProgressSink>,
     ) -> Result<Vec<BlockServerEntry>> {
@@ -3008,9 +2996,9 @@ impl RouteSource {
 
     /// Poll the DHT up to 30 s for peers serving this model. Each round is
     /// reported, so a client can tell "still looking" from "wedged".
-    async fn discover(
+    async fn discover<P: PeerRpc>(
         &self,
-        client: &mut P2PClient,
+        client: &mut P,
         sink: Option<&dyn ProgressSink>,
     ) -> Result<Vec<BlockServerEntry>> {
         let (dht_prefix, total_blocks) = (&self.dht_prefix, self.total_blocks);
@@ -3062,8 +3050,8 @@ impl RouteSource {
 
 /// Dial every entry, announcing each; returns the ones that failed. Our own
 /// node is never dialed, so it never fails.
-async fn dial_entries<'a>(
-    client: &mut P2PClient,
+async fn dial_entries<'a, P: PeerRpc>(
+    client: &mut P,
     entries: &'a [BlockServerEntry],
     our_peer_id: &PeerId,
     started: std::time::Instant,
@@ -3105,8 +3093,8 @@ async fn dial_entries<'a>(
 /// path drops is never dialed. It ends when every remote hop on the path has
 /// been dialed once; a path wholly our own dials nobody.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn pin_and_dial(
-    client: &mut P2PClient,
+pub(crate) async fn pin_and_dial<P: PeerRpc>(
+    client: &mut P,
     chain: &[BlockServerEntry],
     total_blocks: usize,
     failed_peers: &std::collections::HashSet<PeerId>,
@@ -3146,14 +3134,14 @@ trait Dial {
     ) -> impl std::future::Future<Output = Vec<PeerId>> + Send;
 }
 
-struct LiveDial<'a> {
-    client: &'a mut P2PClient,
+struct LiveDial<'a, P: PeerRpc> {
+    client: &'a mut P,
     our_peer_id: &'a PeerId,
     started: std::time::Instant,
     sink: Option<&'a dyn ProgressSink>,
 }
 
-impl Dial for LiveDial<'_> {
+impl<P: PeerRpc> Dial for LiveDial<'_, P> {
     async fn dial(&mut self, fresh: Vec<BlockServerEntry>) -> Vec<PeerId> {
         dial_entries(
             self.client,
@@ -3431,7 +3419,7 @@ pub async fn cmd_shard_chain(args: ShardChainArgs) -> Result<()> {
     println!();
 
     let daemon_addr = daemon_socket();
-    let mut client = match P2PClient::connect(&daemon_addr).await {
+    let mut client = match SocketPeerRpc::connect(&daemon_addr).await {
         Ok(c) => c,
         Err(_) => {
             print_error("Cannot connect to the KwaaiNet node — is it running?");
@@ -3443,9 +3431,7 @@ pub async fn cmd_shard_chain(args: ShardChainArgs) -> Result<()> {
         }
     };
 
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
+    let our_peer_id = client.identify().await.context("identify peer")?;
 
     let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
         NetworkConfig::with_petals_bootstrap().bootstrap_peers
@@ -3587,7 +3573,7 @@ pub struct BlockServerEntry {
 /// The seam for a full iterative beam search is [`crate::placement`]: when the
 /// network outgrows "ask everyone we know", the per-key ranking already exists
 /// and this function becomes the place that consults it.
-async fn resolve_query_peers(client: &mut P2PClient, configured: &[String]) -> Vec<String> {
+async fn resolve_query_peers<P: PeerRpc>(client: &mut P, configured: &[String]) -> Vec<String> {
     match KwaaiNetConfig::load_or_create() {
         Ok(c) if c.decentralized_dht => {}
         // Flag off, or the config could not be read: behave exactly as before.
@@ -3603,18 +3589,13 @@ async fn resolve_query_peers(client: &mut P2PClient, configured: &[String]) -> V
     match client.list_peers().await {
         Ok(peers) => {
             for peer in peers {
-                let Ok(pid) = PeerId::from_bytes(&peer.id) else {
-                    continue;
-                };
+                let pid = peer.peer_id;
                 if seen.contains(&pid.to_base58()) {
                     continue;
                 }
                 // Any one dialable address is enough; the daemon dials on
                 // demand once the peer ID is known.
-                let Some(addr) = peer.addrs.first() else {
-                    continue;
-                };
-                let Ok(ma) = libp2p::Multiaddr::try_from(addr.clone()) else {
+                let Some(ma) = peer.addr else {
                     continue;
                 };
                 out.push(format!("{ma}/p2p/{pid}"));
@@ -3626,8 +3607,8 @@ async fn resolve_query_peers(client: &mut P2PClient, configured: &[String]) -> V
     }
 
     // Cached peers, so a node whose configured peers are gone can still read.
-    let cached =
-        crate::peer_cache::PeerCache::load_default().dial_addrs(&out.iter().cloned().collect());
+    let cached = crate::peer_cache::PeerCache::load(&crate::config_ext::peer_cache_path())
+        .dial_addrs(&out.iter().cloned().collect());
     out.extend(cached);
     out
 }
@@ -3639,8 +3620,8 @@ async fn resolve_query_peers(client: &mut P2PClient, configured: &[String]) -> V
 /// configured bootstraps to every peer this node knows — see
 /// [`resolve_query_peers`]. Results are merged across peers either way, so a
 /// partial answer from any one peer is filled in by the others.
-pub async fn discover_chain(
-    client: &mut P2PClient,
+pub async fn discover_chain<P: PeerRpc>(
+    client: &mut P,
     our_peer_id: &PeerId,
     dht_prefix: &str,
     total_blocks: usize,
@@ -3684,7 +3665,7 @@ pub async fn discover_chain(
         tokio::time::sleep(Duration::from_millis(400)).await;
 
         let resp_bytes = match client
-            .call_unary_handler(&bp.to_bytes(), "DHTProtocol.rpc_find", &req_bytes)
+            .call_unary(&bp, "DHTProtocol.rpc_find", &req_bytes)
             .await
         {
             Ok(b) => b,
@@ -3748,25 +3729,59 @@ fn merge_record(
 /// Shared by the CLI paths and the gRPC block-coverage handler.
 pub async fn connect_for_discovery(
     cfg: &KwaaiNetConfig,
-) -> Result<(P2PClient, PeerId, Vec<String>)> {
-    let mut client = P2PClient::connect(&daemon_socket())
+) -> Result<(SocketPeerRpc, PeerId, Vec<String>)> {
+    let mut client = SocketPeerRpc::connect(&daemon_socket())
         .await
         .context("connecting to p2pd (is `kwaainet start` running?)")?;
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
-    let bootstrap_peers = if cfg.initial_peers.is_empty() {
+    let our_peer_id = client.identify().await.context("identify peer")?;
+    Ok((client, our_peer_id, discovery_bootstrap_peers(cfg)))
+}
+
+/// The peers discovery asks first: the configured `initial_peers`, or the
+/// compiled-in bootstrap list when there are none.
+pub fn discovery_bootstrap_peers(cfg: &KwaaiNetConfig) -> Vec<String> {
+    if cfg.initial_peers.is_empty() {
         NetworkConfig::with_petals_bootstrap().bootstrap_peers
     } else {
         cfg.initial_peers.clone()
-    };
-    Ok((client, our_peer_id, bootstrap_peers))
+    }
 }
 
 // ── Inference peer discovery ───────────────────────────────────────────────────
 
 /// DHT key under which nodes advertise Ollama / shard-API availability.
 pub const INFERENCE_NODES_DHT_KEY: &str = "_kwaai.inference.nodes";
+
+/// Cap on the per-block keys [`dht_key_names`] derives; the block count is a
+/// heuristic when the model is not on disk, so it needs a bound.
+const MAX_KNOWN_BLOCK_KEYS: u32 = 1024;
+
+/// The DHT keys shard serving publishes under, for naming records in a
+/// listing: the model registry, the inference registry and one key per block.
+pub fn dht_key_names(config: &KwaaiNetConfig) -> Vec<String> {
+    let mut names = dht_registry_key_names();
+    names.extend(dht_block_key_names(config));
+    names
+}
+
+/// The registry keys of [`dht_key_names`]: the model list and the
+/// inference-node registry.
+pub fn dht_registry_key_names() -> Vec<String> {
+    vec![
+        crate::announce::PETALS_MODELS_KEY.to_string(),
+        INFERENCE_NODES_DHT_KEY.to_string(),
+    ]
+}
+
+/// The per-block keys of [`dht_key_names`] for the configured model.
+pub fn dht_block_key_names(config: &KwaaiNetConfig) -> Vec<String> {
+    use crate::config_ext::NodeConfigExt as _;
+    let prefix = config.effective_dht_prefix();
+    let blocks = config.model_total_blocks().max(0) as u32;
+    (0..blocks.min(MAX_KNOWN_BLOCK_KEYS))
+        .map(|b| format!("{prefix}.{b}"))
+        .collect()
+}
 
 /// Discover the best available inference peer from the DHT.
 ///
@@ -3777,8 +3792,8 @@ pub const INFERENCE_NODES_DHT_KEY: &str = "_kwaai.inference.nodes";
 ///
 /// Returns `None` when no reachable peers are found (caller should fall back
 /// to localhost Ollama or surface an error).
-pub async fn discover_inference_peer(
-    client: &mut P2PClient,
+pub async fn discover_inference_peer<P: PeerRpc>(
+    client: &mut P,
     our_peer_id: &PeerId,
     bootstrap_peers: &[String],
     dht_prefix: Option<&str>,
@@ -3824,7 +3839,7 @@ pub async fn discover_inference_peer(
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
         let resp_bytes = match client
-            .call_unary_handler(&bp.to_bytes(), "DHTProtocol.rpc_find", &req_bytes)
+            .call_unary(&bp, "DHTProtocol.rpc_find", &req_bytes)
             .await
         {
             Ok(b) => b,
@@ -3909,8 +3924,8 @@ pub async fn discover_inference_peer(
 /// Delegates all coverage logic to `rebalancer::pick_gap_from_chain()` so the
 /// algorithm is unit-testable without a live daemon.  Never returns an error:
 /// if the network is fully covered we join the least-covered window instead.
-async fn pick_gap_blocks(
-    client: &mut P2PClient,
+async fn pick_gap_blocks<P: PeerRpc>(
+    client: &mut P,
     our_peer_id: &PeerId,
     dht_prefix: &str,
     total_blocks: usize,
@@ -4405,9 +4420,9 @@ impl SerializableEntry {
 /// or made when its peers announced none — would pre-connect by bare
 /// PeerId, which is the failure circuits exist to skip. One DHT read fills
 /// in what the live records say; a peer not found keeps its empty list.
-pub async fn refresh_circuit_addrs(
+pub async fn refresh_circuit_addrs<P: PeerRpc>(
     entries: &mut [BlockServerEntry],
-    client: &mut P2PClient,
+    client: &mut P,
     our_peer_id: &PeerId,
     dht_prefix: &str,
     total_blocks: usize,
@@ -4510,12 +4525,10 @@ async fn cmd_circuit_create(args: CircuitCreateArgs) -> Result<()> {
 
     // Connect to p2pd
     let daemon_addr = daemon_socket();
-    let mut client = P2PClient::connect(&daemon_addr)
+    let mut client = SocketPeerRpc::connect(&daemon_addr)
         .await
         .context("Cannot connect to node — is it running? (`kwaainet start --daemon`)")?;
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let our_peer_id =
-        PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse our peer ID")?;
+    let our_peer_id = client.identify().await.context("identify peer")?;
 
     // Discover chain
     let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
@@ -5304,6 +5317,7 @@ pub(crate) fn rand_session_id() -> u64 {
 #[cfg(test)]
 mod assigned_range_is_persisted_whole {
     use crate::config::KwaaiNetConfig;
+    use crate::config_ext::NodeConfigExt as _;
 
     // The auto-assign write-back used to persist only `start_block`, leaving
     // `blocks` at whatever it already was. A node assigned [8, 16) with

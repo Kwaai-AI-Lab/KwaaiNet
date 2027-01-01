@@ -5,21 +5,30 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository = "https://github.com/Kwaai-AI-Lab/KwaaiNet"
-description = "gRPC IPC surface for the kwaainet daemon (used by GUI/CLI clients)"
+description = "Carries gRPC between local programs and the daemon: sockets, token, connections."
 
 [dependencies]
-# tonic 0.12 + prost 0.13 — pinned independently of the rest of the
-# workspace (which still uses prost 0.12) because tonic 0.11 brought in
-# axum 0.6 alongside the workspace's axum 0.7, bloating the binary with
-# two axum versions. tonic 0.12 depends on axum 0.7, eliminating the
-# duplicate; its tonic-build sibling requires prost 0.13 for codegen.
-# Downstream consumers go through this crate's re-exports, so they don't
-# see the prost version skew. (kwaai-p2p-daemon is already on prost 0.13
-# for the same reason — generated-code crates have their own prost line.)
-tonic = "0.12"
-prost = "0.13"
+tonic = { workspace = true }
+prost = { workspace = true }
+# The dual-stack listeners in net.rs. socket2 for `set_only_v6`, which has
+# no std equivalent; 0.6 is the major tokio and libp2p-tcp already pull in.
+anyhow = { workspace = true }
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# The server's listeners as streams tonic serves from.
+tokio-stream = { version = "0.1", features = ["net"] }
+# `net::serve_all`, for the web routers `shard api` and `rag serve` provide.
+# 0.7 is the axum tonic 0.12 already uses.
+axum = { version = "0.7", default-features = false, features = ["tokio", "http1"] }
+futures = { workspace = true }
 # Token generation for gRPC auth; already in the lockfile via other crates.
 getrandom = "0.2"
+
+# Dialling the Unix socket from the client.
+[target.'cfg(unix)'.dependencies]
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.4", features = ["util"] }
 
 # Owner-only DACL on the token file, the Windows half of Unix's 0600.
 [target.'cfg(windows)'.dependencies]
@@ -34,6 +43,8 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 tempfile = "3"
+# The guard test reads `cargo metadata`.
+serde_json = { workspace = true }
 
 [build-dependencies]
-tonic-build = "0.12"
+tonic-build = { workspace = true }

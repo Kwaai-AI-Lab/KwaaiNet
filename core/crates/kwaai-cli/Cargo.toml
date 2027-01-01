@@ -1,21 +1,19 @@
 [package]
-name = "kwaainet"
+name = "kwaai-cli"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository = "https://github.com/Kwaai-AI-Lab/KwaaiNet"
 homepage = "https://kwaai.org"
-description = "kwaainet – KwaaiNet node CLI"
-default-run = "kwaainet"
+description = "Turns a typed command into calls and prints the result."
 publish = false
 keywords = ["ai", "p2p", "decentralized", "inference", "kwaainet"]
 categories = ["command-line-utilities", "network-programming"]
 
 
-[[bin]]
-name = "kwaainet"
-path = "src/main.rs"
+[lib]
+path = "src/lib.rs"
 
 [dependencies]
 # CLI
@@ -40,8 +38,6 @@ tokio-util = { version = "0.7", features = ["compat"] }
 
 # HTTP (IP detection, health check, update check)
 reqwest = { workspace = true }
-# OS trust store, for the updater's clients only: loading it takes 100-300 ms.
-rustls-native-certs = "0.8"
 
 # Logging
 tracing = { workspace = true }
@@ -49,9 +45,6 @@ tracing-subscriber = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }
-# Dual-stack binds for our own local servers: `set_only_v6` has no std
-# equivalent. 0.6 is the major tokio and libp2p-tcp already pull in.
-socket2 = { version = "0.6", features = ["all"] }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
@@ -61,14 +54,10 @@ libp2p = { workspace = true }
 prost = { workspace = true }
 rmp-serde = { workspace = true }
 
-# gRPC IPC surface — used by `kwaainet start` to host the in-process
-# KwaaiNet service that the GUI / future CLI subcommands talk to.
-tonic = { workspace = true }
+# The local listeners (kwaai_rpc::net) and the `kwaai.v1` types the DHT
+# records view fills in.
 kwaai-rpc = { workspace = true }
 async-stream = "0.3"
-# tokio-stream wraps UnixListener / mpsc::Receiver into the Stream impl
-# that tonic's serve_with_incoming_shutdown / ReceiverStream expect.
-tokio-stream = { version = "0.1", features = ["net"] }
 
 # Not yet in workspace.dependencies
 sha1 = "0.10"
@@ -78,7 +67,6 @@ getrandom = "0.2"
 rmpv = "1.0"
 # Marker-level msgpack scanning; already in the tree via rmpv / rmp-serde.
 rmp = "0.8"
-zip = { version = "2", default-features = false, features = ["deflate"] }
 half = { workspace = true }
 unicode-width = "0.1"
 
@@ -89,10 +77,14 @@ axum = { version = "0.7", features = ["json", "multipart"] }
 candle-core = { workspace = true }
 
 # KwaaiNet crates
+# config.yaml: read, checked and edited only through this crate.
+kwaai-config = { workspace = true }
+# Running the node in the background: its PID file, workers, service and updates.
+kwaai-daemon = { workspace = true }
 # No default features from either (set at the workspace level): our own `ipv6`
-# feature is the only thing that turns kwaai-p2p's on.
-kwaai-p2p = { workspace = true, features = ["tcp"] }
-kwaai-hivemind-dht = { workspace = true }
+# feature is the only thing that turns kwaai-p2p's on. `grpc` is the Network
+# service's client, which the p2p commands and node-health call.
+kwaai-p2p = { workspace = true, features = ["tcp", "grpc"] }
 kwaai-p2p-daemon = { workspace = true }
 kwaai-inference = { workspace = true }
 kwaai-trust = { workspace = true }
@@ -100,7 +92,7 @@ kwaai-storage = { workspace = true, optional = true }
 kwaai-rag = { workspace = true, optional = true, features = ["pdf"] }
 uuid = { workspace = true, optional = true }
 # Where `rag_ingest` spools an uploaded document for the parsers, which read
-# files, and the updater's private work directory beside the install.
+# files.
 tempfile = "3"
 
 # Trust graph dependencies
@@ -108,12 +100,6 @@ dirs = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.27", features = ["signal", "process", "fs"] }
-# Updater archive extraction, in-process (findings F-002/F-003): every
-# artifact we publish is `.tar.xz` (cargo-dist unix tarballs, the CUDA
-# archives), so one pure-Rust xz decoder covers the lot and keeps the musl
-# static targets building. Replaces `sh <installer>` and the system `tar`.
-tar = "0.4"
-lzma-rs = "0.3"
 
 # llama.cpp local inference — auto-detects Metal (macOS), CUDA (Linux/Windows), or CPU.
 llama-cpp-2 = { version = "0.1", optional = true }
@@ -123,14 +109,9 @@ llama-cpp-2 = { version = "0.1", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 kwaai-inference = { workspace = true, features = ["metal"] }
 
-[package.metadata.dist]
-dist = true
-features = ["storage", "mlx"]
-
-# Test-only deps. tempfile gives the gRPC server lifecycle tests a private
-# HOME/KWAAINET_HOME so they don't touch the developer's real
-# `~/.kwaainet/run/kwaai.sock`.
 [dev-dependencies]
+# Tests here must never resolve ~/.kwaainet to the developer's real one.
+kwaai-config = { workspace = true, features = ["test-sandbox"] }
 tempfile = "3"
 # `start_paused` for the lease-expiry tests: makes tokio's timer virtual so
 # they assert on exact boundaries instead of racing the wall clock. See the
@@ -139,9 +120,6 @@ tokio = { workspace = true, features = ["test-util"] }
 # `placement`'s keyspace test asserts that placement is *not* computed in
 # libp2p-kad's SHA256 space. Test-only: nothing in the binary hashes with it.
 sha2 = "0.10"
-# Dial the gRPC Unix socket in the auth tests; both already in the lockfile.
-hyper-util = { version = "0.1", features = ["tokio"] }
-tower = { version = "0.4", features = ["util"] }
 
 [features]
 default = ["storage", "rag", "ipv6"]
@@ -167,6 +145,6 @@ rag = ["kwaai-rag", "uuid"]
 kad-multi-protocol = ["kwaai-p2p/kad-multi-protocol"]
 # Synthetic shards: weightless block servers whose payloads every hop and the
 # originator validate. For routing tests on the bed; never in a release build.
-synthetic = []
+synthetic = ["kwaai-config/synthetic"]
 
 

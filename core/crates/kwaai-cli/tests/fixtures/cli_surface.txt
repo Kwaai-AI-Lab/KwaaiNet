@@ -23,11 +23,18 @@ kwaainet logs
     --shard  [SetTrue]
     --storage  [SetTrue]
 kwaainet config
-    --json  [SetTrue]
+    --json  [global; SetTrue]
 kwaainet config show
 kwaainet config set
-    <key>  [required; Set]
-    <value>  [required; Set]
+    <args>  [Append; num_args=1..]
+    --unset <KEY>  [Append; accepts='',0,1,-1,65535,65536,4294967296,1.5,x]
+kwaainet config get
+    <keys>  [Append; num_args=1..]
+kwaainet config check
+    <file>  [Set]
+kwaainet config replace
+    <file>  [required; Set]
+kwaainet config migrate
 kwaainet health-status
 kwaainet health-enable
 kwaainet health-disable

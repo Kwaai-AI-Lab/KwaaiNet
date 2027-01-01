@@ -67,9 +67,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     // ── Connect — one client per Eve ─────────────────────────────────────────
 
     let daemon_addr = crate::shard_cmd::daemon_socket();
-    let my_peer_id = crate::identity::NodeIdentity::load_or_create()?
-        .peer_id
-        .to_base58();
+    let my_peer_id = crate::identity::load_or_create()?.peer_id.to_base58();
 
     println!("  Connecting to {} Eve node(s)...", k);
     let mut shards: Vec<EveShard> = Vec::with_capacity(k);
@@ -93,7 +91,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
     let mut healthy_shards: Vec<EveShard> = Vec::new();
     for shard in shards {
         let client_guard = shard.client.lock().await;
-        let probe = rpc_health(&client_guard, &shard.peer_id).await;
+        let probe = rpc_health(&*client_guard, &shard.peer_id).await;
         drop(client_guard);
         if let Err(e) = probe {
             println!(
@@ -107,7 +105,7 @@ pub async fn run(args: BenchArgs) -> Result<()> {
         let client_guard = shard.client.lock().await;
         for _ in 0..19 {
             let t0 = Instant::now();
-            let _ = rpc_health(&client_guard, &shard.peer_id).await;
+            let _ = rpc_health(&*client_guard, &shard.peer_id).await;
             samples.push(t0.elapsed());
         }
         drop(client_guard);
