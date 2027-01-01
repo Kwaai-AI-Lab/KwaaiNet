@@ -86,8 +86,14 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 bincode = "1.3"
-prost = "0.12"
+# gRPC: one matching set for every crate. tonic 0.12 generates code for
+# prost 0.13, and tonic-types 0.12 carries the standard error details
+# (ErrorInfo) for the same pair.
+prost = "0.13"
+prost-build = "0.13"
 tonic = "0.12"
+tonic-build = "0.12"
+tonic-types = "0.12"
 rmp-serde = "1.1"
 unsigned-varint = "0.7"
 
