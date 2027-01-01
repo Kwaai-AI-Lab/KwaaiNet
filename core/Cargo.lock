@@ -2971,6 +2971,7 @@ dependencies = [
  "half",
  "hex",
  "kwaai-config",
+ "kwaai-daemon",
  "kwaai-hivemind-dht",
  "kwaai-inference",
  "kwaai-p2p",
@@ -2981,21 +2982,18 @@ dependencies = [
  "kwaai-trust",
  "libp2p",
  "llama-cpp-2",
- "lzma-rs",
  "nix 0.27.1",
  "prost 0.13.5",
  "reqwest",
  "rmp",
  "rmp-serde",
  "rmpv",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha1",
  "sha2",
  "sysinfo",
- "tar",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -3003,7 +3001,6 @@ dependencies = [
  "tracing-subscriber",
  "unicode-width",
  "uuid",
- "zip 2.4.2",
 ]
 
 [[package]]
@@ -3018,6 +3015,34 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "kwaai-daemon"
+version = "0.7.7"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dirs",
+ "futures",
+ "kwaai-config",
+ "lzma-rs",
+ "nix 0.27.1",
+ "prost 0.13.5",
+ "reqwest",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sysinfo",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "tonic-build",
+ "tonic-types",
+ "tracing",
+ "zip 2.4.2",
 ]
 
 [[package]]
@@ -3277,6 +3302,7 @@ dependencies = [
  "hyper-util",
  "kwaai-cli",
  "kwaai-config",
+ "kwaai-daemon",
  "kwaai-hivemind-dht",
  "kwaai-inference",
  "kwaai-p2p",
@@ -6711,6 +6737,17 @@ dependencies = [
  "prost-types",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tonic-types"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0081d8ee0847d01271392a5aebe960a4600f5d4da6c67648a6382a0940f8b367"
+dependencies = [
+ "prost 0.13.5",
+ "prost-types",
+ "tonic",
 ]
 
 [[package]]

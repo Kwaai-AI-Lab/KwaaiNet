@@ -325,7 +325,7 @@ impl LaunchdManager {
 
     fn plist_content() -> Result<String> {
         let exe = std::env::current_exe().context("finding own executable")?;
-        let log_dir = crate::config::log_dir();
+        let log_dir = kwaai_config::log_dir();
         Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -489,7 +489,7 @@ impl SystemdManager {
 
     fn unit_content() -> Result<String> {
         let exe = std::env::current_exe().context("finding own executable")?;
-        let log = crate::config::log_dir().join("kwaainet.log");
+        let log = kwaai_config::log_dir().join("kwaainet.log");
         Ok(format!(
             "[Unit]\nDescription=KwaaiNet Node\nAfter=network.target\n\n\
              [Service]\nExecStart={exe} run-node\nRestart=always\nRestartSec=10\n\
