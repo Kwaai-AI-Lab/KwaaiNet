@@ -21,7 +21,7 @@ members = [
 exclude = ["patches/multistream-select", "crates/summit-server"]
 # Both halves of the CLI, so a bare `cargo build` or `cargo test` covers
 # the binary and the commands it runs, as it did when they were one crate.
-default-members = ["crates/kwaainet", "crates/kwaai-cli"]
+default-members = ["crates/kwaainet", "crates/kwaai-cli", "crates/kwaai-config"]
 
 # Hivemind protocol IDs are bare handler names (`DHTProtocol.rpc_store`, no
 # leading slash). The wire supports them — go-libp2p negotiates them today,

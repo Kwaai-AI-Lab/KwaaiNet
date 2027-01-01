@@ -1,7 +1,17 @@
-//! Configuration management for KwaaiNet
+//! Reads, checks and edits `config.yaml`.
 //!
-//! Config file lives at `~/.kwaainet/config.yaml`.
-//! On first run a default config is written and returned.
+//! The file lives at `~/.kwaainet/config.yaml` (or under `KWAAINET_HOME`).
+//! [`KwaaiNetConfig::load`] reads it and never writes; `load_or_create`
+//! writes a first file for commands that start a node. Edits go through
+//! [`ops`] and [`edit`], which change only the keys asked for and keep the
+//! operator's comments and key order. Inside a running node, [`store`] holds
+//! the one checked copy every part of the daemon reads.
+
+pub mod edit;
+pub mod keys;
+pub mod migrate;
+pub mod ops;
+pub mod store;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -1299,8 +1309,70 @@ impl KwaaiNetConfig {
         from_yaml::<LogLevelOnly>(&text).ok()?.log_level
     }
 
+    /// Parse config text exactly as the loader does, with no I/O: a leading
+    /// BOM is dropped, an empty or comment-only file is all defaults, and the
+    /// load-time normalisations apply (see [`Self::normalise`]).
+    pub fn from_text(text: &str) -> Result<Self> {
+        let mut cfg: KwaaiNetConfig = match edit::parse_doc(text) {
+            Ok(serde_yaml::Value::Mapping(m)) if m.is_empty() => {
+                serde_yaml::from_value(serde_yaml::Value::Mapping(m))?
+            }
+            _ => from_yaml(text)?,
+        };
+        cfg.normalise();
+        Ok(cfg)
+    }
+
+    /// What every load does to a freshly parsed config, without writing it
+    /// back. True when `initial_peers` was a shipped default list that has
+    /// been brought up to date, which [`Self::load_or_create`] persists.
+    fn normalise(&mut self) -> bool {
+        // Map-derived fields are only valid for the model that was active when
+        // the map was consulted. If the configured model is an explicit HF path,
+        // clear them so node.rs derives the correct values from the model name.
+        if self.model.contains('/') {
+            self.model_dht_prefix = None;
+            self.model_repository = None;
+        }
+        migrate_default_peers(&mut self.initial_peers)
+    }
+
+    /// The config in `path`, or `None` when there is no file. Never creates
+    /// or writes anything.
+    pub fn read_from(path: &std::path::Path) -> Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Self::from_text(&text)
+            .with_context(|| format!("parsing {}", path.display()))
+            .map(Some)
+    }
+
+    /// The config, without creating or writing the file: defaults when there
+    /// is none. What `run-node` starts from, since a bootstrap or a container
+    /// runs with no config file and must not be given one.
+    ///
+    /// Inside the running node it answers from the node's checked copy (see
+    /// [`store`]), never from the file.
+    pub fn load() -> Result<Self> {
+        if let Some(store) = store::installed() {
+            return Ok((*store.snapshot()).clone());
+        }
+        Ok(Self::read_from(&config_file())?.unwrap_or_default())
+    }
+
     /// Load config from `~/.kwaainet/config.yaml`, creating it with defaults if absent.
+    ///
+    /// Inside the running node this answers from the node's checked copy
+    /// instead (see [`store`]): the daemon only reads `config.yaml` at
+    /// start-up and on a checked reload, so a half-written or broken file
+    /// can never reach a request in flight.
     pub fn load_or_create() -> Result<Self> {
+        if let Some(store) = store::installed() {
+            return Ok((*store.snapshot()).clone());
+        }
         let cfg_file = config_file();
         std::fs::create_dir_all(cfg_file.parent().unwrap())?;
 
@@ -1309,16 +1381,9 @@ impl KwaaiNetConfig {
                 .with_context(|| format!("reading {}", cfg_file.display()))?;
             let mut cfg: KwaaiNetConfig =
                 from_yaml(&text).with_context(|| format!("parsing {}", cfg_file.display()))?;
-            // Map-derived fields are only valid for the model that was active when
-            // the map was consulted. If the configured model is an explicit HF path,
-            // clear them so node.rs derives the correct values from the model name.
-            if cfg.model.contains('/') {
-                cfg.model_dht_prefix = None;
-                cfg.model_repository = None;
-            }
-            if migrate_default_peers(&mut cfg.initial_peers) {
+            if cfg.normalise() {
                 info!("initial_peers migrated to the /dnsaddr bootstrap list");
-                let _ = cfg.save();
+                let _ = ops::write_keys(&cfg_file, &cfg, &["initial_peers"]);
             }
             debug!("Loaded config from {}", cfg_file.display());
             Ok(cfg)
@@ -1331,18 +1396,48 @@ impl KwaaiNetConfig {
     }
 
     /// Persist the current config to disk, migrating legacy `rag:` to `rag_kbs` first.
+    ///
+    /// Only the keys whose value differs from what the file holds are written,
+    /// through the comment-keeping editor ([`edit`]), and the file is replaced
+    /// atomically. A key the file does not set stays absent. With no file yet,
+    /// the whole config is written, as the first `start` always has.
+    ///
+    /// Inside the running node the comparison is with the node's checked copy
+    /// rather than the file, so what is written is exactly what the caller
+    /// changed — never a start-up flag, never a stale key — and the copy is
+    /// updated to match.
     pub fn save(&self) -> Result<()> {
         let cfg_file = config_file();
-        std::fs::create_dir_all(cfg_file.parent().unwrap())?;
         // Migrate legacy single-KB entry to rag_kbs before serializing.
         let mut out = self.clone();
         if let Some(legacy) = out.rag.take() {
             out.rag_kbs.entry("default".to_string()).or_insert(legacy);
         }
-        let text = serde_yaml::to_string(&out).context("serializing config")?;
-        std::fs::write(&cfg_file, text)
-            .with_context(|| format!("writing {}", cfg_file.display()))?;
-        debug!("Saved config to {}", cfg_file.display());
+        if let Some(store) = store::installed() {
+            let base = store.snapshot();
+            let ops = ops::write_diff(&cfg_file, &base, &out)?;
+            store.absorb(&ops);
+            debug!("Saved {} key(s) to {}", ops.len(), cfg_file.display());
+            return Ok(());
+        }
+        let _lock =
+            edit::lock(&cfg_file).with_context(|| format!("locking {}", cfg_file.display()))?;
+        match Self::read_from(&cfg_file) {
+            Ok(Some(on_disk)) => {
+                let ops = ops::write_diff_locked(&cfg_file, &on_disk, &out)?;
+                debug!("Saved {} key(s) to {}", ops.len(), cfg_file.display());
+            }
+            // A file that does not parse is a person's half-finished edit:
+            // writing over it would destroy it.
+            Err(e) => return Err(e),
+            // No file yet: write it whole, as `save` always has.
+            Ok(None) => {
+                let text = serde_yaml::to_string(&out).context("serializing config")?;
+                edit::write_atomic(&cfg_file, &text)
+                    .with_context(|| format!("writing {}", cfg_file.display()))?;
+                debug!("Saved config to {}", cfg_file.display());
+            }
+        }
         Ok(())
     }
 
