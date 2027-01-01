@@ -56,14 +56,10 @@ libp2p = { workspace = true }
 prost = { workspace = true }
 rmp-serde = { workspace = true }
 
-# gRPC IPC surface — used by `kwaainet start` to host the in-process
-# KwaaiNet service that the GUI / future CLI subcommands talk to.
-tonic = { workspace = true }
+# The local listeners (kwaai_rpc::net) and the `kwaai.v1` types the DHT
+# records view fills in.
 kwaai-rpc = { workspace = true }
 async-stream = "0.3"
-# tokio-stream wraps UnixListener / mpsc::Receiver into the Stream impl
-# that tonic's serve_with_incoming_shutdown / ReceiverStream expect.
-tokio-stream = { version = "0.1", features = ["net"] }
 
 # Not yet in workspace.dependencies
 sha1 = "0.10"
@@ -120,9 +116,6 @@ llama-cpp-2 = { version = "0.1", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 kwaai-inference = { workspace = true, features = ["metal"] }
 
-# Test-only deps. tempfile gives the gRPC server lifecycle tests a private
-# HOME/KWAAINET_HOME so they don't touch the developer's real
-# `~/.kwaainet/run/kwaai.sock`.
 [dev-dependencies]
 # Tests here must never resolve ~/.kwaainet to the developer's real one.
 kwaai-config = { workspace = true, features = ["test-sandbox"] }
@@ -134,9 +127,6 @@ tokio = { workspace = true, features = ["test-util"] }
 # `placement`'s keyspace test asserts that placement is *not* computed in
 # libp2p-kad's SHA256 space. Test-only: nothing in the binary hashes with it.
 sha2 = "0.10"
-# Dial the gRPC Unix socket in the auth tests; both already in the lockfile.
-hyper-util = { version = "0.1", features = ["tokio"] }
-tower = { version = "0.4", features = ["util"] }
 
 [features]
 default = ["storage", "rag", "ipv6"]

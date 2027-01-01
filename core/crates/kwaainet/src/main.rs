@@ -1,5 +1,6 @@
 //! Starts the right program, and creates and connects the domains.
 
+mod grpc_server;
 mod node;
 mod node_native;
 use kwaai_cli::announce;
@@ -8,17 +9,27 @@ use kwaai_cli::cli;
 use kwaai_cli::config;
 use kwaai_cli::config_ext;
 use kwaai_cli::daemon;
-use kwaai_cli::grpc_server;
+use kwaai_cli::dht_records;
+use kwaai_cli::hf;
 use kwaai_cli::identity;
 use kwaai_cli::inference_mux;
+#[cfg(feature = "llama-cpp")]
+use kwaai_cli::llama_local;
 use kwaai_cli::ollama;
 use kwaai_cli::ollama_proxy;
 use kwaai_cli::peer_cache;
+use kwaai_cli::peers_view;
+#[cfg(feature = "rag")]
+use kwaai_cli::rag_cmd;
 use kwaai_cli::reputation;
+use kwaai_cli::routing;
 use kwaai_cli::service;
+use kwaai_cli::shard_cmd;
+use kwaai_cli::storage_rpc;
 use kwaai_cli::supervisor;
 use kwaai_cli::throughput;
 use kwaai_cli::updater;
+use kwaai_cli::vpk;
 
 use anyhow::Result;
 use clap::Parser;

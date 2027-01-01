@@ -44,10 +44,30 @@ kwaai-p2p-daemon = { workspace = true }
 kwaai-inference = { workspace = true }
 kwaai-trust = { workspace = true }
 
+# The gRPC service in grpc_server.rs.
+kwaai-rpc = { workspace = true }
+kwaai-config = { workspace = true }
+tonic = { workspace = true }
+async-stream = "0.3"
+tokio-stream = { version = "0.1", features = ["net"] }
+futures = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+tempfile = "3"
+kwaai-storage = { workspace = true, optional = true }
+kwaai-rag = { workspace = true, optional = true, features = ["pdf"] }
+uuid = { workspace = true, optional = true }
+
 # The CLI tests in tests/ run this package's binary in a private
 # KWAAINET_HOME; node.rs's tests decode announce records.
 [dev-dependencies]
-tempfile = "3"
+# grpc_server's tests must never resolve ~/.kwaainet to the developer's real one.
+kwaai-config = { workspace = true, features = ["test-sandbox"] }
+# A stand-in embedding server in grpc_server's RAG tests.
+axum = { version = "0.7", features = ["json"] }
+# Dial the gRPC Unix socket in the auth tests.
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.4", features = ["util"] }
 rmpv = "1.0"
 base64 = "0.22"
 serde_yaml = { workspace = true }
@@ -63,8 +83,8 @@ cuda-no-flash = ["kwaai-cli/cuda-no-flash"]
 cuda-windows = ["kwaai-cli/cuda-windows"]
 llama-cpp = ["kwaai-cli/llama-cpp"]
 mlx = ["kwaai-cli/mlx"]
-storage = ["kwaai-cli/storage"]
+storage = ["kwaai-cli/storage", "dep:kwaai-storage", "dep:uuid"]
 ipv6 = ["kwaai-cli/ipv6"]
-rag = ["kwaai-cli/rag"]
+rag = ["kwaai-cli/rag", "dep:kwaai-rag", "dep:uuid"]
 kad-multi-protocol = ["kwaai-cli/kad-multi-protocol"]
 synthetic = ["kwaai-cli/synthetic"]

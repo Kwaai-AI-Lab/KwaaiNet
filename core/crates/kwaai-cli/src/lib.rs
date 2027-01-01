@@ -23,7 +23,6 @@ pub mod dht_records;
 pub mod display;
 #[cfg(feature = "rag")]
 pub mod eval_dump;
-pub mod grpc_server;
 pub mod health;
 pub mod hf;
 pub mod hive;
