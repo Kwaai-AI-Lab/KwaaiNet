@@ -10,6 +10,7 @@
 // same behind a trait.
 #![allow(clippy::new_without_default)]
 
+pub mod auto_update;
 pub mod daemon;
 pub mod service;
 pub mod start_args;

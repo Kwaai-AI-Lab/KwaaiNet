@@ -657,7 +657,7 @@ pub async fn run_native_node(
     // Say once why this node will never update itself. The gates are all
     // silent returns, which leaves a node that cannot update looking exactly
     // like one already on the latest release.
-    crate::node::log_auto_update_off();
+    kwaai_daemon::auto_update::log_auto_update_off();
     let (update_tx, mut update_done) =
         tokio::sync::mpsc::channel::<crate::updater::InstalledUpdate>(1);
     let mut update_thread: Option<std::thread::JoinHandle<()>> = None;
@@ -725,11 +725,11 @@ pub async fn run_native_node(
                 // must not starve shutdown or the re-announce below.
                 if let Some(finished) = update_thread.take_if(|t| t.is_finished()) {
                     if finished.join().is_err() {
-                        crate::node::note_update_panicked();
+                        kwaai_daemon::auto_update::note_update_panicked();
                     }
                 }
                 if auto_update && update_thread.is_none() {
-                    update_thread = crate::node::spawn_auto_update(update_tx.clone());
+                    update_thread = kwaai_daemon::auto_update::spawn_auto_update(update_tx.clone());
                 }
 
                 if config.announce_self {

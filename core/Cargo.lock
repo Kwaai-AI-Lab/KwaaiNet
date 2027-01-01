@@ -3298,6 +3298,7 @@ dependencies = [
  "hyper-util",
  "kwaai-cli",
  "kwaai-config",
+ "kwaai-daemon",
  "kwaai-hivemind-dht",
  "kwaai-inference",
  "kwaai-p2p",

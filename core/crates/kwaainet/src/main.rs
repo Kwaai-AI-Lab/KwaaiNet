@@ -23,7 +23,6 @@ use kwaai_cli::peers_view;
 use kwaai_cli::rag_cmd;
 use kwaai_cli::reputation;
 use kwaai_cli::routing;
-use kwaai_cli::service;
 use kwaai_cli::shard_cmd;
 use kwaai_cli::storage_rpc;
 use kwaai_cli::supervisor;
