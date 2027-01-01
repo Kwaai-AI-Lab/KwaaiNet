@@ -8,6 +8,7 @@
 //! VCs are small (< 2 KB each) and nodes rarely hold more than a dozen.
 
 use crate::credential::VerifiableCredential;
+use crate::verify::verify_trusted;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
@@ -94,6 +95,21 @@ impl CredentialStore {
             .collect()
     }
 
+    /// Load credentials that may affect this node's trust score or be
+    /// advertised to peers. Recheck on every read: files imported before
+    /// issuer pinning, or with an untrusted-issuer override, can still be in
+    /// the store, and the pin list may have changed since import.
+    pub fn load_trusted_for_subject(
+        &self,
+        subject_did: &str,
+        trusted_issuers: &[String],
+    ) -> Vec<VerifiableCredential> {
+        self.load_valid_for_subject(subject_did)
+            .into_iter()
+            .filter(|vc| verify_trusted(vc, trusted_issuers).is_fully_trusted())
+            .collect()
+    }
+
     /// Path to the credentials directory
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -128,4 +144,63 @@ fn kwaainet_home() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".kwaainet")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credential::{summit_attendee_vc, CredentialProof};
+    use crate::did::ed25519_key_to_did_key;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    fn signed_vc(key: &SigningKey, subject: &str, seconds_offset: i64) -> VerifiableCredential {
+        let did = ed25519_key_to_did_key(&key.verifying_key().to_bytes());
+        let mut vc = summit_attendee_vc(&did, subject, "Summit", "2026-03-15");
+        vc.issuance_date += chrono::Duration::seconds(seconds_offset);
+        let signature = key.sign(&vc.to_signing_bytes().unwrap());
+        vc.proof = Some(CredentialProof {
+            proof_type: "Ed25519Signature2020".to_string(),
+            created: chrono::Utc::now(),
+            verification_method: format!("{did}#key-1"),
+            proof_purpose: "assertionMethod".to_string(),
+            proof_value: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        });
+        vc
+    }
+
+    #[test]
+    fn stored_untrusted_and_invalid_vcs_never_become_trust_attestations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path().to_path_buf()).unwrap();
+        let subject = "did:peer:node";
+        let trusted_key = SigningKey::from_bytes(&[1; 32]);
+        let other_key = SigningKey::from_bytes(&[2; 32]);
+        let trusted_did = ed25519_key_to_did_key(&trusted_key.verifying_key().to_bytes());
+
+        let trusted = signed_vc(&trusted_key, subject, 0);
+        store.save(&trusted).unwrap();
+
+        // This may be in the store from an old import or from the explicit
+        // --allow-untrusted-issuer path. It must not be scored or announced.
+        let untrusted = signed_vc(&other_key, subject, -60);
+        assert_eq!(
+            crate::verify::verify(&untrusted).signature_valid,
+            Some(true)
+        );
+        store.save(&untrusted).unwrap();
+
+        let mut unsigned = summit_attendee_vc(&trusted_did, subject, "Summit", "2026-03-15");
+        unsigned.issuance_date -= chrono::Duration::seconds(120);
+        store.save(&unsigned).unwrap();
+
+        let pins = vec![trusted_did];
+        let selected = store.load_trusted_for_subject(subject, &pins);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].issuer, trusted.issuer);
+        assert!(store.load_trusted_for_subject(subject, &[]).is_empty());
+        assert!(store
+            .load_trusted_for_subject("did:peer:another-node", &pins)
+            .is_empty());
+    }
 }
