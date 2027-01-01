@@ -7,8 +7,8 @@ name: CI
 #   - protoc installed via apt instead of downloaded at runtime by build.rs
 #   - one cargo cache per job (cargo-<job>-<os>-<rustc>-…), saved from main
 #     only; see the note above Clippy's cache step
-#   - clippy uses default features only (was --all-features; CUDA/Metal are
-#     only needed for the release build, not the lint gate)
+#   - clippy uses default features plus `voice` (was --all-features; CUDA/Metal
+#     are only needed for the release build, not the lint gate)
 #   - test matrix: ubuntu only on PRs; ubuntu + macOS + Windows on pushes to
 #     main, with a Windows `cargo check` gate on every PR (see job 3b)
 #   - wasm-pack binary cached so `cargo install wasm-pack` only runs once
@@ -26,6 +26,14 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Every build includes `voice` (whisper.cpp via cmake). Portable CPU code,
+  # as in releases: ggml's native detection ties objects to the runner's CPU.
+  GGML_NATIVE: "OFF"
+  # `voice` pulls in lindera-ipadic (through any-tts's Kokoro), whose build
+  # script downloads a Japanese dictionary from lindera.dev. Built once into
+  # this directory and cached (the "Cache Lindera dictionary" steps), so a
+  # build does not depend on that host being up.
+  LINDERA_DICTIONARIES_PATH: ${{ github.workspace }}/.lindera
 
 jobs:
   # ── 1. Formatting (instant fail-fast, no cargo cache needed) ───────────────
@@ -120,10 +128,12 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=true"
             echo "SCCACHE_GHA_RW_MODE=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}"
             echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
           } >> "$GITHUB_ENV"
 
       - name: Install protoc
-        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler libclang-dev
 
       # Each job's cargo cache is keyed cargo-<job>-<os>-<rustc>-<hash>, job
       # first, so no restore prefix reaches another job's, and with the rustc
@@ -137,6 +147,17 @@ jobs:
       # restored everywhere but saved only from main: a PR that changes
       # Cargo.lock or a build.rs would otherwise save its own multi-GB copy and
       # evict main's. sccache follows the same rule (see Install sccache).
+      - name: Lindera dictionary version
+        id: lindera
+        shell: bash
+        run: echo "version=$(awk '/^name = "lindera-ipadic"$/ { getline; gsub(/"/, "", $3); print $3 }' core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lindera dictionary
+        uses: actions/cache@v4
+        with:
+          path: .lindera
+          key: lindera-ipadic-${{ runner.os }}-${{ steps.lindera.outputs.version }}
+
       - name: Cache cargo + target
         id: cargo-cache
         uses: actions/cache/restore@v4
@@ -152,7 +173,7 @@ jobs:
 
       - name: Clippy
         working-directory: core
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features kwaainet/voice -- -D warnings
 
       - name: Save cargo + target (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -199,11 +220,13 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=true"
             echo "SCCACHE_GHA_RW_MODE=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}"
             echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
           } >> "$GITHUB_ENV"
 
       - name: Install protoc (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler libclang-dev
 
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
@@ -227,6 +250,17 @@ jobs:
       # sccache (Linux hit ~92% on a main push with main's sccache warm);
       # Windows has no sccache and stays as uncached as it effectively was
       # when it restored Windows check's check-only target/.
+      - name: Lindera dictionary version
+        id: lindera
+        shell: bash
+        run: echo "version=$(awk '/^name = "lindera-ipadic"$/ { getline; gsub(/"/, "", $3); print $3 }' core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lindera dictionary
+        uses: actions/cache@v4
+        with:
+          path: .lindera
+          key: lindera-ipadic-${{ runner.os }}-${{ steps.lindera.outputs.version }}
+
       - name: Cache cargo registry
         id: cargo-cache
         uses: actions/cache/restore@v4
@@ -241,7 +275,7 @@ jobs:
 
       - name: Run tests
         working-directory: core
-        run: cargo test --all
+        run: cargo test --all --features kwaainet/voice
 
       - name: Save cargo registry (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -344,6 +378,17 @@ jobs:
             echo "OPENSSL_DIR=$dir" >> $env:GITHUB_ENV
           }
 
+      - name: Lindera dictionary version
+        id: lindera
+        shell: bash
+        run: echo "version=$(awk '/^name = "lindera-ipadic"$/ { getline; gsub(/"/, "", $3); print $3 }' core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lindera dictionary
+        uses: actions/cache@v4
+        with:
+          path: .lindera
+          key: lindera-ipadic-${{ runner.os }}-${{ steps.lindera.outputs.version }}
+
       - name: Cache cargo + target
         id: cargo-cache
         uses: actions/cache/restore@v4
@@ -364,7 +409,7 @@ jobs:
       # otherwise be built nowhere at all.
       - name: Check
         working-directory: core
-        run: cargo check --workspace --all-targets
+        run: cargo check --workspace --all-targets --features kwaainet/voice
 
       - name: Save cargo + target (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -406,6 +451,8 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=true"
             echo "SCCACHE_GHA_RW_MODE=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}"
             echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
           } >> "$GITHUB_ENV"
 
       # --locked: wasm-pack's own lockfile, so a new dependency release can't
@@ -483,15 +530,28 @@ jobs:
             echo "SCCACHE_GHA_ENABLED=true"
             echo "SCCACHE_GHA_RW_MODE=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}"
             echo "RUSTC_WRAPPER=sccache"
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
           } >> "$GITHUB_ENV"
 
       - name: Install protoc (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler
+        run: sudo apt-get update -q && sudo apt-get install -y protobuf-compiler libclang-dev
 
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
         run: brew install protobuf
+
+      - name: Lindera dictionary version
+        id: lindera
+        shell: bash
+        run: echo "version=$(awk '/^name = "lindera-ipadic"$/ { getline; gsub(/"/, "", $3); print $3 }' core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lindera dictionary
+        uses: actions/cache@v4
+        with:
+          path: .lindera
+          key: lindera-ipadic-${{ runner.os }}-${{ steps.lindera.outputs.version }}
 
       - name: Cache cargo + target
         id: cargo-cache
@@ -508,7 +568,7 @@ jobs:
 
       - name: Build
         working-directory: core
-        run: cargo build --release -p kwaainet
+        run: cargo build --release -p kwaainet --features voice
 
       - name: Save cargo + target (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'

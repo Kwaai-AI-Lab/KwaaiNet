@@ -603,6 +603,69 @@ async fn download_file(
 ) -> Result<()> {
     use std::io::Write as _;
 
+    let size = stream_to_file(
+        client,
+        url,
+        dest,
+        None,
+        &mut |downloaded, content_length| {
+            if let Some(total_bytes) = content_length {
+                if let Some(pct) = (downloaded * 100).checked_div(total_bytes) {
+                    print!(
+                        "\r  [{idx:2}/{total}] {fname}  {pct}%  ({}/{})",
+                        fmt_bytes(downloaded),
+                        fmt_bytes(total_bytes)
+                    );
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        },
+    )
+    .await
+    .with_context(|| format!("downloading {fname}"))?;
+    // \r moves to column 0; \x1b[K clears to end-of-line (works on all modern
+    // terminals incl. Windows Terminal / PowerShell; harmless on others).
+    print!(
+        "\r\x1b[K  [{idx:2}/{total}] {fname}  ✓  {}\n",
+        fmt_bytes(size)
+    );
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+/// Fetches `file` from commit `revision` of public repo `repo` to `dest`,
+/// reporting `(bytes so far, content length)` as it goes. The download must
+/// hash to `sha256` (hex) or it is deleted and never reaches `dest`.
+pub async fn fetch_file(
+    repo: &str,
+    revision: &str,
+    file: &str,
+    sha256: &str,
+    dest: &Path,
+    on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<u64> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let token = std::env::var("HF_TOKEN").ok();
+    let client = build_hf_client(token.as_deref())?;
+    let url = format!("https://huggingface.co/{repo}/resolve/{revision}/{file}");
+    stream_to_file(&client, &url, dest, Some(sha256), on_progress)
+        .await
+        .with_context(|| format!("downloading {repo}/{file}@{revision}"))
+}
+
+/// Streams `url` into `<dest>.download`, then renames it into place, so a
+/// partial file never sits at `dest`. With `sha256` (hex), a download that
+/// hashes differently is deleted instead. Returns the size written.
+async fn stream_to_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    sha256: Option<&str>,
+    on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<u64> {
+    use sha2::Digest as _;
     let tmp = dest.with_file_name(format!(
         "{}.download",
         dest.file_name().unwrap_or_default().to_string_lossy()
@@ -613,48 +676,39 @@ async fn download_file(
 
     let resp = client.get(url).send().await?;
     if !resp.status().is_success() {
-        bail!("HTTP {} downloading {}", resp.status(), fname);
+        bail!("HTTP {}", resp.status());
     }
 
     let content_length = resp.content_length();
     let mut downloaded: u64 = 0;
     let mut stream = resp.bytes_stream();
     let mut file = tokio::fs::File::create(&tmp).await?;
+    let mut hasher = sha2::Sha256::new();
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         file.write_all(chunk.as_ref()).await?;
+        hasher.update(chunk.as_ref());
         downloaded += chunk.len() as u64;
-
-        if let Some(total_bytes) = content_length {
-            if let Some(pct) = (downloaded * 100).checked_div(total_bytes) {
-                print!(
-                    "\r  [{idx:2}/{total}] {fname}  {pct}%  ({}/{})",
-                    fmt_bytes(downloaded),
-                    fmt_bytes(total_bytes)
-                );
-                let _ = std::io::stdout().flush();
-            }
-        }
+        on_progress(downloaded, content_length);
     }
     file.flush().await?;
     drop(file);
 
+    if let Some(want) = sha256 {
+        let got = hex::encode(hasher.finalize());
+        if !got.eq_ignore_ascii_case(want) {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("SHA-256 mismatch: expected {want}, got {got}; the download was discarded");
+        }
+    }
+
     let size = std::fs::metadata(&tmp)
         .map(|m| m.len())
         .unwrap_or(downloaded);
-    // \r moves to column 0; \x1b[K clears to end-of-line (works on all modern
-    // terminals incl. Windows Terminal / PowerShell; harmless on others).
-    print!(
-        "\r\x1b[K  [{idx:2}/{total}] {fname}  ✓  {}\n",
-        fmt_bytes(size)
-    );
-    let _ = std::io::stdout().flush();
-
     std::fs::rename(&tmp, dest)
         .with_context(|| format!("Failed to rename {} -> {}", tmp.display(), dest.display()))?;
-
-    Ok(())
+    Ok(size)
 }
 
 fn fmt_bytes(bytes: u64) -> String {
@@ -798,5 +852,57 @@ mod tests {
             false
         ));
         assert!(!is_tensor_needed("model.layers.", 0, 32, false, false));
+    }
+
+    /// Serves `body` once over plain HTTP on loopback; returns its URL.
+    async fn serve_once(body: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+        });
+        format!("http://127.0.0.1:{port}/f")
+    }
+
+    #[tokio::test]
+    async fn download_lands_only_when_its_hash_matches() {
+        const BODY: &[u8] = b"model bytes";
+        let good = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(BODY))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::new();
+        let mut quiet = |_, _| {};
+
+        let dest = dir.path().join("bad.bin");
+        let wrong = "0".repeat(64);
+        let url = serve_once(BODY).await;
+        let err = super::stream_to_file(&client, &url, &dest, Some(&wrong), &mut quiet)
+            .await
+            .expect_err("a mismatched download must fail");
+        assert!(format!("{err:#}").contains("SHA-256 mismatch"), "{err:#}");
+        assert!(!dest.exists(), "mismatched file reached dest");
+        assert!(
+            !dir.path().join("bad.bin.download").exists(),
+            "mismatched partial left behind"
+        );
+
+        let dest = dir.path().join("good.bin");
+        let url = serve_once(BODY).await;
+        let n = super::stream_to_file(&client, &url, &dest, Some(&good), &mut quiet)
+            .await
+            .expect("a matching download lands");
+        assert_eq!(n, BODY.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), BODY);
     }
 }

@@ -1,0 +1,29 @@
+[package]
+name = "kwaai-media"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Local media engines for KwaaiNet: speech-to-text with voice activity detection, and text-to-speech"
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+# Engines are opt-in: without them the crate is the pure, model-free logic.
+# Not on musl, which has no C++ runtime for whisper.cpp: there `stt`/`tts` are inert.
+[target.'cfg(not(target_env = "musl"))'.dependencies]
+whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend"] }
+any-tts = { version = "0.2", optional = true, default-features = false, features = ["kokoro"] }
+
+[dev-dependencies]
+hound = "3.5"
+
+[features]
+stt = ["dep:whisper-rs"]
+tts = ["dep:any-tts"]
+metal = ["whisper-rs?/metal", "any-tts?/metal"]
+# TTS only: STT runs on the CPU, and whisper.cpp's CUDA kernels would add a
+# long nvcc build to every CUDA release for a path nothing enables by default.
+cuda = ["any-tts?/cuda"]
