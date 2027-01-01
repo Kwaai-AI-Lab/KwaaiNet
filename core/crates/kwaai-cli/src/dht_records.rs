@@ -3,6 +3,7 @@
 //! [`render_value`] is structural and schema-free: it decodes msgpack and shows
 //! what is there, never guessing at field names it cannot verify.
 
+use crate::config_ext::NodeConfigExt as _;
 use kwaai_hivemind_dht::{DHTExpiration, LocalRecord, Stored};
 use kwaai_rpc::prost::{encoding::encoded_len_varint, Message};
 use kwaai_rpc::v1::{DhtKnownKey, DhtRecord, DhtRecordKind, DhtSubkey, DhtValueView};

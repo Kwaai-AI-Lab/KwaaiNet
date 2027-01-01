@@ -46,6 +46,7 @@
 //! What is *not* in reach in-process is real hole punching, which needs actual
 //! NATs between two nodes.
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
 use kwaai_hivemind_dht::DHTStorage;
 use kwaai_p2p::{NetworkConfig, NetworkHandle, NetworkService};
@@ -597,7 +598,7 @@ pub async fn run_native_node(
     let (start_block, end_block) = announced_range(
         &config,
         ShardManager::shard_is_ready(),
-        KwaaiNetConfig::announce_state(),
+        crate::config_ext::announce_state(),
     );
     let mut server_info = DHTServerInfo::new(
         start_block,
@@ -672,11 +673,12 @@ pub async fn run_native_node(
 
     loop {
         tokio::select! {
-            // SIGHUP (Unix) — re-read config and re-announce. `shard serve`
-            // signals a block-range change this way.
+            // SIGHUP (Unix) — reload config, checked, and re-announce.
+            // `shard serve` signals a block-range change this way. An invalid
+            // file is refused and logged, and the node keeps what it has.
             _ = sighup.recv() => {
                 info!("SIGHUP received — re-reading config");
-                reload_block_range(&mut config);
+                reload_config(&mut config);
                 refresh_server_info(&mut server_info, &config).await;
                 if config.announce_self {
                     if let Err(e) = node.announce(&ctx, &mut server_info, bootstrap_peers).await {
@@ -693,12 +695,13 @@ pub async fn run_native_node(
 
             // Periodic re-announcement.
             _ = &mut next_announce => {
-                reload_block_range(&mut config);
+                // No SIGHUP here: `signal_reannounce` leaves a flag instead.
                 #[cfg(not(unix))]
                 {
                     let flag = crate::config::run_dir().join("reannounce.flag");
                     if flag.exists() {
                         let _ = std::fs::remove_file(&flag);
+                        reload_config(&mut config);
                     }
                 }
 
@@ -714,7 +717,7 @@ pub async fn run_native_node(
                 crate::node::refresh_vpk_info(&mut server_info, &config, public_name).await;
 
                 // Auto-update — installs a new binary when available (pre-v1.0).
-                let auto_update = KwaaiNetConfig::load_or_create()
+                let auto_update = KwaaiNetConfig::load()
                     .map(|c| c.contribute_policy().auto_update)
                     .unwrap_or(false);
                 // On its own thread: a slow download or a blocking install
@@ -929,24 +932,30 @@ fn configured_announce_addr(config: &KwaaiNetConfig) -> Option<String> {
     })
 }
 
-/// Re-read the on-disk config for a block-range change written by
-/// `shard serve` (via `signal_reannounce`) or `kwaainet config set`.
-fn reload_block_range(config: &mut KwaaiNetConfig) {
-    let Ok(fresh) = KwaaiNetConfig::load_or_create() else {
+/// Reload config.yaml into the node's checked copy, then take the block
+/// range it holds: `shard serve` writes a new range and signals
+/// (`signal_reannounce`) for exactly this. A file that does not pass the
+/// check is refused — `reload` logs why — and nothing changes.
+fn reload_config(config: &mut KwaaiNetConfig) {
+    let Some(store) = crate::config::store::installed() else {
         return;
     };
-    if fresh.start_block == config.start_block && fresh.blocks == config.blocks {
+    if store.reload().is_err() {
+        return;
+    }
+    let (start_block, blocks, _auto) = store.follow_block_range();
+    if start_block == config.start_block && blocks == config.blocks {
         return;
     }
     info!(
         "Block range updated: [{}–{}) → [{}–{})",
         config.start_block(),
         config.effective_end_block(),
-        fresh.start_block(),
-        fresh.start_block() + fresh.blocks,
+        start_block.unwrap_or(0),
+        start_block.unwrap_or(0) + blocks,
     );
-    config.start_block = fresh.start_block;
-    config.blocks = fresh.blocks;
+    config.start_block = start_block;
+    config.blocks = blocks;
 }
 
 /// The block range this node announces, given the `state` it announces.
@@ -980,12 +989,12 @@ const STATE_ONLINE: i32 = 2;
 /// node, and an arm that skipped it re-announced from a stale sentinel.
 async fn refresh_server_info(server_info: &mut DHTServerInfo, config: &KwaaiNetConfig) {
     crate::ollama::refresh_whole_model_ready(config.ollama_port).await;
-    let state = KwaaiNetConfig::announce_state();
+    let state = crate::config_ext::announce_state();
     let (start_block, end_block) = announced_range(config, ShardManager::shard_is_ready(), state);
     server_info.start_block = start_block;
     server_info.end_block = end_block;
     server_info.state = state;
-    server_info.shard_loading = KwaaiNetConfig::announce_shard_loading();
+    server_info.shard_loading = crate::config_ext::announce_shard_loading();
 }
 
 /// Fold one announce round's per-bootstrap timings into the reputation store.
@@ -1393,17 +1402,17 @@ mod tests {
         };
 
         assert_eq!(
-            announce("203.0.113.5", kwaai_p2p::Ipv6Mode::Auto).as_deref(),
+            announce("203.0.113.5", crate::config::Ipv6Mode::Auto).as_deref(),
             Some("/ip4/203.0.113.5/tcp/8080")
         );
         if kwaai_p2p::IPV6_BUILD {
             assert_eq!(
-                announce("2606:4700::1111", kwaai_p2p::Ipv6Mode::Auto).as_deref(),
+                announce("2606:4700::1111", crate::config::Ipv6Mode::Auto).as_deref(),
                 Some("/ip6/2606:4700::1111/tcp/8080")
             );
         }
         assert_eq!(
-            announce("2606:4700::1111", kwaai_p2p::Ipv6Mode::Off),
+            announce("2606:4700::1111", crate::config::Ipv6Mode::Off),
             None,
             "announcing a v6 address a disabled stack cannot serve is worse than announcing none"
         );
@@ -1411,7 +1420,7 @@ mod tests {
         // A hostname is not an IP; it keeps the behaviour it always had rather
         // than acquiring a new failure mode here.
         assert_eq!(
-            announce("node.example.com", kwaai_p2p::Ipv6Mode::Auto).as_deref(),
+            announce("node.example.com", crate::config::Ipv6Mode::Auto).as_deref(),
             Some("/ip4/node.example.com/tcp/8080")
         );
     }

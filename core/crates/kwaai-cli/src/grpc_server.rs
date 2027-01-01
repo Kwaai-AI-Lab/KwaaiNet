@@ -29,6 +29,7 @@
 //! framing is unchanged). See the TODO inside `spawn_inference` for the
 //! plan to lift this restriction without forking the inference path.
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -742,10 +743,11 @@ fn classify_shard_error(msg: &str) -> ErrorCode {
 //
 // Config freshness: the service holds an `Arc<KwaaiNetConfig>` captured at
 // startup, but `rag_init` *writes* config (it persists a new KB and calls
-// `cfg.save()`). If these handlers read the startup snapshot, an init would
-// be invisible to every later op in the same daemon process. So each handler
-// loads config from disk itself, exactly as the CLI does — the snapshot is
-// never consulted on the RAG path.
+// `cfg.save()`). So each handler calls `KwaaiNetConfig::load()`, which inside
+// the node answers from the config store (`kwaai_config::store`), not the
+// file: the store is the one checked copy, `save()` folds what it wrote back
+// into it, and SIGHUP reloads it. Nothing here reads config.yaml itself —
+// `scripts/check_daemon_config_reads.py` enforces that.
 //
 // Blocking: MetaStore / StorageDb opens, vector-store calls, text extraction
 // and the BM25 build are sync and CPU/IO-heavy, so they run under
@@ -941,7 +943,7 @@ fn rag_kb_or_default(kb: &str) -> Result<String> {
     if kb.is_empty() {
         return Ok("default".to_string());
     }
-    crate::config::validate_kb_name(kb)?;
+    crate::config_ext::validate_kb_name(kb)?;
     Ok(kb.to_string())
 }
 

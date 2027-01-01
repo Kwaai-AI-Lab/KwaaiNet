@@ -618,7 +618,6 @@ mod instance_lock_tests {
 #[cfg(test)]
 mod whole_model_readiness_tests {
     use super::*;
-    use crate::config::KwaaiNetConfig;
 
     /// Regression for #175: a node serving whole models over the Ollama proxy
     /// must announce ONLINE (2), not JOINING (1).
@@ -645,7 +644,7 @@ mod whole_model_readiness_tests {
         let _ = std::fs::remove_file(ShardManager::ready_file());
         assert!(!ShardManager::whole_model_is_ready());
         assert_eq!(
-            KwaaiNetConfig::announce_state(),
+            crate::config_ext::announce_state(),
             1,
             "nothing to serve must stay JOINING"
         );
@@ -654,7 +653,7 @@ mod whole_model_readiness_tests {
         ShardManager::mark_whole_model_ready();
         assert!(ShardManager::whole_model_is_ready());
         assert_eq!(
-            KwaaiNetConfig::announce_state(),
+            crate::config_ext::announce_state(),
             2,
             "a node serving whole models over the Ollama proxy is ONLINE"
         );
@@ -662,7 +661,7 @@ mod whole_model_readiness_tests {
         // Losing Ollama must retract the claim rather than advertise a dead path.
         ShardManager::clear_whole_model_ready();
         assert_eq!(
-            KwaaiNetConfig::announce_state(),
+            crate::config_ext::announce_state(),
             1,
             "clearing the sentinel must drop back to JOINING"
         );
@@ -687,29 +686,29 @@ mod whole_model_readiness_tests {
         let _ = std::fs::remove_file(ShardManager::ready_file());
         shard.remove_pid();
         assert!(
-            !KwaaiNetConfig::announce_shard_loading(),
+            !crate::config_ext::announce_shard_loading(),
             "no shard process means nothing is loading"
         );
 
         shard.write_pid(std::process::id());
         assert!(
-            KwaaiNetConfig::announce_shard_loading(),
+            crate::config_ext::announce_shard_loading(),
             "a live shard process with no ready sentinel is loading"
         );
 
         ShardManager::mark_whole_model_ready();
         assert!(
-            !KwaaiNetConfig::announce_shard_loading(),
+            !crate::config_ext::announce_shard_loading(),
             "a whole-model server is serving, not loading (#287)"
         );
         ShardManager::clear_whole_model_ready();
 
         std::fs::write(ShardManager::ready_file(), "").unwrap();
         assert!(
-            !KwaaiNetConfig::announce_shard_loading(),
+            !crate::config_ext::announce_shard_loading(),
             "a loaded shard is serving, not loading"
         );
-        assert_eq!(KwaaiNetConfig::announce_state(), 2);
+        assert_eq!(crate::config_ext::announce_state(), 2);
 
         std::env::remove_var("KWAAINET_HOME");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -762,7 +761,7 @@ mod whole_model_readiness_tests {
             "a live Ollama must produce the whole-model sentinel"
         );
         assert_eq!(
-            KwaaiNetConfig::announce_state(),
+            crate::config_ext::announce_state(),
             2,
             "with Ollama serving, this node announces ONLINE"
         );
@@ -775,7 +774,7 @@ mod whole_model_readiness_tests {
             "an unreachable Ollama must clear the sentinel"
         );
         assert_eq!(
-            KwaaiNetConfig::announce_state(),
+            crate::config_ext::announce_state(),
             1,
             "with Ollama gone, the node must stop claiming it can serve"
         );

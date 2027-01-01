@@ -285,7 +285,7 @@ Use **accent blue** for links and key info (e.g. "Open map"), **accent purple** 
 ## References
 
 - CLI commands: `kwaainet --help` (see [README](../README.md) for full list).
-- Config: `~/.kwaainet/config.yaml` ([config.rs](../core/crates/kwaai-cli/src/config.rs)); [KwaaiNetConfig](https://github.com/Kwaai-AI-Lab/KwaaiNet/blob/main/core/crates/kwaai-cli/src/config.rs) schema.
+- Config: `~/.kwaainet/config.yaml` ([kwaai-config](../core/crates/kwaai-config/src/lib.rs)); [KwaaiNetConfig](https://github.com/Kwaai-AI-Lab/KwaaiNet/blob/main/core/crates/kwaai-config/src/lib.rs) schema.
 - Status: [NodeStatus](https://github.com/Kwaai-AI-Lab/KwaaiNet/blob/main/core/crates/kwaai-cli/src/daemon.rs) in daemon.rs; `kwaainet status` output.
 - Map API: e.g. `curl -s https://map.kwaai.ai/api/v1/state` (see [DEBUGGING_MAP_VISIBILITY.md](./DEBUGGING_MAP_VISIBILITY.md)).
 - Deployment diagram (TUI mention): [archive/DEPLOYMENT_ARCHITECTURE.md](archive/DEPLOYMENT_ARCHITECTURE.md).

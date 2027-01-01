@@ -82,6 +82,21 @@ jobs:
       - name: No Rust item inserted into an existing doc block
         run: python3 scripts/check_orphaned_docs.py --base "origin/${{ github.base_ref }}"
 
+  # ── Daemon config reads (seconds; no cargo) ───────────────────────────────
+  # A running node keeps one checked copy of config.yaml (kwaai_config::store)
+  # and reloads it only on SIGHUP. Code reachable from the node that reads the
+  # file itself would see edits the reload refused, or half an edit. The
+  # self-test runs first so a broken checker fails loudly.
+  daemon-config-reads:
+    name: Daemon config reads
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Self-test the checker
+        run: python3 scripts/check_daemon_config_reads.py --self-test
+      - name: Daemon code does not re-read config.yaml
+        run: python3 scripts/check_daemon_config_reads.py
+
   # ── 2. Clippy (default features — CUDA/Metal checked only in release.yml) ──
   clippy:
     name: Clippy

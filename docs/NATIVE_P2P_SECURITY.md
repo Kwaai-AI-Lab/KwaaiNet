@@ -104,7 +104,7 @@ simply that **any peer able to open a connection can write any key**.
 
 There is also **no operator control over this, and none coming** — the
 `dht_server` config key does not exist on `main` (0 occurrences in
-`kwaai-cli/src/config.rs`; the `dht_server` in `kwaai-p2p`'s `NetworkConfig` is a
+`kwaai-config/src/lib.rs`; the `dht_server` in `kwaai-p2p`'s `NetworkConfig` is a
 different setting, selecting libp2p-kad server mode). #94 briefly proposed an
 operator-facing key and then dropped it, correctly — see 2.2. Validators are now
 the only answer.

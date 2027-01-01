@@ -179,7 +179,7 @@ pub fn port_is_free(port: u16, mode: Ipv6Mode) -> bool {
 /// warning, never a reason to refuse to serve at all.
 pub fn configured_ipv6_mode() -> Ipv6Mode {
     crate::config::KwaaiNetConfig::load_or_create()
-        .map(|c| c.ipv6)
+        .map(|c| crate::config_ext::p2p_ipv6_mode(c.ipv6))
         .unwrap_or(Ipv6Mode::Auto)
         .effective()
 }
