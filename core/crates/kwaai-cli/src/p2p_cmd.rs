@@ -84,6 +84,12 @@ pub(crate) async fn connect_node() -> Result<Option<Client>> {
 
 /// What to print for a failed call: the node's own message, or kwaai-rpc's
 /// wording when the node is too old to know the service or refused the token.
+/// Whether a failed `DhtLookup` is a lookup that ran and did not find the
+/// peer, rather than one the node could not do.
+fn lookup_missed(reason: Option<Reason>) -> bool {
+    matches!(reason, Some(Reason::NotFound | Reason::Timeout))
+}
+
 fn failure(status: kwaai_rpc::tonic::Status) -> String {
     match kwaai_rpc::Error::from(status) {
         kwaai_rpc::Error::Status(s) => s.message().to_string(),
@@ -294,7 +300,9 @@ async fn peers_find(peer_id_str: String, timeout: i64) -> Result<()> {
 
     let lookup = pb::DhtLookupRequest {
         peer_id: target.to_base58(),
-        timeout_secs: timeout.clamp(0, u32::MAX as i64) as u32,
+        // `--timeout` is at least 1 (clap), so 0, the node's default, is
+        // never sent.
+        timeout_secs: timeout.clamp(1, u32::MAX as i64) as u32,
     };
     match client.dht_lookup(lookup).await {
         Ok(reply) => {
@@ -320,17 +328,19 @@ async fn peers_find(peer_id_str: String, timeout: i64) -> Result<()> {
                 }
             }
         }
-        // The node itself could not answer (too old, token refused): that is
-        // not a lookup result, so say what it was.
-        Err(status) if reason(&status).is_none() => {
-            print_error(&format!("DHT lookup failed: {}", failure(status)));
-        }
-        Err(_) => {
-            print_warning(&format!("not found in DHT (timeout: {}s)", timeout));
-            print_info(
-                "Either the peer hasn't published its addresses, or the \
-                 lookup didn't finish in time. Try a longer --timeout.",
-            );
+        Err(status) => {
+            if lookup_missed(reason(&status)) {
+                print_warning(&format!("not found in DHT (timeout: {}s)", timeout));
+                print_info(
+                    "Either the peer hasn't published its addresses, or the \
+                     lookup didn't finish in time. Try a longer --timeout.",
+                );
+            } else {
+                // The node could not do the lookup (not ready, too old, a
+                // refused argument, no route): not a lookup result, so say
+                // what it was.
+                print_error(&format!("DHT lookup failed: {}", failure(status)));
+            }
         }
     }
     print_separator();
@@ -952,6 +962,17 @@ async fn probe(args: ProbeArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Only a lookup that ran and missed is worded as "not found"; every
+    /// other reason, and a status with none, shows the node's own message.
+    #[test]
+    fn only_a_miss_or_a_timeout_reads_as_not_found() {
+        for r in Reason::ALL {
+            let want = matches!(r, Reason::NotFound | Reason::Timeout);
+            assert_eq!(lookup_missed(Some(r)), want, "{r:?}");
+        }
+        assert!(!lookup_missed(None));
+    }
+
     use super::*;
 
     use kwaai_p2p::network::grpc::status;

@@ -2753,7 +2753,8 @@ pub enum PeersAction {
         peer_id: String,
 
         /// Lookup timeout in seconds
-        #[arg(long, default_value = "10")]
+        // At least 1: the node reads 0 as its own 60 s default.
+        #[arg(long, default_value = "10", value_parser = clap::value_parser!(i64).range(1..))]
         timeout: i64,
     },
 
@@ -3221,6 +3222,21 @@ mod cli_surface {
 
     fn parse(argv: &[&str]) -> Command {
         try_parse(argv).unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"))
+    }
+
+    /// `p2p peers find --timeout` below 1 is refused: the node would read 0
+    /// as its own 60 s default while the header printed "0s".
+    #[test]
+    fn peers_find_refuses_a_timeout_below_one_second() {
+        let id = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        for bad in ["0", "-5"] {
+            assert!(
+                try_parse(&["p2p", "peers", "find", id, "--timeout", bad]).is_err(),
+                "--timeout {bad} must be refused"
+            );
+        }
+        assert!(try_parse(&["p2p", "peers", "find", id, "--timeout", "1"]).is_ok());
+        assert!(try_parse(&["p2p", "peers", "find", id]).is_ok());
     }
 
     #[test]
