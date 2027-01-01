@@ -3170,8 +3170,11 @@ async fn spawn_session_dht_records(
 /// settings at each listing.
 fn dht_key_names(cfg: Arc<KwaaiNetConfig>) -> DhtKeyNames {
     Arc::new(move || {
-        let mut names = crate::shard_cmd::dht_key_names(&cfg);
+        // Registries first, then the block keys: the order Session listed
+        // them in before the names moved to the domains.
+        let mut names = crate::shard_cmd::dht_registry_key_names();
         names.extend(crate::vpk::dht_key_names());
+        names.extend(crate::shard_cmd::dht_block_key_names(&cfg));
         names
     })
 }
@@ -6453,6 +6456,15 @@ mod tests {
             !listing.known_keys.is_empty(),
             "the domains named their keys"
         );
+        // Registries first, VPK's included, then the block keys: the order
+        // Session listed them in before the names moved to the domains.
+        let first: Vec<&str> = listing.known_keys[..3]
+            .iter()
+            .map(|k| k.name.as_str())
+            .collect();
+        let mut want = crate::shard_cmd::dht_registry_key_names();
+        want.extend(crate::vpk::dht_key_names());
+        assert_eq!(first, want);
 
         // The same refusal for a bad key id, in each surface's terms.
         let session = session_op(

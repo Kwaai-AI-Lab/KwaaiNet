@@ -349,8 +349,13 @@ impl Network for LocalNetwork {
     }
 
     async fn peer_hello(&self, peer_id: &str, message: Vec<u8>) -> Result<Vec<u8>, NetworkError> {
+        // The same limits PeerCall puts on the hello protocol.
+        peer_call::admit_request(HELLO_PROTO, message.len())?;
         let peer = parse_peer(peer_id)?;
         let handle = self.handle().await?;
+        if peer == handle.peer_id() {
+            return Err(NetworkError::OwnPeer);
+        }
         let budget = handle.request_timeout();
         unary(
             handle.call_unary_typed(peer, HELLO_PROTO, &message).await?,
@@ -556,6 +561,10 @@ mod tests {
             })
             .await;
         assert!(matches!(oversized, Err(NetworkError::TooLarge { .. })));
+        // PeerHello keeps the same size limit as a PeerCall on hello.
+        let big = vec![0; peer_call::MAX_PAYLOAD_BYTES + 1];
+        let hello = net.peer_hello(&PeerId::random().to_base58(), big).await;
+        assert!(matches!(hello, Err(NetworkError::TooLarge { .. })));
     }
 
     /// Two nodes on loopback: the service dials, calls hello with the bytes
@@ -649,6 +658,8 @@ mod tests {
             net.peer_call(own).await,
             Err(NetworkError::OwnPeer)
         ));
+        let own_hello = net.peer_hello(&client.peer_id().to_base58(), vec![]).await;
+        assert!(matches!(own_hello, Err(NetworkError::OwnPeer)));
     }
 
     #[test]

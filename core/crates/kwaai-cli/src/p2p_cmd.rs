@@ -484,7 +484,9 @@ fn resolve_addr(addr: &str) -> Result<(String, PeerId)> {
 async fn resolve_peer(client: &mut Client, target: PeerId) -> Result<(String, PeerId)> {
     let lookup = pb::DhtLookupRequest {
         peer_id: target.to_base58(),
-        timeout_secs: 10,
+        // The node's default (60 s). The control socket ignored the 10 s this
+        // once asked for, so enforcing it would fail slow walks that passed.
+        timeout_secs: 0,
     };
     let addrs = client
         .dht_lookup(lookup)

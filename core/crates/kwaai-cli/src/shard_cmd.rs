@@ -3759,15 +3759,28 @@ const MAX_KNOWN_BLOCK_KEYS: u32 = 1024;
 /// The DHT keys shard serving publishes under, for naming records in a
 /// listing: the model registry, the inference registry and one key per block.
 pub fn dht_key_names(config: &KwaaiNetConfig) -> Vec<String> {
+    let mut names = dht_registry_key_names();
+    names.extend(dht_block_key_names(config));
+    names
+}
+
+/// The registry keys of [`dht_key_names`]: the model list and the
+/// inference-node registry.
+pub fn dht_registry_key_names() -> Vec<String> {
+    vec![
+        crate::announce::PETALS_MODELS_KEY.to_string(),
+        INFERENCE_NODES_DHT_KEY.to_string(),
+    ]
+}
+
+/// The per-block keys of [`dht_key_names`] for the configured model.
+pub fn dht_block_key_names(config: &KwaaiNetConfig) -> Vec<String> {
     use crate::config_ext::NodeConfigExt as _;
     let prefix = config.effective_dht_prefix();
     let blocks = config.model_total_blocks().max(0) as u32;
-    let mut names = vec![
-        crate::announce::PETALS_MODELS_KEY.to_string(),
-        INFERENCE_NODES_DHT_KEY.to_string(),
-    ];
-    names.extend((0..blocks.min(MAX_KNOWN_BLOCK_KEYS)).map(|b| format!("{prefix}.{b}")));
-    names
+    (0..blocks.min(MAX_KNOWN_BLOCK_KEYS))
+        .map(|b| format!("{prefix}.{b}"))
+        .collect()
 }
 
 /// Discover the best available inference peer from the DHT.
