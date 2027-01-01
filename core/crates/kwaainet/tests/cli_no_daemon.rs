@@ -81,25 +81,18 @@ fn reputation_list_and_show_read_the_file() {
         .stdout_has("Samples:      6");
 }
 
+/// With the node stopped, reset refuses and says what to do: the node holds
+/// the store, and the file is left exactly as it was.
 #[test]
-fn reputation_reset_by_prefix_removes_the_peer_from_the_file() {
-    let home = with_reputation();
-    home.run(&["reputation", "reset", &PEER[..16]])
-        .ok()
-        .stdout_has(&format!("Cleared reputation data for: {PEER}"));
-    assert!(!home.read("reputation.json").contains(PEER));
-    home.run(&["reputation", "list"])
-        .ok()
-        .stdout_has("No peer observations recorded yet.");
-}
-
-#[test]
-fn reputation_reset_of_an_unknown_peer_warns_and_writes_nothing() {
+fn reputation_reset_with_no_node_says_to_start_it_and_writes_nothing() {
     let home = with_reputation();
     let before = home.read("reputation.json");
-    home.run(&["reputation", "reset", "12D3KooWnobody"])
-        .ok()
-        .stdout_has("No reputation data for peer: 12D3KooWnobody");
+    for peer in [&PEER[..16], "12D3KooWnobody"] {
+        home.run(&["reputation", "reset", peer])
+            .fails()
+            .stderr_has("no node is running")
+            .stderr_has("kwaainet start --daemon");
+    }
     assert_eq!(home.read("reputation.json"), before);
     home.run(&["reputation", "list"])
         .ok()

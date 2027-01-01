@@ -5,6 +5,9 @@
 
 use anyhow::{Context, Result};
 use kwaai_p2p::NetworkConfig;
+use kwaai_trust::reputation::reputation_file;
+use kwaai_trust::service::LocalTrust;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
 use tracing::{info, warn};
@@ -60,7 +63,14 @@ pub async fn run_node(
     //
     // The native path also hands it the swarm once that exists, which is what
     // lets the Network op serve; see `attach_network`.
-    let grpc_handle = crate::grpc_server::spawn(config.clone(), grpc_port)?;
+    //
+    // The node's one reputation store comes first, so the Trust service can
+    // serve it from the moment gRPC answers.
+    let trust = Arc::new(LocalTrust::open(reputation_file(
+        &crate::config::kwaainet_dir(),
+    )));
+    let grpc_handle = crate::grpc_server::spawn(config.clone(), grpc_port, trust.clone())?;
+    let reputation_saver = spawn_reputation_saver(trust.clone());
 
     // -----------------------------------------------------------------------
     // Persistent identity — load or generate the keypair so the PeerId is
@@ -166,6 +176,11 @@ pub async fn run_node(
     )
     .await;
     children.shutdown().await;
+    // What the node observed since the last save, whatever way it stopped.
+    reputation_saver.abort();
+    if let Err(e) = trust.flush() {
+        warn!("could not save the reputation store: {e:#}");
+    }
     let pending_update = node_result?;
 
     daemon_mgr.remove_pid();
@@ -175,6 +190,27 @@ pub async fn run_node(
     respawn_after_update(pending_update, overrides);
     info!("KwaaiNet node stopped");
     Ok(())
+}
+
+/// How often the node saves its reputation store when it has changed. An
+/// observation reaches the Trust service at once and the file within this.
+const REPUTATION_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Save the reputation store every [`REPUTATION_SAVE_INTERVAL`] while it has
+/// changes. Shutdown saves once more after aborting this.
+fn spawn_reputation_saver(trust: Arc<LocalTrust>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(REPUTATION_SAVE_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // the first tick is immediate; nothing has changed yet
+        loop {
+            tick.tick().await;
+            let trust = trust.clone();
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || trust.flush()).await {
+                warn!("could not save the reputation store: {e:#}");
+            }
+        }
+    })
 }
 
 /// Make `config` — the file as start-up read it, with the start flags — the

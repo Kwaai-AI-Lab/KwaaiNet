@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "KwaaiNet decentralized trust graph — verifiable credentials, DID utilities, and EigenTrust scoring"
+description = "Decides how far to trust a peer: signed credentials and observed reputation."
 
 [dependencies]
 # Serialisation
@@ -31,3 +31,23 @@ ed25519-dalek = { workspace = true }
 
 # Home directory resolution for default credential store path
 dirs = { workspace = true }
+
+# The Trust service's gRPC adapter (feature `grpc`). Without the feature this
+# crate carries no tonic at all.
+tonic = { workspace = true, optional = true }
+tonic-types = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+
+[build-dependencies]
+tonic-build = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+serde_json = { workspace = true }   # tests/dependencies.rs reads `cargo metadata`
+tokio = { workspace = true }
+
+[features]
+# The Trust service as gRPC: proto/trust.proto and its tonic adapter
+# (src/grpc.rs). Start-up turns it on to serve the service; the command line
+# turns it on for the client.
+grpc = ["dep:tonic", "dep:tonic-types", "dep:prost", "dep:tonic-build"]

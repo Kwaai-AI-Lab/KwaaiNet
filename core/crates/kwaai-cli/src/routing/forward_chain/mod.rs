@@ -25,10 +25,10 @@ use super::star::forward_from;
 use super::StepKv;
 use crate::block_rpc::{InferenceRequest, InferenceResponse, ResponseType};
 use crate::display::print_warning;
-use crate::reputation::ReputationStore;
 use crate::shard_cmd::{
     emit_progress, BlockServerEntry, InferenceProgress, ProgressPhase, ProgressSink, TokenContext,
 };
+use kwaai_trust::service::LocalTrust;
 
 /// How long one hop of a decode step may take before the originator stops
 /// waiting for the result. Decode only, so generous.
@@ -115,7 +115,7 @@ impl ChainOriginator {
         failed_peers: &mut HashSet<PeerId>,
         unreached: &HashSet<PeerId>,
         sink: Option<&dyn ProgressSink>,
-        reputation: Option<Arc<Mutex<ReputationStore>>>,
+        reputation: Option<Arc<LocalTrust>>,
         token_ctx: TokenContext,
         kv: &mut StepKv,
     ) -> Result<InferenceResponse> {
