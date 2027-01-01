@@ -208,6 +208,13 @@ async fn an_unknown_service_or_method_means_update_and_restart_the_node() {
     // The positive control: the same connection reaches the method it has.
     let conn = kwaai_rpc::connect(&run).await.unwrap();
     assert_eq!(call(conn, "/test.Echo/Say", "ok").await.unwrap(), "ok");
+
+    // The token check runs before routing, so without a token even a service
+    // nobody added is refused, rather than described.
+    let status = call(bare_tcp(&run).await, "/test.Missing/Say", "hi")
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unauthenticated, "{status:?}");
 }
 
 #[tokio::test]
