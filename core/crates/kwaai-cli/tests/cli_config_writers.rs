@@ -1,0 +1,144 @@
+//! Every command that writes config.yaml besides `config set`, with no node running.
+//! Each must change only its own keys; the CLI/daemon split routes them through the daemon.
+
+mod support;
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+use support::Home;
+
+fn effective(home: &Home) -> Value {
+    home.run(&["config", "--json"]).ok().json()
+}
+
+/// Top-level keys whose effective value differs; an absent key reads as null.
+fn changed(before: &Value, after: &Value) -> BTreeSet<String> {
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    keys(before)
+        .into_iter()
+        .chain(keys(after))
+        .filter(|k| before[k] != after[k])
+        .collect()
+}
+
+fn set(keys: &[&str]) -> BTreeSet<String> {
+    keys.iter().map(|k| k.to_string()).collect()
+}
+
+#[test]
+fn health_enable_and_disable_change_only_health_monitoring() {
+    let home = Home::sealed();
+    let before = effective(&home);
+    home.run(&["health-enable"])
+        .ok()
+        .stdout_has("Health monitoring enabled");
+    let enabled = effective(&home);
+    assert_eq!(changed(&before, &enabled), set(&["health_monitoring"]));
+    assert_eq!(enabled["health_monitoring"]["enabled"], true);
+    assert_eq!(
+        enabled["health_monitoring"]["api_endpoint"], before["health_monitoring"]["api_endpoint"],
+        "the rest of the section survives"
+    );
+
+    home.run(&["health-disable"])
+        .ok()
+        .stdout_has("Health monitoring disabled");
+    assert_eq!(effective(&home), before);
+}
+
+#[test]
+fn vpk_enable_and_disable_change_only_the_vpk_keys() {
+    let home = Home::sealed();
+    let before = effective(&home);
+    home.run(&["vpk", "enable", "--mode", "eve", "--port", "7500"])
+        .ok()
+        .stdout_has("VPK integration enabled");
+    let enabled = effective(&home);
+    assert_eq!(
+        changed(&before, &enabled),
+        set(&["vpk_enabled", "vpk_mode", "vpk_local_port"])
+    );
+    assert_eq!(enabled["vpk_mode"], "eve");
+    assert_eq!(enabled["vpk_local_port"], 7500);
+
+    home.run(&["vpk", "disable"])
+        .ok()
+        .stdout_has("VPK integration disabled");
+    assert_eq!(effective(&home), before);
+}
+
+#[test]
+fn vpk_enable_rejects_a_bad_mode_and_writes_nothing() {
+    let home = Home::sealed();
+    let before = home.read("config.yaml");
+    home.run(&["vpk", "enable", "--mode", "mallory"])
+        .code(1)
+        .stderr_has("Invalid mode 'mallory'");
+    assert_eq!(home.read("config.yaml"), before);
+}
+
+#[cfg(feature = "storage")]
+#[test]
+fn storage_init_and_destroy_change_only_storage_and_vpk_keys() {
+    let home = Home::sealed();
+    let store = home.file("store");
+    let before = effective(&home);
+    home.run(&[
+        "storage",
+        "init",
+        "--data-dir",
+        store.to_str().unwrap(),
+        "--capacity-gb",
+        "1",
+        "--port",
+        "7500",
+    ])
+    .ok()
+    .stdout_has("Storage Fabric Initialized");
+    let init = effective(&home);
+    assert_eq!(
+        changed(&before, &init),
+        set(&["storage", "vpk_enabled", "vpk_mode", "vpk_local_port"])
+    );
+    assert_eq!(init["vpk_mode"], "eve");
+    assert_eq!(init["storage"]["capacity_gb"], 1.0);
+    assert!(store.exists());
+
+    home.run(&["storage", "destroy", "--yes"])
+        .ok()
+        .stdout_has("Storage configuration cleared");
+    assert!(!store.exists());
+    // Pinned, not endorsed: unlike `vpk disable`, destroy leaves vpk_local_port set.
+    let destroyed = effective(&home);
+    assert_eq!(changed(&before, &destroyed), set(&["vpk_local_port"]));
+    assert_eq!(destroyed["vpk_local_port"], 7500);
+}
+
+/// Pinned, not endorsed: a writer saves the whole struct, so every key it never
+/// touched lands in the file as a concrete default. The split must flip this.
+#[test]
+fn a_writer_folds_every_default_into_the_file() {
+    for argv in [
+        &["health-enable"][..],
+        &["config", "set", "public_name", "x"],
+    ] {
+        let home = Home::sealed();
+        let keys = |text: &str| -> BTreeSet<String> {
+            let doc: serde_yaml::Value = serde_yaml::from_str(text).unwrap();
+            doc.as_mapping()
+                .unwrap()
+                .keys()
+                .filter_map(|k| k.as_str().map(String::from))
+                .collect()
+        };
+        let before = keys(&home.read("config.yaml"));
+        home.run(argv).ok();
+        let after = keys(&home.read("config.yaml"));
+        assert!(before.is_subset(&after), "{argv:?} dropped a key");
+        assert!(
+            after.contains("model") && !before.contains("model"),
+            "{argv:?} no longer folds defaults: update this pin"
+        );
+    }
+}
