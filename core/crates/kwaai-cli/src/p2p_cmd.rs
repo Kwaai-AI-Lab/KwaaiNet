@@ -8,7 +8,7 @@
 
 use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
-use kwaai_p2p::network::grpc::{pb, reason, NetworkClient};
+use kwaai_p2p::network::grpc::{pb, reason, reply_too_large, NetworkClient};
 use kwaai_p2p::network::peer_call::PROBE_PROTO;
 use kwaai_p2p::network::Reason;
 use libp2p::{Multiaddr, PeerId};
@@ -82,14 +82,14 @@ pub(crate) async fn connect_node() -> Result<Option<Client>> {
     }
 }
 
-/// What to print for a failed call: the node's own message, or kwaai-rpc's
-/// wording when the node is too old to know the service or refused the token.
 /// Whether a failed `DhtLookup` is a lookup that ran and did not find the
 /// peer, rather than one the node could not do.
 fn lookup_missed(reason: Option<Reason>) -> bool {
     matches!(reason, Some(Reason::NotFound | Reason::Timeout))
 }
 
+/// What to print for a failed call: the node's own message, or kwaai-rpc's
+/// wording when the node is too old to know the service or refused the token.
 fn failure(status: kwaai_rpc::tonic::Status) -> String {
     match kwaai_rpc::Error::from(status) {
         kwaai_rpc::Error::Status(s) => s.message().to_string(),
@@ -97,13 +97,31 @@ fn failure(status: kwaai_rpc::tonic::Status) -> String {
     }
 }
 
+/// What `node-health` prints for the p2p node when `Network.Peers` failed.
+/// Only a node that is not there (`NotRunning`, or a transport failure with
+/// no `ErrorInfo`) is "unreachable". An older node that does not serve
+/// `Network`, or a refused token, gets kwaai-rpc's own words ("update and
+/// restart the node"), and a typed refusal gets the node's message: the node
+/// is running in all three.
+pub(crate) fn p2p_unavailable(e: &kwaai_rpc::Error) -> String {
+    match e {
+        kwaai_rpc::Error::NotRunning => "❌ unreachable".to_string(),
+        kwaai_rpc::Error::Status(s) if reason(s).is_none() => "❌ unreachable".to_string(),
+        kwaai_rpc::Error::Status(s) => format!("❌ {}", s.message()),
+        other => format!("⚠️  {other}"),
+    }
+}
+
 /// Whether `PeerCall` itself turned the call down — a protocol off its list,
-/// an oversized payload, this node's own peer id — so nothing was sent.
+/// an oversized payload, this node's own peer id — so nothing was sent. An
+/// oversized *reply* is `TOO_LARGE` too, but the call went out and came back:
+/// that is a failed call, not a refusal.
 fn refused_by_policy(status: &kwaai_rpc::tonic::Status) -> bool {
-    matches!(
-        reason(status),
-        Some(Reason::ProtocolRefused | Reason::TooLarge | Reason::OwnPeer)
-    )
+    match reason(status) {
+        Some(Reason::ProtocolRefused | Reason::OwnPeer) => true,
+        Some(Reason::TooLarge) => !reply_too_large(status),
+        _ => false,
+    }
 }
 
 /// A multiaddr string from the node, or a marker when it does not parse.
@@ -842,9 +860,14 @@ async fn probe(args: ProbeArgs) -> Result<()> {
     let mut failures = Vec::new();
     let mut refusals = Vec::new();
     for _ in 0..args.count {
-        // A policy refusal cannot appear here: the warm-up would have had it.
-        let Ok(result) = timed_call(&client, &call).await else {
-            continue;
+        // The warm-up would have had a policy refusal; should one appear
+        // anyway, it is counted as a failed call, never silently dropped.
+        let result = match timed_call(&client, &call).await {
+            Ok(r) => r,
+            Err(status) => {
+                failures.push(failure(status));
+                continue;
+            }
         };
         match result {
             (Sample::Served, ms) => samples.push(ms),
@@ -1086,6 +1109,40 @@ mod tests {
         assert!(!refused_by_policy(&status(&NetworkError::Unsupported(
             "x".into()
         ))));
+    }
+
+    /// `node-health` against a node that does not serve `Network` (it
+    /// answers UNIMPLEMENTED) says to update and restart it, not that it is
+    /// unreachable; only a node that is not there is unreachable.
+    #[test]
+    fn node_health_tells_an_old_node_from_an_absent_one() {
+        use kwaai_rpc::tonic::Status;
+        let old = p2p_unavailable(&kwaai_rpc::Error::from(Status::unimplemented("")));
+        assert!(old.contains("older than this command"), "{old}");
+        assert!(!old.contains("unreachable"), "{old}");
+        let token = p2p_unavailable(&kwaai_rpc::Error::from(Status::unauthenticated("")));
+        assert!(!token.contains("unreachable"), "{token}");
+        assert_eq!(
+            p2p_unavailable(&kwaai_rpc::Error::NotRunning),
+            "❌ unreachable"
+        );
+        let transport = kwaai_rpc::Error::from(Status::unavailable("connection reset"));
+        assert_eq!(p2p_unavailable(&transport), "❌ unreachable");
+        let starting = kwaai_rpc::Error::from(status(&NetworkError::NotReady));
+        let starting = p2p_unavailable(&starting);
+        assert!(starting.contains("still starting"), "{starting}");
+    }
+
+    /// An oversized reply crossed the network: it is not a policy refusal,
+    /// and the probe counts it as a failed call rather than dropping it.
+    #[test]
+    fn an_oversized_reply_is_a_failed_call_not_a_refusal() {
+        let s = status(&NetworkError::ReplyTooLarge { len: 2, max: 1 });
+        assert!(!refused_by_policy(&s));
+        match classify(Err(s)) {
+            Sample::NoRoundTrip(e) => assert!(e.contains("reply"), "{e}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The protocol IDs the node sends to peers are the ones the control
