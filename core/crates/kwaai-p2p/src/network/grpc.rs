@@ -54,6 +54,7 @@ pub fn code(reason: Reason) -> Code {
         Reason::TooLarge => Code::ResourceExhausted,
         Reason::Timeout => Code::DeadlineExceeded,
         Reason::PeerRefused => Code::FailedPrecondition,
+        Reason::PeerError => Code::Aborted,
         Reason::NotFound => Code::NotFound,
     }
 }
@@ -355,6 +356,8 @@ mod tests {
             NetworkError::TooLarge { len: 2, max: 1 },
             NetworkError::Timeout(Duration::from_secs(1)),
             NetworkError::NotFound("x".into()),
+            NetworkError::Unsupported("x".into()),
+            NetworkError::Remote("x".into()),
             NetworkError::Peer(crate::P2PError::Protocol("x".into())),
             NetworkError::Peer(crate::P2PError::DialFailed("x".into())),
         ];

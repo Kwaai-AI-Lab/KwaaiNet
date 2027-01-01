@@ -13,8 +13,9 @@
 //   OWN_PEER           PERMISSION_DENIED   PeerCall aimed at this node
 //   TOO_LARGE          RESOURCE_EXHAUSTED  PeerCall payload over the limit
 //   TIMEOUT            DEADLINE_EXCEEDED   no reply in time
-//   PEER_REFUSED       FAILED_PRECONDITION the peer answered with a refusal
-//                                          or its handler's error
+//   PEER_REFUSED       FAILED_PRECONDITION the peer does not serve the protocol
+//                                          (the call still made a round trip)
+//   PEER_ERROR         ABORTED             the peer's handler returned an error
 //   UNREACHABLE        UNAVAILABLE         the peer could not be reached
 //   NOT_FOUND          NOT_FOUND           DhtLookup found nothing
 

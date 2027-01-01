@@ -58,6 +58,13 @@ pub enum NetworkError {
     /// The DHT walk finished without finding the peer.
     #[error("not found in the DHT: {0}")]
     NotFound(String),
+    /// The peer refused the protocol: it serves no such handler. The call
+    /// still crossed the network and came back.
+    #[error("remote does not support protocol {0}")]
+    Unsupported(String),
+    /// The peer's handler ran and returned its error arm, verbatim.
+    #[error("remote handler error: {0}")]
+    Remote(String),
     /// The peer, or the way to it, failed; the transport's own error.
     #[error("{0}")]
     Peer(#[from] P2PError),
@@ -74,9 +81,11 @@ impl NetworkError {
             Self::TooLarge { .. } => Reason::TooLarge,
             Self::Timeout(_) => Reason::Timeout,
             Self::NotFound(_) => Reason::NotFound,
+            Self::Unsupported(_) => Reason::PeerRefused,
+            Self::Remote(_) => Reason::PeerError,
             Self::Peer(P2PError::Timeout(_)) => Reason::Timeout,
-            // A refused protocol, or the remote handler's error arm: the peer
-            // answered.
+            // A protocol-level answer from the peer. Unary calls never land
+            // here: they keep refusal and handler error apart (`unary`).
             Self::Peer(P2PError::Protocol(_)) => Reason::PeerRefused,
             Self::Peer(P2PError::InvalidAddress(_)) => Reason::InvalidArgument,
             Self::Peer(_) => Reason::Unreachable,
@@ -93,13 +102,16 @@ pub enum Reason {
     OwnPeer,
     TooLarge,
     Timeout,
+    /// The peer refused the protocol.
     PeerRefused,
+    /// The peer's handler answered with its error arm.
+    PeerError,
     Unreachable,
     NotFound,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 9] = [
+    pub const ALL: [Reason; 10] = [
         Self::NotReady,
         Self::InvalidArgument,
         Self::ProtocolRefused,
@@ -107,6 +119,7 @@ impl Reason {
         Self::TooLarge,
         Self::Timeout,
         Self::PeerRefused,
+        Self::PeerError,
         Self::Unreachable,
         Self::NotFound,
     ];
@@ -121,6 +134,7 @@ impl Reason {
             Self::TooLarge => "TOO_LARGE",
             Self::Timeout => "TIMEOUT",
             Self::PeerRefused => "PEER_REFUSED",
+            Self::PeerError => "PEER_ERROR",
             Self::Unreachable => "UNREACHABLE",
             Self::NotFound => "NOT_FOUND",
         }
@@ -285,6 +299,20 @@ fn connected(r: crate::P2PResult<PeerId>) -> Result<(), NetworkError> {
     }
 }
 
+/// A unary call's own outcome, keeping a refusal apart from the remote
+/// handler's error arm. `timeout` is the node's unary budget, which is what a
+/// unary timeout means.
+fn unary(r: crate::unary::UnaryResult, timeout: Duration) -> Result<Vec<u8>, NetworkError> {
+    use crate::unary::UnaryError;
+    r.map_err(|e| match e {
+        UnaryError::UnsupportedProtocol(p) => NetworkError::Unsupported(p),
+        UnaryError::Remote(m) => NetworkError::Remote(m),
+        UnaryError::Timeout => NetworkError::Timeout(timeout),
+        UnaryError::DialFailure(m) => NetworkError::Peer(P2PError::DialFailed(m)),
+        UnaryError::Wire(m) => NetworkError::Peer(P2PError::Transport(m)),
+    })
+}
+
 #[async_trait]
 impl Network for LocalNetwork {
     async fn peers(&self) -> Result<PeersView, NetworkError> {
@@ -323,9 +351,11 @@ impl Network for LocalNetwork {
     async fn peer_hello(&self, peer_id: &str, message: Vec<u8>) -> Result<Vec<u8>, NetworkError> {
         let peer = parse_peer(peer_id)?;
         let handle = self.handle().await?;
-        Ok(handle
-            .call_unary_handler(peer, HELLO_PROTO, &message)
-            .await?)
+        let budget = handle.request_timeout();
+        unary(
+            handle.call_unary_typed(peer, HELLO_PROTO, &message).await?,
+            budget,
+        )
     }
 
     async fn peer_call(&self, call: PeerCall) -> Result<Vec<u8>, NetworkError> {
@@ -340,11 +370,11 @@ impl Network for LocalNetwork {
         let budget = peer_call::budget(call.timeout_ms, handle.request_timeout());
         match tokio::time::timeout(
             budget,
-            handle.call_unary_handler(peer, &call.protocol, &call.payload),
+            handle.call_unary_typed(peer, &call.protocol, &call.payload),
         )
         .await
         {
-            Ok(r) => Ok(r?),
+            Ok(r) => unary(r?, handle.request_timeout()),
             Err(_) => Err(NetworkError::Timeout(budget)),
         }
     }
@@ -526,6 +556,99 @@ mod tests {
             })
             .await;
         assert!(matches!(oversized, Err(NetworkError::TooLarge { .. })));
+    }
+
+    /// Two nodes on loopback: the service dials, calls hello with the bytes
+    /// unchanged, and keeps a refused protocol apart from a handler's error.
+    #[tokio::test]
+    async fn the_service_calls_a_real_peer() {
+        use crate::{NetworkConfig, NetworkService};
+        use libp2p::identity::Keypair;
+
+        let (server, _t1) =
+            NetworkService::spawn(NetworkConfig::for_tests(), Keypair::generate_ed25519())
+                .expect("server spawns");
+        let (client, _t2) =
+            NetworkService::spawn(NetworkConfig::for_tests(), Keypair::generate_ed25519())
+                .expect("client spawns");
+
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        server
+            .add_unary_handler(HELLO_PROTO, move |data| {
+                let seen_tx = seen_tx.clone();
+                async move {
+                    let _ = seen_tx.send(data);
+                    Ok(b"hello back".to_vec())
+                }
+            })
+            .await
+            .unwrap();
+        server
+            .add_unary_handler("DHTProtocol.rpc_ping", |_| async {
+                Err("not today".to_string())
+            })
+            .await
+            .unwrap();
+
+        let mut addr = None;
+        for _ in 0..50 {
+            if let Some(a) = server.listen_addrs().await.unwrap().into_iter().next() {
+                addr = Some(a);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let server_id = server.peer_id().to_base58();
+        let net = LocalNetwork::new(no_names());
+        net.attach(client.clone()).await;
+
+        let dial = format!("{}/p2p/{server_id}", addr.expect("server listens"));
+        let target = ConnectTarget {
+            addr: dial,
+            ..Default::default()
+        };
+        net.connect(target.clone()).await.expect("dials");
+        net.connect(target)
+            .await
+            .expect("already connected is success");
+        let view = net.peers().await.unwrap();
+        assert!(view.connected.iter().any(|c| c.peer_id == server_id));
+        assert_eq!(view.self_status.peer_id, client.peer_id().to_base58());
+
+        // The message reaches the peer byte for byte, and its reply comes back.
+        let message = b"\x00hi \xffthere".to_vec();
+        let reply = net.peer_hello(&server_id, message.clone()).await.unwrap();
+        assert_eq!(reply, b"hello back");
+        assert_eq!(seen_rx.recv().await.unwrap(), message);
+
+        let call = |protocol: &str| PeerCall {
+            peer_id: server_id.clone(),
+            protocol: protocol.into(),
+            payload: b"k".to_vec(),
+            timeout_ms: 5_000,
+        };
+        let refused = net
+            .peer_call(call(peer_call::PROBE_PROTO))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.reason(), Reason::PeerRefused, "{refused}");
+        let errored = net
+            .peer_call(call("DHTProtocol.rpc_ping"))
+            .await
+            .unwrap_err();
+        assert_eq!(errored.reason(), Reason::PeerError, "{errored}");
+        assert!(errored.to_string().contains("not today"), "{errored}");
+        let served = net.peer_call(call(HELLO_PROTO)).await.unwrap();
+        assert_eq!(served, b"hello back");
+
+        let own = PeerCall {
+            peer_id: client.peer_id().to_base58(),
+            ..call(HELLO_PROTO)
+        };
+        assert!(matches!(
+            net.peer_call(own).await,
+            Err(NetworkError::OwnPeer)
+        ));
     }
 
     #[test]
