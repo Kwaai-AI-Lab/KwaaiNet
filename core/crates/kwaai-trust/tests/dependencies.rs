@@ -35,7 +35,7 @@ fn tree(features: &[&str]) -> Vec<String> {
         "none",
         "--format",
         "{p}",
-        "--offline",
+        "--locked",
     ];
     args.extend_from_slice(features);
     let text = cargo(&args);
