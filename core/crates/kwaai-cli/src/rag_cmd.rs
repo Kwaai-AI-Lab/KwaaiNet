@@ -1,3 +1,4 @@
+use crate::config_ext::NodeConfigExt as _;
 use std::io::{self, BufRead, Write as _};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -74,11 +75,19 @@ pub async fn run(args: RagArgs) -> Result<()> {
             embed_model,
             rag_dir,
             graph,
-        } => cmd_init(kb, embed_model, rag_dir, graph).await,
+        } => {
+            cmd_init(kb, embed_model, rag_dir, graph).await?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
 
         RagAction::List => cmd_list().await,
 
-        RagAction::ConnectEve { peer_id, url, kb } => cmd_connect_eve(peer_id, url, kb).await,
+        RagAction::ConnectEve { peer_id, url, kb } => {
+            cmd_connect_eve(peer_id, url, kb).await?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
 
         RagAction::Ingest {
             file,
@@ -192,7 +201,11 @@ pub async fn run(args: RagArgs) -> Result<()> {
 
         RagAction::DeleteDoc { name, yes, kb } => cmd_delete_doc(name, yes, kb).await,
 
-        RagAction::Destroy { yes, kb } => cmd_destroy(yes, kb).await,
+        RagAction::Destroy { yes, kb } => {
+            cmd_destroy(yes, kb).await?;
+            crate::node_control::reload_after_edit(false).await;
+            Ok(())
+        }
 
         RagAction::ReembedVectors { embed_url, kb } => cmd_reembed_vectors(embed_url, kb).await,
 
@@ -361,7 +374,7 @@ pub async fn run(args: RagArgs) -> Result<()> {
 /// Outcome of [`init_kb`], so callers can report what actually happened
 /// without re-reading the config.
 #[cfg(feature = "storage")]
-pub(crate) struct InitOutcome {
+pub struct InitOutcome {
     pub tenant_id: Uuid,
     pub data_dir: std::path::PathBuf,
     pub embed_dim: usize,
@@ -381,13 +394,13 @@ pub(crate) struct InitOutcome {
 /// `progress` is invoked with short status strings at the points the CLI
 /// used to print them inline, so the CLI's output ordering is unchanged.
 #[cfg(feature = "storage")]
-pub(crate) async fn init_kb(
+pub async fn init_kb(
     name: &str,
     embed_model: String,
     rag_dir: Option<std::path::PathBuf>,
     progress: impl Fn(&str),
 ) -> Result<InitOutcome> {
-    crate::config::validate_kb_name(name)?;
+    crate::config_ext::validate_kb_name(name)?;
     let data_dir = rag_dir
         .clone()
         .unwrap_or_else(|| RagConfig::default_data_dir_for(name));
@@ -711,7 +724,7 @@ fn select_document_ontology(
 /// them. Returns the schema for `IngestConfig::doc_schema`. Sync (graph-store
 /// writes); the daemon runs it on the blocking pool.
 #[cfg(feature = "storage")]
-pub(crate) fn prepare_document(
+pub fn prepare_document(
     rag_cfg: &RagConfig,
     tenant_id: Uuid,
     doc_name: &str,
@@ -1744,7 +1757,7 @@ async fn cmd_chat(opts: ChatOpts) -> Result<()> {
                 // it is the p2p://auto sentinel.
                 let global = crate::config::KwaaiNetConfig::load_or_create().ok()?;
                 let url = &global.inference_url;
-                let is_remote = !crate::net::is_loopback_host(url);
+                let is_remote = !crate::config_ext::is_loopback_host(url);
                 (is_remote || url == "p2p://auto").then(|| url.clone())
             })
             .unwrap_or_else(|| rag_cfg.inference_url.clone());
@@ -2728,7 +2741,7 @@ fn open_bm25(rag_cfg: &RagConfig, meta: &MetaStore, label: &str) -> Option<Arc<B
     }
 }
 
-pub(crate) fn load_rag_config_for(kb: &str) -> Result<(RagConfig, Uuid)> {
+pub fn load_rag_config_for(kb: &str) -> Result<(RagConfig, Uuid)> {
     let cfg = KwaaiNetConfig::load_or_create()?;
     let rag = cfg
         .get_rag_kb(kb)
@@ -2754,7 +2767,7 @@ fn eve_peer_id(rag: &RagConfig) -> Result<PeerId> {
 }
 
 #[cfg(feature = "storage")]
-pub(crate) fn open_local_vs(data_dir: &std::path::Path) -> Result<kwaai_storage::VectorStore> {
+pub fn open_local_vs(data_dir: &std::path::Path) -> Result<kwaai_storage::VectorStore> {
     let db = kwaai_storage::StorageDb::open(data_dir).context("opening local vector store")?;
     Ok(kwaai_storage::VectorStore::new(db))
 }
@@ -8858,7 +8871,7 @@ async fn cmd_eval(
             .or_else(|| {
                 let global = crate::config::KwaaiNetConfig::load_or_create().ok()?;
                 let url = &global.inference_url;
-                let is_remote = !crate::net::is_loopback_host(url);
+                let is_remote = !crate::config_ext::is_loopback_host(url);
                 (is_remote || url == "p2p://auto").then(|| url.clone())
             })
             .unwrap_or_else(|| rag_cfg_for_url.inference_url.clone());

@@ -32,8 +32,8 @@ tantivy = { workspace = true }
 # 0.12 is the fast, secure default (lopdf 0.42, fixes RUSTSEC-2026-0187), but it
 # garbles text on some font encodings. 0.10 is slower and carries the advisory,
 # so it is only ever invoked as a second opinion when 0.12's output fails the
-# lexical check — never on the happy path. Same renamed-dependency trick as
-# prost/prost013 in kwaai-network-tests.
+# lexical check — never on the happy path. The second major is a renamed
+# dependency, `package = "pdf-extract"`.
 pdf-extract = { version = "0.12", optional = true }
 pdf-extract-legacy = { package = "pdf-extract", version = "0.10", optional = true }
 

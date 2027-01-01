@@ -68,8 +68,9 @@ Count wall-clock time and every overhead of the coarse stage, not FLOPs saved.
   (layers × RTT) per token. That rules out serving a datacentre-style MoE
   (for example Qwen4-35B-A3B) by placing its experts on remote peers. This plan
   does not attempt that. See §8.
-- `kwaai-distributed` has a Hivemind-style MoE scaffold (`moe.rs`,
-  `expert.rs`) that nothing calls yet.
+- A Hivemind-style MoE scaffold once existed as an unused placeholder crate.
+  It was removed in December 2026 and is in git history if a starting point
+  is wanted.
 - Hivemind-over-unary DHT records are already the discovery mechanism for
   blocks. Expert profiles could be advertised the same way.
 - kwaai-trust provides peer identity and reputation. No other system in the

@@ -82,7 +82,7 @@ VPK health endpoint: `GET /api/health` → `{status, version, peer_id, tenant_co
 | `kwaai-storage/src/tenant.rs` | Multi-tenant isolation |
 | `kwaai-storage/src/vectors.rs` | Cosine vector search (plaintext) |
 | `kwaai-cli/src/vpk.rs` | `kwaainet vpk` command handlers |
-| `kwaai-cli/src/node.rs` | `VpkInfo`, `check_vpk_health()`, DHT announcement |
+| `kwaainet/src/node.rs` | `VpkInfo`, `check_vpk_health()`, DHT announcement |
 
 ## Do not
 

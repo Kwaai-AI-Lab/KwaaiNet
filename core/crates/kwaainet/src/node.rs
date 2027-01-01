@@ -1,0 +1,629 @@
+//! Native Rust node runner
+//!
+//! Drives the in-process rust-libp2p stack (`node_native`) through the
+//! kwaainet CLI lifecycle: PID file, gRPC surface, auto-update, SIGHUP.
+
+use anyhow::{Context, Result};
+use kwaai_p2p::NetworkConfig;
+use std::time::Duration;
+use tokio::signal;
+use tracing::{info, warn};
+
+use crate::announce::{DHTServerInfo, VpkInfo};
+use crate::config::KwaaiNetConfig;
+use crate::daemon::DaemonManager;
+use crate::identity::NodeIdentity;
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+pub async fn run_node(
+    config: &KwaaiNetConfig,
+    overrides: &crate::cli::StartOverrides,
+) -> Result<()> {
+    let grpc_port = overrides.grpc_port;
+    let store = install_config_store(config, overrides);
+    // Register the SIGHUP handler BEFORE writing the PID file — see
+    // [`SigHup::register`] for why the ordering is load-bearing.
+    let mut sighup = SigHup::register();
+
+    // PID tracking, behind the lock so a refused second node leaves the PID alone.
+    let daemon_mgr = DaemonManager::new();
+    let Some(instance_lock) = daemon_mgr.acquire_instance_lock()? else {
+        anyhow::bail!(
+            "another KwaaiNet node is running on {} — stop it, or give this one its own KWAAINET_HOME",
+            crate::config::kwaainet_dir().display()
+        );
+    };
+    daemon_mgr
+        .write_pid(std::process::id())
+        .context("writing PID")?;
+    info!("KwaaiNet node starting (PID {})", std::process::id());
+
+    // -----------------------------------------------------------------------
+    // gRPC IPC surface — bind FIRST, before any of the p2p / DHT /
+    // inference init. This is a UI/management surface for kwaainet, so
+    // the GUI (and `kwaainet` CLI subcommands) need to be able to dial
+    // in immediately at startup to observe progress, not after the
+    // 30-90 s p2p bootstrap completes.
+    //
+    // Ops that depend on p2p state (shard_run, distributed status)
+    // will simply return UNAVAILABLE / NO_PEERS_FOR_MODEL until the
+    // node is fully up; ops that don't (ping, status, generate) work
+    // straight away. Failure on the default port is non-fatal: the p2p
+    // node must keep running even if the IPC surface didn't come up. An
+    // explicitly requested port that cannot bind does abort — see
+    // `spawn_on_tcp_port`. The handle's Drop signals graceful shutdown
+    // when run_node returns.
+    //
+    // The native path also hands it the swarm once that exists, which is what
+    // lets the Network op serve; see `attach_network`.
+    //
+    // The `Daemon` service beside it answers status, shutdown and reload from
+    // the start; its workers start further down.
+    let control = std::sync::Arc::new(kwaai_daemon::Control::new(
+        store,
+        &kwaai_cli::workers::NodeWorkers::new(overrides.clone()),
+    ));
+    let grpc_handle = crate::grpc_server::spawn(config.clone(), grpc_port, Some(control.clone()))?;
+
+    // -----------------------------------------------------------------------
+    // Persistent identity — load or generate the keypair so the PeerId is
+    // stable across restarts. Credentials are bound to this DID.
+    // `config.identity_key` (CLI: `--identity-key`) overrides the default
+    // path, which lets bootstrap deployments mount a pre-existing key
+    // (e.g. an RSA `bootstrap_keyN.bin`) without it living under
+    // `~/.kwaainet/`.
+    // -----------------------------------------------------------------------
+    let node_identity = if let Some(ref key_path) = config.identity_key {
+        NodeIdentity::load_from(key_path)
+            .with_context(|| format!("loading node identity from {}", key_path.display()))?
+    } else {
+        NodeIdentity::load_or_create().context("loading node identity")?
+    };
+    let node_did = node_identity.did();
+    info!("Node DID: {}", node_did);
+
+    // Load valid VCs for this node's DID to include in DHT announcements
+    let trust_attestations = match kwaai_trust::CredentialStore::open_default() {
+        Ok(store) => {
+            let vcs = store.load_valid_for_subject(&node_did);
+            if vcs.is_empty() {
+                info!("Trust attestations: none (run `kwaainet identity import-vc` to add)");
+            } else {
+                info!("Trust attestations: {} valid VC(s)", vcs.len());
+                for vc in &vcs {
+                    info!(
+                        "  [{}] issued by {}",
+                        vc.kwaai_type().map(|t| t.as_str()).unwrap_or("Unknown"),
+                        &vc.issuer_did()[..vc.issuer_did().len().min(32)]
+                    );
+                }
+            }
+            vcs.iter()
+                .filter_map(|vc| vc.to_compact_json().ok())
+                .collect::<Vec<_>>()
+        }
+        Err(e) => {
+            warn!(
+                "Could not open credential store: {} — proceeding without VCs",
+                e
+            );
+            vec![]
+        }
+    };
+
+    let public_name = format!(
+        "{}/v{}",
+        config
+            .public_name
+            .clone()
+            .unwrap_or_else(|| "kwaainet-node".to_string()),
+        env!("CARGO_PKG_VERSION"),
+    );
+
+    info!(
+        model = %config.model,
+        blocks = config.blocks,
+        port = config.port,
+        name = %public_name,
+        "Configuring KwaaiNet node"
+    );
+
+    // Bootstrap peers — prefer config, fall back to Petals defaults.
+    //
+    // The fallback is gated on `announce_self`, because "empty" means two
+    // different things. For a node it means "not configured", and dialling the
+    // public Petals bootstraps is a better guess than joining nothing. For a
+    // bootstrap (`announce_self = false`) it is a *deliberate* empty list: a
+    // bootstrap dials nobody, peers come to it, and inheriting the defaults
+    // would have every bootstrap open connections to the public network on
+    // startup.
+    let bootstrap_peers: Vec<String> = if !config.initial_peers.is_empty() {
+        config.initial_peers.clone()
+    } else if config.announce_self {
+        NetworkConfig::with_petals_bootstrap().bootstrap_peers
+    } else {
+        Vec::new()
+    };
+
+    if config.native_p2p == Some(false) {
+        warn!("`native_p2p: false` in config.yaml is ignored — the Go p2pd path was removed; delete the key");
+    }
+
+    // The workers are this process's: spawned once the control socket
+    // answers, restarted on exit, started or stopped by a reload, and stopped
+    // before we return.
+    control.start_workers();
+
+    // The node's whole lifecycle lives in `node_native`.
+    let node_result = crate::node_native::run_native_node(
+        config,
+        &bootstrap_peers,
+        &public_name,
+        trust_attestations,
+        &mut sighup,
+        &grpc_handle,
+        &control,
+    )
+    .await;
+    control.stop_workers().await;
+    let pending_update = node_result?;
+
+    daemon_mgr.remove_pid();
+    // The successor needs the lock, and our run/ files must go before it writes its own.
+    drop(grpc_handle);
+    drop(instance_lock);
+    kwaai_daemon::auto_update::respawn_after_update(pending_update, overrides);
+    info!("KwaaiNet node stopped");
+    Ok(())
+}
+
+/// Make `config` — the file as start-up read it, with the start flags — the
+/// node's one checked copy, and return it. From here on nothing in this
+/// process reads config.yaml except a checked reload (SIGHUP or
+/// `Daemon.ReloadConfig`); see `kwaai_config::store`. The flags are laid over
+/// every reload, so a one-off `--no-contribute` holds for the whole run.
+fn install_config_store(
+    config: &KwaaiNetConfig,
+    overrides: &crate::cli::StartOverrides,
+) -> std::sync::Arc<crate::config::store::ConfigStore> {
+    use crate::config::store::{install, installed, ConfigStore};
+    let path = crate::config::config_file();
+    // Flag-free, to tell later reloads what changed. No file is all defaults,
+    // as for a bootstrap or a container; one that no longer parses (it was
+    // read a moment ago) is taken as what is running.
+    let file = match KwaaiNetConfig::read_from(&path) {
+        Ok(f) => f.unwrap_or_default(),
+        Err(_) => config.clone(),
+    };
+    for problem in crate::config::ops::validate(&file) {
+        warn!("config.yaml: {problem} (a reload will refuse this file until it is fixed)");
+    }
+    let pending = crate::config::migrate::pending(&path);
+    if !pending.is_empty() {
+        warn!(
+            "config.yaml still holds keys that `kwaainet config migrate` moves ({}); \
+             using them as they are and leaving the file alone. Run: kwaainet config migrate",
+            pending.join(", ")
+        );
+    }
+    let flags = overrides.clone();
+    let store = std::sync::Arc::new(
+        ConfigStore::new(config.clone(), file, path).with_overlay(move |c| flags.apply_to(c)),
+    );
+    if !install(store.clone()) {
+        warn!("a config store was already installed in this process; keeping it");
+    }
+    installed().cloned().unwrap_or(store)
+}
+
+// ---------------------------------------------------------------------------
+// Timing helpers
+// ---------------------------------------------------------------------------
+
+/// Return `base ± spread` seconds using a fast LCG over the current nanosecond
+/// timestamp. No `rand` crate needed. Range: `[base - spread, base + spread]`.
+pub(crate) fn jitter_secs(base: u64, spread: u64) -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0) as u64;
+    let r = ns
+        .wrapping_mul(6_364_136_223_846_793_005_u64)
+        .wrapping_add(1_442_695_040_888_963_407_u64);
+    let range = 2 * spread + 1;
+    base - spread + (r >> 32) % range
+}
+
+// ---------------------------------------------------------------------------
+// Signal handling
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            signal::unix::signal(signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = signal::ctrl_c() => { info!("Received Ctrl-C"); }
+            _ = sigterm.recv()   => { info!("Received SIGTERM"); }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        signal::ctrl_c().await.expect("Ctrl-C handler");
+        info!("Received Ctrl-C");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Poll the local VPK health endpoint (non-blocking, 3 s timeout).
+/// Returns the parsed JSON body on a 2xx response, None otherwise.
+async fn check_vpk_health(port: u16) -> Option<serde_json::Value> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let url = format!("http://localhost:{}/api/health", port);
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<serde_json::Value>().await.ok()
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle plumbing
+// ---------------------------------------------------------------------------
+
+/// A SIGHUP source that is a no-op on platforms without signals.
+///
+/// `tokio::select!` cannot take a `#[cfg]`-conditional arm, so the conditional
+/// lives here instead.
+///
+/// The handler must be **registered before the PID file is written**. The shard
+/// auto-rebalance path sends SIGHUP to the daemon PID to trigger a re-announce,
+/// and an old shard still running when a new daemon starts reads the new PID
+/// immediately — it can fire during startup, before the event loop exists.
+/// Without an early registration the OS default fires and terminates the
+/// process. Registering early queues the signal instead; the loop consumes it
+/// once startup finishes.
+pub(crate) struct SigHup {
+    #[cfg(unix)]
+    inner: tokio::signal::unix::Signal,
+}
+
+impl SigHup {
+    /// Register the handler. Call before writing the PID file.
+    pub(crate) fn register() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                inner: signal(SignalKind::hangup()).expect("SIGHUP handler"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Resolve on the next SIGHUP; never resolves on platforms without one.
+    pub(crate) async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            self.inner.recv().await;
+        }
+        #[cfg(not(unix))]
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Watch the local Ollama and signal on every down→up transition.
+///
+/// Starts out assuming Ollama is up so a node without Ollama does not fire a
+/// spurious recovery on its first tick.
+///
+/// The channel has capacity 1 and the send is a `try_send`: a recovery that
+/// arrives while one is already queued is dropped rather than backing up, since
+/// the queued one will trigger the same re-announce.
+pub(crate) fn spawn_ollama_watcher(config: &KwaaiNetConfig) -> tokio::sync::mpsc::Receiver<()> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+    let ollama_port = config.ollama_port;
+    let ollama_manage = config.ollama_manage;
+
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
+        let url = format!("http://localhost:{}/api/tags", ollama_port);
+        let mut was_up = true; // assume up at start to avoid a spurious recovery signal
+        let mut fail_count: u32 = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let ok = client
+                .get(&url)
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if ok {
+                if !was_up {
+                    info!(
+                        "✅ Ollama recovered on port {} — signalling re-announce",
+                        ollama_port
+                    );
+                    let _ = tx.try_send(());
+                }
+                was_up = true;
+                fail_count = 0;
+            } else {
+                fail_count += 1;
+                if fail_count == 3 {
+                    warn!(
+                        "⚠️  Ollama unreachable on port {} (3 consecutive failures)",
+                        ollama_port
+                    );
+                    if ollama_manage {
+                        info!("ollama_manage=true — attempting to start Ollama…");
+                        let _ = tokio::process::Command::new("ollama").arg("serve").spawn();
+                    }
+                } else if fail_count > 3 && fail_count.is_multiple_of(12) {
+                    // Log every ~3 min while still down
+                    warn!(
+                        "⚠️  Ollama still unreachable on port {} ({}× checks)",
+                        ollama_port, fail_count
+                    );
+                }
+                was_up = false;
+            }
+        }
+    });
+
+    rx
+}
+
+// ---------------------------------------------------------------------------
+// Announce inputs
+// ---------------------------------------------------------------------------
+
+/// Measure download bandwidth once at startup, for the Petals throughput
+/// formula. Returns 0.0 when no compute benchmark exists to combine it with —
+/// there is nothing to cap, so the probe would only cost startup latency.
+pub(crate) async fn measure_download_bps_for(model: &str) -> f64 {
+    if crate::throughput::load(model).is_none() {
+        return 0.0;
+    }
+    info!("  Measuring network bandwidth (1 MiB probe)...");
+    let bps = crate::throughput::measure_download_bps().await;
+    if bps > 0.0 {
+        info!("  Network:  {:.1} Mbps download", bps / 1_000_000.0);
+    } else {
+        info!("  Network:  measurement failed — using compute limit only");
+    }
+    bps
+}
+
+/// [`compute_effective_tps`] plus the startup log lines that explain the number.
+pub(crate) fn report_effective_tps(model: &str, dl_bps: f64, using_relay: bool) -> f64 {
+    let throughput = compute_effective_tps(model, dl_bps, using_relay);
+    if let Some(ref entry) = crate::throughput::load(model) {
+        info!(
+            "  Compute:  {:.1} tok/s (measured, hidden_dim={})",
+            entry.compute_tps, entry.hidden_size
+        );
+        info!(
+            "  Effective: {:.1} tok/s  connection={} (min({:.1}, {:.1}×{}))",
+            throughput,
+            if using_relay { "relay" } else { "direct" },
+            entry.compute_tps,
+            if dl_bps > 0.0 {
+                dl_bps / (entry.hidden_size as f64 * 16.0)
+            } else {
+                f64::INFINITY
+            },
+            if using_relay { "0.2" } else { "1.0" },
+        );
+    } else {
+        info!(
+            "  Throughput: {:.1} tok/s (default — run `kwaainet benchmark` to measure)",
+            throughput
+        );
+    }
+    throughput
+}
+
+/// The HuggingFace repository URL for the `_petals.models` registry entry.
+pub(crate) fn effective_repository(config: &KwaaiNetConfig) -> String {
+    config.model_repository.clone().unwrap_or_else(|| {
+        if config.model.contains('/') {
+            format!("https://huggingface.co/{}", config.model)
+        } else {
+            format!("https://huggingface.co/meta-llama/{}", config.model)
+        }
+    })
+}
+
+/// Poll the local VPK health endpoint at startup.
+///
+/// Retries up to 5 times with 1 s gaps to avoid a race with the storage child
+/// process, which `kwaainet start --daemon` spawns just before this one.
+pub(crate) async fn initial_vpk_info(
+    config: &KwaaiNetConfig,
+    public_name: &str,
+) -> Option<VpkInfo> {
+    if !config.vpk_enabled {
+        return None;
+    }
+    let port = config.vpk_local_port.unwrap_or(7432);
+    info!("VPK enabled — checking local service on port {}", port);
+
+    let mut health_result = None;
+    for attempt in 0..5u32 {
+        if let Some(h) = check_vpk_health(port).await {
+            health_result = Some(h);
+            break;
+        }
+        if attempt < 4 {
+            info!("VPK not ready yet, retrying in 1 s… ({}/5)", attempt + 1);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    match health_result {
+        Some(health) => {
+            let info = vpk_info_from_health(&health, config, public_name);
+            info!(
+                "VPK healthy: mode={} tenants={} capacity={:.1}GB v={}",
+                info.mode, info.tenant_count, info.capacity_gb, info.vpk_version
+            );
+            Some(info)
+        }
+        None => {
+            warn!(
+                "VPK health check failed on port {} after 5 attempts — skipping DHT advertisement",
+                port
+            );
+            None
+        }
+    }
+}
+
+/// Decode one `/api/health` body into the announced [`VpkInfo`].
+fn vpk_info_from_health(
+    health: &serde_json::Value,
+    config: &KwaaiNetConfig,
+    public_name: &str,
+) -> VpkInfo {
+    VpkInfo {
+        mode: config
+            .vpk_mode
+            .clone()
+            .unwrap_or_else(|| "both".to_string()),
+        capacity_gb: health["capacity_gb_available"].as_f64().unwrap_or(0.0),
+        tenant_count: health["tenant_count"].as_u64().unwrap_or(0) as u32,
+        vpk_version: health["version"].as_str().unwrap_or("unknown").to_string(),
+        public_name: public_name.to_string(),
+    }
+}
+
+/// Recompute throughput from the benchmark cache before a re-announce, logging
+/// only a material change.
+pub(crate) fn refresh_throughput(
+    server_info: &mut DHTServerInfo,
+    model: &str,
+    dl_bps: f64,
+    using_relay: bool,
+) {
+    let fresh_tps = compute_effective_tps(model, dl_bps, using_relay);
+    if (fresh_tps - server_info.throughput).abs() > 0.05 {
+        info!(
+            "Throughput updated: {:.1} → {:.1} tok/s",
+            server_info.throughput, fresh_tps
+        );
+        server_info.throughput = fresh_tps;
+    }
+}
+
+/// Re-poll VPK health before a re-announce, so a `storage serve` started after
+/// the node came up is advertised without a restart.
+pub(crate) async fn refresh_vpk_info(
+    server_info: &mut DHTServerInfo,
+    config: &KwaaiNetConfig,
+    public_name: &str,
+) {
+    if !config.vpk_enabled {
+        return;
+    }
+    let port = config.vpk_local_port.unwrap_or(7432);
+    let fresh_vpk = check_vpk_health(port)
+        .await
+        .map(|health| vpk_info_from_health(&health, config, public_name));
+
+    if fresh_vpk.is_some() != server_info.vpk_info.is_some() {
+        let label = |present: bool| if present { "enabled" } else { "disabled" };
+        info!(
+            "VPK state changed: {} → {}",
+            label(server_info.vpk_info.is_some()),
+            label(fresh_vpk.is_some()),
+        );
+    }
+    server_info.vpk_info = fresh_vpk;
+}
+
+/// Compute effective throughput from the cached benchmark result.
+///
+/// Re-reads `~/.kwaainet/throughput_cache.json` on every call so that a
+/// `kwaainet benchmark` run after the daemon started is reflected within
+/// the next re-announcement cycle (120 s).
+///
+/// `dl_bps` is the download bandwidth measured at startup and reused here
+/// to avoid a slow network probe on every re-announce.
+pub(crate) fn compute_effective_tps(model: &str, dl_bps: f64, using_relay: bool) -> f64 {
+    match crate::throughput::load(model) {
+        Some(entry) => crate::throughput::effective_tps(&entry, dl_bps, using_relay),
+        None => 10.0, // fallback until benchmark is run
+    }
+}
+
+#[cfg(test)]
+mod capacity_lease_dht_tests {
+    use super::*;
+
+    /// Decode `to_msgpack()`'s `Ext(64, ...)` wrapper down to the inner
+    /// fields map, mirroring what `announce.rs`'s `decode_server_info_ext`
+    /// does on the read side.
+    fn decode_fields_map(bytes: &[u8]) -> rmpv::Value {
+        let ext = rmpv::decode::read_value(&mut &bytes[..]).expect("valid outer msgpack");
+        let inner_bytes = match ext {
+            rmpv::Value::Ext(64, b) => b,
+            other => panic!("expected Ext(64, ..), got {other:?}"),
+        };
+        let inner = rmpv::decode::read_value(&mut &inner_bytes[..]).expect("valid inner msgpack");
+        match inner {
+            rmpv::Value::Array(arr) if arr.len() == 3 => arr[2].clone(),
+            other => {
+                panic!("expected a 3-element [state, throughput, fields] array, got {other:?}")
+            }
+        }
+    }
+
+    fn find_field<'a>(fields: &'a rmpv::Value, key: &str) -> Option<&'a rmpv::Value> {
+        match fields {
+            rmpv::Value::Map(entries) => entries
+                .iter()
+                .find(|(k, _)| k.as_str() == Some(key))
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn to_msgpack_announces_lease_v1_true() {
+        let info = DHTServerInfo::new(
+            0,
+            32,
+            "test-node",
+            false,
+            10.0,
+            vec![],
+            None,
+            "peer123".to_string(),
+        );
+        let bytes = info.to_msgpack().expect("encode");
+        let fields = decode_fields_map(&bytes);
+
+        let lease_v1 = find_field(&fields, "lease_v1").expect("lease_v1 key present");
+        assert_eq!(lease_v1.as_bool(), Some(true));
+    }
+}
