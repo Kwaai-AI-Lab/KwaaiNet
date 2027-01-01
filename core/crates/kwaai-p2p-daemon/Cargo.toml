@@ -11,7 +11,7 @@ tokio = { version = "1.35", features = ["net", "io-util", "sync", "rt", "macros"
 # `compat` bridges libp2p's `futures::io` streams onto tokio's traits, so pipe
 # mode can relay both ends with a single `tokio::io::copy_bidirectional`.
 tokio-util = { version = "0.7", features = ["compat"] }
-prost = "0.13"
+prost = { workspace = true }
 futures = "0.3"
 tracing = "0.1"
 thiserror = "1.0"
@@ -39,7 +39,7 @@ ipv6 = ["kwaai-p2p/ipv6"]
 tokio = { version = "1.35", features = ["net", "io-util"] }
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = { workspace = true }
 
 [dev-dependencies]
 tokio-test = "0.4"

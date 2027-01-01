@@ -2,6 +2,7 @@
 //!
 //! Uses an embedded hnsw_rs + redb backend — no PostgreSQL or Docker required.
 
+use crate::config_ext::NodeConfigExt as _;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
@@ -194,7 +195,9 @@ async fn serve() -> Result<()> {
     let capacity_gb = storage.capacity_gb;
 
     let mgr = crate::daemon::StorageApiManager::new();
-    if mgr.is_running() || crate::daemon::port_in_use(vpk_port, cfg.ipv6()) {
+    if mgr.is_running()
+        || crate::daemon::port_in_use(vpk_port, crate::config_ext::listener_ipv6(cfg.ipv6()))
+    {
         print_warning(&format!(
             "Storage API is already running on port {}.",
             vpk_port
@@ -264,9 +267,13 @@ async fn serve() -> Result<()> {
     ));
     print_separator();
 
-    let bound = crate::net::bind_dual_stack(crate::net::Scope::Loopback, vpk_port, cfg.ipv6())
-        .map_err(anyhow::Error::from)
-        .and_then(|l| l.into_tokio());
+    let bound = kwaai_rpc::net::bind_dual_stack(
+        kwaai_rpc::net::Scope::Loopback,
+        vpk_port,
+        crate::config_ext::listener_ipv6(cfg.ipv6()),
+    )
+    .map_err(anyhow::Error::from)
+    .and_then(|l| l.into_tokio());
     let listeners = match bound {
         Ok(l) => l,
         Err(e) => {

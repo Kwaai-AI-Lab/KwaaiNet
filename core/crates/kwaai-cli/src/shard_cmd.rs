@@ -14,6 +14,7 @@
 //! kwaainet shard run    →  discover_chain (DHT)  →  call_block_forward (RPC)
 //! ```
 
+use crate::config_ext::{NodeConfigExt as _, ShardConfigExt as _};
 use anyhow::{bail, Context, Result};
 use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
 use kwaai_inference::{DeviceType, TransformerShard};
@@ -5304,6 +5305,7 @@ pub(crate) fn rand_session_id() -> u64 {
 #[cfg(test)]
 mod assigned_range_is_persisted_whole {
     use crate::config::KwaaiNetConfig;
+    use crate::config_ext::NodeConfigExt as _;
 
     // The auto-assign write-back used to persist only `start_block`, leaving
     // `blocks` at whatever it already was. A node assigned [8, 16) with
