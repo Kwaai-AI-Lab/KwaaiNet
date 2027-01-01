@@ -82,14 +82,14 @@ pub(crate) async fn connect_node() -> Result<Option<Client>> {
     }
 }
 
-/// What to print for a failed call: the node's own message, or kwaai-rpc's
-/// wording when the node is too old to know the service or refused the token.
 /// Whether a failed `DhtLookup` is a lookup that ran and did not find the
 /// peer, rather than one the node could not do.
 fn lookup_missed(reason: Option<Reason>) -> bool {
     matches!(reason, Some(Reason::NotFound | Reason::Timeout))
 }
 
+/// What to print for a failed call: the node's own message, or kwaai-rpc's
+/// wording when the node is too old to know the service or refused the token.
 fn failure(status: kwaai_rpc::tonic::Status) -> String {
     match kwaai_rpc::Error::from(status) {
         kwaai_rpc::Error::Status(s) => s.message().to_string(),
