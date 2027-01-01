@@ -1050,10 +1050,12 @@ fn record_reputation(rep: &mut crate::reputation::ReputationStore, timings: Vec<
 
 /// The control-socket multiaddr this node binds.
 ///
-/// Resolved exactly as every client resolves it — `KWAAINET_SOCKET` if set,
-/// else the platform default — so `KWAAINET_SOCKET=… kwaainet run-node` and
-/// `KWAAINET_SOCKET=… kwaainet p2p peers list` still meet on the same path, and
-/// two nodes on one machine still get separate sockets.
+/// Resolved as the control-socket clients (the workers, `shard`, `vpk`)
+/// resolve it — `KWAAINET_SOCKET` if set, else the platform default — so two
+/// nodes on one machine get separate sockets. It no longer selects the node
+/// for `p2p info`, `p2p peers`, `p2p probe`, `node-health` or
+/// `health-status`: those reach it over gRPC through the run directory under
+/// `KWAAINET_HOME`, so a second node needs its own `KWAAINET_HOME` as well.
 fn control_socket_addr() -> String {
     match std::env::var("KWAAINET_SOCKET") {
         Ok(sock) => {

@@ -127,11 +127,15 @@ never by reinterpreting it after.
 Setup — one host, three nodes, each with its own home, socket and port:
 
 ```bash
-# arms.tsv:  label <TAB> socket <TAB> binary <TAB> node_pid
-p2pd     default             /path/to/kwaainet          <pid>
-candA    /tmp/kw-a.sock      /path/to/candA/kwaainet    <pid>
-candB    /tmp/kw-b.sock      /path/to/candB/kwaainet    <pid>
+# arms.tsv:  label <TAB> socket <TAB> binary <TAB> node_pid <TAB> home
+p2pd     default             /path/to/kwaainet          <pid>    -
+candA    /tmp/kw-a.sock      /path/to/candA/kwaainet    <pid>    /tmp/kw-a-home
+candB    /tmp/kw-b.sock      /path/to/candB/kwaainet    <pid>    /tmp/kw-b-home
 ```
+
+`p2p info`, `p2p peers` and `p2p probe` find their node through
+`KWAAINET_HOME`, not `KWAAINET_SOCKET`, so each arm's home must be the one its
+node runs with. `-` is the ambient home; only one arm may use it.
 
 Keep socket paths short — macOS caps unix socket paths at 104 bytes.
 

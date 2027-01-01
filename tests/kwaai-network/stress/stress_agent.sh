@@ -15,6 +15,10 @@
 #   ./stress_agent.sh --targets targets.tsv --duration 3600 --label metro-win
 #
 # targets.tsv is TAB-separated: os<TAB>name<TAB>peer_id  (extra columns ignored)
+#
+# The node under test is the one `kwaainet p2p peers send` finds through
+# KWAAINET_HOME (or --home), not KWAAINET_SOCKET: with two nodes on one host,
+# point --home at the one you mean.
 
 set -uo pipefail
 
@@ -31,6 +35,7 @@ TIMEOUT=25
 while [ $# -gt 0 ]; do
     case "$1" in
         --bin)       BIN=$2; shift 2 ;;
+        --home)      export KWAAINET_HOME=$2; shift 2 ;;
         --targets)   TARGETS=$2; shift 2 ;;
         --duration)  DURATION=$2; shift 2 ;;
         --workers)   WORKERS=$2; shift 2 ;;
