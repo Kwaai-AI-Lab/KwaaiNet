@@ -14,7 +14,6 @@ description = "Integration and connectivity test suite for kwaai-network"
 
 [dependencies]
 kwaai-p2p        = { workspace = true, default-features = true }
-kwaai-hivemind-dht = { workspace = true }
 kwaai-p2p-daemon = { workspace = true, default-features = true }
 kwaai-rpc        = { workspace = true }
 tokio     = { workspace = true }

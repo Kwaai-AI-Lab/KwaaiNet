@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
 
-use kwaai_hivemind_dht::DHTStorage;
+use kwaai_p2p::hivemind::DHTStorage;
 use kwaai_p2p::{
     reachability::{Reachability, Source},
     NetworkHandle,
@@ -3226,7 +3226,7 @@ fn build_dht_records(
         .iter()
         .map(|k| (k.key_id.as_str(), k.name.as_str()))
         .collect();
-    let now = kwaai_hivemind_dht::value::get_dht_time();
+    let now = kwaai_p2p::hivemind::value::get_dht_time();
 
     // Counted before truncation: a client comparing it against `records`
     // is how it learns the listing was cut short.
@@ -6158,9 +6158,9 @@ mod tests {
     }
 
     fn store_values(storage: &DHTStorage, rows: Vec<(&[u8], &[u8], Vec<u8>)>) {
-        use kwaai_hivemind_dht::protocol::{RequestAuthInfo, StoreRequest};
+        use kwaai_p2p::hivemind::protocol::{RequestAuthInfo, StoreRequest};
         let n = rows.len();
-        let exp = kwaai_hivemind_dht::value::get_dht_time() + 3600.0;
+        let exp = kwaai_p2p::hivemind::value::get_dht_time() + 3600.0;
         let (keys, subkeys, values) = rows.into_iter().fold(
             (vec![], vec![], vec![]),
             |(mut k, mut s, mut v), (key, subkey, value)| {
@@ -6187,7 +6187,7 @@ mod tests {
     /// in one that fits, with every withheld value flagged.
     #[test]
     fn dht_records_values_stay_inside_one_frame() {
-        use kwaai_hivemind_dht::IS_REGULAR_VALUE;
+        use kwaai_p2p::hivemind::IS_REGULAR_VALUE;
         let storage = DHTStorage::new(libp2p::PeerId::random());
         // Not msgpack, so each renders as hex at twice its raw size.
         let big = vec![0xc1u8; 900 * 1024];
@@ -6266,7 +6266,7 @@ mod tests {
     /// next record's value needs.
     #[test]
     fn dht_records_subkey_cap_is_per_record() {
-        use kwaai_hivemind_dht::IS_REGULAR_VALUE;
+        use kwaai_p2p::hivemind::IS_REGULAR_VALUE;
         let storage = DHTStorage::new(libp2p::PeerId::random());
         let n = crate::dht_records::MAX_SUBKEYS_PER_RECORD + 10;
         let subkeys: Vec<[u8; 2]> = (0..n as u16).map(u16::to_be_bytes).collect();
@@ -6297,7 +6297,7 @@ mod tests {
     /// filtered one finds its keys by point lookup.
     #[test]
     fn dht_records_limit_and_key_filter() {
-        use kwaai_hivemind_dht::IS_REGULAR_VALUE;
+        use kwaai_p2p::hivemind::IS_REGULAR_VALUE;
         let storage = DHTStorage::new(libp2p::PeerId::random());
         let names: Vec<[u8; 1]> = (0..5u8).map(|i| [i]).collect();
         store_values(

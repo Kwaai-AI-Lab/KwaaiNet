@@ -17,8 +17,8 @@
 use crate::config_ext::{NodeConfigExt as _, ShardConfigExt as _};
 use crate::socket_peer_rpc::SocketPeerRpc;
 use anyhow::{bail, Context, Result};
-use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
 use kwaai_inference::{DeviceType, TransformerShard};
+use kwaai_p2p::hivemind::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
 use kwaai_p2p::NetworkConfig;
 use kwaai_p2p::PeerRpc;
 use kwaai_p2p_daemon::P2PClient;

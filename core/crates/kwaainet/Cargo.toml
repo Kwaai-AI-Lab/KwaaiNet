@@ -39,7 +39,6 @@ dirs = { workspace = true }
 candle-core = { workspace = true }
 
 kwaai-p2p = { workspace = true, features = ["tcp"] }
-kwaai-hivemind-dht = { workspace = true }
 kwaai-p2p-daemon = { workspace = true }
 kwaai-inference = { workspace = true }
 kwaai-trust = { workspace = true }

@@ -10,7 +10,7 @@
 use anyhow::{Context, Result};
 use std::time::Duration;
 
-use kwaai_hivemind_dht::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
+use kwaai_p2p::hivemind::protocol::{FindRequest, FindResponse, NodeInfo, RequestAuthInfo};
 use kwaai_p2p::NetworkConfig;
 use kwaai_p2p_daemon::P2PClient;
 use libp2p::PeerId;
@@ -596,7 +596,7 @@ pub async fn discover_nodes<P: kwaai_p2p::PeerRpc>(
                     }
                 }
             } else if rt == 2 {
-                let now = kwaai_hivemind_dht::value::get_dht_time();
+                let now = kwaai_p2p::hivemind::value::get_dht_time();
                 parse_vpk_dictionary(&result.value, now, &mut found);
             }
         }

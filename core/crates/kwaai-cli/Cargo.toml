@@ -85,7 +85,6 @@ kwaai-config = { workspace = true }
 # No default features from either (set at the workspace level): our own `ipv6`
 # feature is the only thing that turns kwaai-p2p's on.
 kwaai-p2p = { workspace = true, features = ["tcp"] }
-kwaai-hivemind-dht = { workspace = true }
 kwaai-p2p-daemon = { workspace = true }
 kwaai-inference = { workspace = true }
 kwaai-trust = { workspace = true }
