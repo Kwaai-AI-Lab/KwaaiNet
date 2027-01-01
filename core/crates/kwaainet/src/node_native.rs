@@ -526,10 +526,13 @@ pub async fn run_native_node(
     trust_attestations: Vec<String>,
     sighup: &mut SigHup,
     grpc: &crate::grpc_server::GrpcServerHandle,
+    control_ready: &tokio::sync::watch::Sender<bool>,
 ) -> Result<Option<crate::updater::InstalledUpdate>> {
     info!("[1/4] Starting the native p2p stack...");
     let mut node = NativeNode::start(config, bootstrap_peers).await?;
     let peer_id = node.peer_id;
+    // `start` binds the control socket last; the workers may now register.
+    let _ = control_ready.send(true);
 
     // Hand the swarm to the gRPC surface, which bound before the node existed
     // so that ping/status/generate would answer during startup. Until now its

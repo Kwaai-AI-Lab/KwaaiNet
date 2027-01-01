@@ -147,9 +147,12 @@ pub async fn run_node(
     }
 
     // The shard and storage children are this process's: spawned once the
-    // control socket answers, restarted on exit, stopped before we return.
-    let children =
-        crate::supervisor::Supervisor::start(&crate::supervisor::plan(config, overrides));
+    // node has bound its control socket, restarted on exit, stopped before we return.
+    let (control_ready, control_ready_rx) = tokio::sync::watch::channel(false);
+    let children = crate::supervisor::Supervisor::start(
+        &crate::supervisor::plan(config, overrides),
+        control_ready_rx,
+    );
 
     // The node's whole lifecycle lives in `node_native`.
     let node_result = crate::node_native::run_native_node(
@@ -159,6 +162,7 @@ pub async fn run_node(
         trust_attestations,
         &mut sighup,
         &grpc_handle,
+        &control_ready,
     )
     .await;
     children.shutdown().await;

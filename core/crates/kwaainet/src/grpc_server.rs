@@ -354,6 +354,7 @@ impl KwaaiNet for KwaaiNetService {
                         spawn_session_shard_run(
                             id,
                             req,
+                            net_slot.clone(),
                             conversations.clone(),
                             out_tx.clone(),
                             cancels.clone(),
@@ -366,6 +367,7 @@ impl KwaaiNet for KwaaiNetService {
                             id,
                             req,
                             cfg.clone(),
+                            net_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -377,6 +379,7 @@ impl KwaaiNet for KwaaiNetService {
                             id,
                             req,
                             cfg.clone(),
+                            net_slot.clone(),
                             out_tx.clone(),
                             cancels.clone(),
                         )
@@ -2063,6 +2066,7 @@ fn shard_run_turns(req: &ShardRunRequest) -> Result<Vec<crate::shard_cmd::Turn>,
 async fn spawn_session_shard_run(
     id: u64,
     req: ShardRunRequest,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
     conversations: Arc<crate::routing::conversation_cache::ConversationCache>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
@@ -2104,7 +2108,10 @@ async fn spawn_session_shard_run(
     tokio::spawn(async move {
         use futures::StreamExt as _;
 
-        let mut stream = Box::pin(crate::shard_cmd::run_streaming(opts));
+        // The node's own handle: the run reaches peers through this process's
+        // swarm, never through the control socket.
+        let rpc = net.read().await.clone().ok_or_else(node_starting);
+        let mut stream = Box::pin(crate::shard_cmd::run_streaming(rpc, opts));
 
         loop {
             tokio::select! {
@@ -2249,6 +2256,27 @@ fn coverage_identity(u: &BlockCoverageUpdate) -> CoverageIdentity {
     (u.total_blocks, u.covered_blocks, u.full_coverage, peers)
 }
 
+/// The error a peer operation reports while the swarm slot is still empty.
+/// The slot fills as the node starts, so retrying is right.
+fn node_starting() -> anyhow::Error {
+    anyhow::anyhow!("the p2p node is still starting; retry shortly")
+}
+
+/// What discovery needs from this node: its own swarm handle, its peer id,
+/// and the peers to ask first. The handle, never the control socket.
+async fn own_node(
+    net: &RwLock<Option<NetworkHandle>>,
+    cfg: &KwaaiNetConfig,
+) -> Result<(NetworkHandle, libp2p::PeerId, Vec<String>)> {
+    let handle = net.read().await.clone().ok_or_else(node_starting)?;
+    let peer_id = handle.peer_id();
+    Ok((
+        handle,
+        peer_id,
+        crate::shard_cmd::discovery_bootstrap_peers(cfg),
+    ))
+}
+
 /// Serve a `block_coverage` op within a Session: query the DHT for the
 /// model's block servers and emit one BlockCoverageUpdate (one-shot) or
 /// one per refresh interval until cancelled (subscribe).
@@ -2256,6 +2284,7 @@ async fn spawn_session_block_coverage(
     id: u64,
     req: BlockCoverageRequest,
     cfg: Arc<KwaaiNetConfig>,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2286,8 +2315,7 @@ async fn spawn_session_block_coverage(
         // The gRPC server binds before p2pd is up during daemon startup,
         // so the p2pd connection is (re)established lazily: a one-shot
         // fetch fails fast, a subscription just retries next tick.
-        let mut discovery: Option<(kwaai_p2p_daemon::P2PClient, libp2p::PeerId, Vec<String>)> =
-            None;
+        let mut discovery: Option<(NetworkHandle, libp2p::PeerId, Vec<String>)> = None;
 
         // Identity of the last snapshot actually sent, and when it went
         // out — together these drive the change/heartbeat decision below.
@@ -2296,7 +2324,7 @@ async fn spawn_session_block_coverage(
 
         loop {
             if discovery.is_none() {
-                match crate::shard_cmd::connect_for_discovery(&cfg).await {
+                match own_node(&net, &cfg).await {
                     Ok(conn) => discovery = Some(conn),
                     Err(e) if !req.subscribe => {
                         let _ = out_tx
@@ -2514,6 +2542,7 @@ async fn spawn_session_storage_discovery(
     id: u64,
     req: StorageDiscoveryRequest,
     cfg: Arc<KwaaiNetConfig>,
+    net: Arc<RwLock<Option<NetworkHandle>>>,
     out_tx: mpsc::Sender<Result<ServerFrame, Status>>,
     cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
@@ -2535,8 +2564,7 @@ async fn spawn_session_storage_discovery(
         // As with block coverage, the gRPC server binds before p2pd is
         // up, so the connection is established lazily: a one-shot fails
         // fast, a subscription retries on the next tick.
-        let mut discovery: Option<(kwaai_p2p_daemon::P2PClient, libp2p::PeerId, Vec<String>)> =
-            None;
+        let mut discovery: Option<(NetworkHandle, libp2p::PeerId, Vec<String>)> = None;
 
         // Identity of the last resolved snapshot actually sent, and when
         // it went out — together these drive the change/heartbeat
@@ -2547,7 +2575,7 @@ async fn spawn_session_storage_discovery(
 
         loop {
             if discovery.is_none() {
-                match crate::shard_cmd::connect_for_discovery(&cfg).await {
+                match own_node(&net, &cfg).await {
                     Ok(conn) => discovery = Some(conn),
                     Err(e) if !req.subscribe => {
                         let _ = out_tx
@@ -2746,7 +2774,7 @@ fn build_storage_peers(
 /// then costs about one timeout rather than one per unreachable node,
 /// which matters because unreachable nodes are the common case on a
 /// NAT-heavy network.
-async fn probe_storage_peers(client: &kwaai_p2p_daemon::P2PClient, peers: &mut [StoragePeer]) {
+async fn probe_storage_peers(client: &NetworkHandle, peers: &mut [StoragePeer]) {
     let probes = peers.iter().map(|peer| {
         let parsed = peer.peer_id.parse::<libp2p::PeerId>();
         async move {

@@ -47,6 +47,12 @@ impl SocketPeerRpc {
     pub fn client(&mut self) -> &mut P2PClient {
         &mut self.client
     }
+
+    /// Give up the trait and keep the control-socket client, for a worker
+    /// that goes on to register handlers on the same connection.
+    pub fn into_client(self) -> P2PClient {
+        self.client
+    }
 }
 
 /// A control-socket error as a [`P2PError`]; see the module docs.

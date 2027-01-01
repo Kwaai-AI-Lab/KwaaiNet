@@ -173,7 +173,7 @@ async fn discover(json_output: bool) -> Result<()> {
     // Respects KWAAINET_SOCKET so multi-instance setups (KWAAINET_HOME) work.
     let daemon_addr = crate::shard_cmd::daemon_socket();
 
-    let mut client = match P2PClient::connect(&daemon_addr).await {
+    let mut client = match crate::socket_peer_rpc::SocketPeerRpc::connect(&daemon_addr).await {
         Ok(c) => c,
         Err(_) => {
             print_error("Cannot connect to the KwaaiNet node — is it running?");
@@ -186,8 +186,9 @@ async fn discover(json_output: bool) -> Result<()> {
     };
 
     // Identify ourselves so we can populate the FindRequest's peer field.
-    let peer_id_hex = client.identify().await.context("identify peer")?;
-    let peer_id = PeerId::from_bytes(&hex::decode(&peer_id_hex)?).context("parse peer ID")?;
+    let peer_id = kwaai_p2p::PeerRpc::identify(&mut client)
+        .await
+        .context("identify peer")?;
 
     let bootstrap_peers: Vec<String> = if cfg.initial_peers.is_empty() {
         NetworkConfig::with_petals_bootstrap().bootstrap_peers
@@ -532,8 +533,8 @@ pub fn dht_key_names() -> Vec<String> {
 /// Individual bootstrap failures are skipped rather than propagated:
 /// one unreachable bootstrap should not blank out a registry the other
 /// can still answer for.
-pub async fn discover_nodes(
-    client: &mut P2PClient,
+pub async fn discover_nodes<P: kwaai_p2p::PeerRpc>(
+    client: &mut P,
     our_peer_id: &PeerId,
     bootstrap_peers: &[String],
 ) -> Result<Vec<VpkNodeEntry>> {
@@ -570,7 +571,7 @@ pub async fn discover_nodes(
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         let resp_bytes = match client
-            .call_unary_handler(&bp.to_bytes(), "DHTProtocol.rpc_find", &req_bytes)
+            .call_unary(&bp, "DHTProtocol.rpc_find", &req_bytes)
             .await
         {
             Ok(b) => b,
