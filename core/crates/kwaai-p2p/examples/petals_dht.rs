@@ -3,7 +3,7 @@
 //! Uses the new NetworkConfig::with_petals_bootstrap() to join
 //! the Petals network and discover peers.
 //!
-//! Run with: cargo run --example petals_dht
+//! Run from core/ with: cargo run -p kwaai-p2p --example petals_dht
 
 use futures::StreamExt;
 use kwaai_p2p::NetworkConfig;
