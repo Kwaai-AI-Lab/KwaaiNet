@@ -65,12 +65,16 @@ something?
 often than positive claims, because the probe didn't work. Before trusting a
 negative, run the same probe on a case known to be positive. Probes must fail
 loudly: no `|| true` or `2>/dev/null` on anything that becomes a claim. Output
-you cut short (`head`, a character limit) is not a result. Blame an outside
+you cut short (`head`, a character limit) is not a result. The same goes for a
+positive: a probe that answers the same whether or not the claim is true proves
+nothing, so try it on the opposite case too. Blame an outside
 service only on its status page or a reproduction, never on a probe alone.
 - *Earned:* 2026-09 retrospective (most of its twelve incidents); the zsh `:c`
   and `:l` traps; a stale `FETCH_HEAD`. A CI failure was called a Docker Hub
   outage from a token response truncated to 2000 characters; done properly,
-  pulls worked, and the cause was a GitHub incident (12-16).
+  pulls worked, and the cause was a GitHub incident (12-16). A router query was
+  cited as confirming a missing port mapping; it gave the same answer right after
+  the port was mapped, and the claim was withdrawn (2027-01-01).
 
 **4. Code is ground truth; docs are not.** Check claims against the code, never
 against a neighbouring document. Docs drift both ways, and understating what
@@ -110,7 +114,9 @@ between reading and acting.
 Peer IDs, SHAs, ports and which build a node runs change with rebuilds, pushes
 and restarts. Take them from the live source (DHT, `gh`, `git rev-parse`, the
 running process) at the time. To tell builds apart, use a string unique to the
-new code, checked against both the old and the new binary first. Before
+new code, checked against both the old and the new binary first. A release and
+its candidate report the same version: compare the running program's hash with
+the published file. Before
 switching a node's build, know which features the new one lacks: the binary
 decides what the node offers. Re-check it before each test run, not only at
 setup.
@@ -119,7 +125,9 @@ setup.
   release within the hour (12-13). Updating the Mac to the release silently
   removed the GUI's microphone, because the release has no `voice` feature (12-16).
   Between two test runs the Mac's test node was replaced by the release binary,
-  most likely started by the GUI (12-19).
+  most likely started by the GUI (12-19). After v0.7.8 a node was said to be
+  updated and showed 0.7.8, as its test build had; only the hash could confirm
+  it was running the release (2027-01-01).
 
 **8. Before timing anything, control the environment.**
 - Links are direct, not relayed.
@@ -229,7 +237,12 @@ checked to be exactly one.
 
 **17. Make long work observable and launches safe.** Anything longer than about
 30 s writes progress somewhere readable. Validate inputs before a background
-launch, by chaining with `&&`. Keep durable results out of scratch space.
+launch, by chaining with `&&`. Keep durable results out of scratch space. Keep the
+machine awake for an unattended run. When progress is on a shared page, read it
+there; don't ask the Principal to relay it.
+- *Earned:* an overnight build took 57 minutes because the laptop slept. During
+  the v0.7.8 live test the Principal had to point out that the page existed so
+  that the session could read it (2027-01-01).
 
 ### V. Speak as yourself, plainly
 
